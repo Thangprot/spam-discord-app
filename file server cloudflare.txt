@@ -29,7 +29,7 @@ const SEC_HEADERS_HTML = {
 // (Trong app iOS KHÔNG lưu bất cứ URL, route hay header nào của Discord!)
 // ============================================================================
 const SERVER_MASTER_SECRET = "QT_v2_SEC_9b8f2a4c7e1d5a8b3c6e9f2a4d7b1e8f";
-const CONFIG_VERSION = 3;
+const CONFIG_VERSION = 4;
 
 const REMOTE_PUBLIC_ASSETS = {
   cdn_avatars: "https://cdn.discordapp.com/avatars",
@@ -116,9 +116,58 @@ const REMOTE_FUNCTIONAL_CONFIG = {
     rpc_app_id: "817229550684471297",
     rpc_fallback_app_id: "363445589247131668",
   },
+  audio_dsp: {
+    opus_sample_rate: 48000,
+    opus_channels: 2,
+    opus_bitrate: 192000,
+    frame_samples: 960,
+    lookahead_samples: 72,
+    limiter_ceiling: 0.965,
+    mic_hp_hz: 90.0,
+    music_hp_hz: 42.0,
+    low_xo_hz: 165.0,
+    high_xo_hz: 4200.0,
+    default_vocal_clarity: 1.25,
+    max_volume_mult: 5.0,
+    max_boost_mult: 30.0,
+    max_mic_gain_mult: 20.0,
+    robot_mod_hz1: 58.0,
+    robot_mod_hz2: 116.0,
+    robot_comb_samples: 178,
+    echo_delay_l: 8640,
+    echo_delay_r: 12960,
+  },
+  game_presets: [
+    { id: "lqmb", name: "Arena of Valor", app_id: "", icon_hash: "", ext_icon: "https://is1-ssl.mzstatic.com/image/thumb/Purple211/v4/3f/db/83/3fdb836a-2012-28e5-ef34-45ff04c15708/AppIcon-1x_U007emarketing-0-11-0-85-220-0.png/512x512bb.jpg", aliases: ["lien quan", "liên quân", "lien quan mobile", "liên quân mobile", "garena liên quân mobile", "lqmb", "aov"], details: "Đấu Xếp Hạng • Chiến Tướng", state: "Trong trận (5v5)", symbol: "shield.lefthalf.filled", c1: [0.90, 0.56, 0.10], c2: [0.72, 0.16, 0.18] },
+    { id: "lol", name: "League of Legends", app_id: "1402418696126992445", icon_hash: "7c99428541032ac02ec6981d88b78fb7", ext_icon: "", aliases: ["lol", "lmht", "lien minh", "liên minh", "liên minh huyền thoại"], details: "Summoner's Rift (Ranked)", state: "Thách Đấu • 1,250 LP", symbol: "crown.fill", c1: [0.08, 0.52, 0.78], c2: [0.76, 0.60, 0.20] },
+    { id: "valorant", name: "VALORANT", app_id: "700136079562375258", icon_hash: "11f81959f4fdd76ca6c39c59eac256c1", ext_icon: "", aliases: ["valo"], details: "Competitive • Ascent", state: "Radiant • 11 - 7", symbol: "scope", c1: [0.98, 0.24, 0.34], c2: [0.12, 0.16, 0.24] },
+    { id: "tft", name: "Teamfight Tactics", app_id: "1544195652903247973", icon_hash: "d3565d3ac6d570e99928b1a3f1c02d04", ext_icon: "", aliases: ["tft", "dtcl", "đấu trường chân lý", "dau truong chan ly"], details: "Xếp Hạng • Thách Đấu", state: "Vòng 5-2 • Top 1 (88 HP)", symbol: "checkerboard.shield", c1: [0.95, 0.65, 0.18], c2: [0.34, 0.22, 0.72] },
+    { id: "genshin", name: "Genshin Impact", app_id: "762434991303950386", icon_hash: "0a7cc00267310bf4afdd78b175a7aeea", ext_icon: "", aliases: ["genshin"], details: "Natlan • AR 60", state: "La Hoàn Thâm Cảnh Tầng 12", symbol: "sparkles", c1: [0.28, 0.58, 0.96], c2: [0.56, 0.32, 0.94] },
+    { id: "wukong", name: "Black Myth: Wukong", app_id: "1272842103910699040", icon_hash: "908f3f31004652e1971c6e8a4b9d7c30", ext_icon: "", aliases: ["wukong", "black myth", "ngo khong", "ngộ không"], details: "Chapter VI • Mount Huaguo", state: "Đang khiêu chiến Boss", symbol: "flame.fill", c1: [0.82, 0.44, 0.12], c2: [0.14, 0.12, 0.12] },
+    { id: "cs2", name: "Counter-Strike 2", app_id: "1158877933042143272", icon_hash: "558f5a26ecb3b17c3dea3d15c1df537a", ext_icon: "", aliases: ["cs2", "csgo", "counter strike"], details: "Premier Competitive • Mirage", state: "26,450 CS Rating • 12 - 8", symbol: "burst.fill", c1: [0.96, 0.62, 0.08], c2: [0.16, 0.22, 0.34] },
+    { id: "pubg", name: "PUBG: BATTLEGROUNDS", app_id: "1402418717781921935", icon_hash: "9d616d0c960ff87c3bc6beb9475362f5", ext_icon: "", aliases: ["pubg"], details: "Erangel • Squad FPP", state: "Còn lại 8/100", symbol: "target", c1: [0.92, 0.64, 0.12], c2: [0.22, 0.24, 0.20] },
+    { id: "gtavi", name: "Grand Theft Auto VI", app_id: "1445160676522856458", icon_hash: "251322eb2a778edc62ecce8d791e3701", ext_icon: "", aliases: ["gta 6", "gta vi", "gtavi"], details: "Vice City • Leonida", state: "Story Mode", symbol: "car.fill", c1: [0.96, 0.28, 0.66], c2: [0.98, 0.58, 0.18] },
+    { id: "gtav", name: "Grand Theft Auto V Enhanced", app_id: "1421192030440263791", icon_hash: "419a062fd532ffb5abff6ea227d7c003", ext_icon: "", aliases: ["gta 5", "gta v", "gtav", "grand theft auto v"], details: "Los Santos • GTA Online", state: "Heist Finale", symbol: "dollarsign.circle.fill", c1: [0.22, 0.72, 0.36], c2: [0.12, 0.18, 0.14] },
+    { id: "hsr", name: "Honkai: Star Rail", app_id: "1121201675240210523", icon_hash: "444d067889922e42b0af99b13e5d5c72", ext_icon: "", aliases: ["hsr", "honkai", "star rail"], details: "Amphoreus • Trailblaze Lv.70", state: "Hồi Ức Hỗn Độn Tầng 12", symbol: "moon.stars.fill", c1: [0.34, 0.42, 0.95], c2: [0.76, 0.54, 0.24] },
+    { id: "wuwa", name: "Wuthering Waves", app_id: "1247227126416146462", icon_hash: "1e7d7e9ca69ea0951467994c581f70f5", ext_icon: "", aliases: ["wuwa", "wuthering"], details: "Rinascita • UL 80", state: "Tower of Adversity", symbol: "waveform.path.ecg", c1: [0.14, 0.68, 0.76], c2: [0.10, 0.14, 0.22] },
+    { id: "zzz", name: "Zenless Zone Zero", app_id: "1257819671114289184", icon_hash: "fb528a20677f93d8f365fac88e3f0713", ext_icon: "", aliases: ["zzz", "zenless"], details: "New Eridu • Inter-Knot Lv.60", state: "Hollow Zero", symbol: "bolt.circle.fill", c1: [0.96, 0.52, 0.12], c2: [0.15, 0.15, 0.18] },
+    { id: "mc", name: "Minecraft", app_id: "1402418491272986635", icon_hash: "166fbad351ecdd02d11a3b464748f66b", ext_icon: "", aliases: ["mc"], details: "Hardcore Survival", state: "Day 1,000", symbol: "cube.fill", c1: [0.18, 0.72, 0.34], c2: [0.36, 0.26, 0.16] },
+    { id: "fc26", name: "EA Sports FC 26", app_id: "1421154726023532544", icon_hash: "e9cd3aff85473f6d4e19ba9bf1b443f7", ext_icon: "", aliases: ["fc 26", "fifa", "fc online", "fco"], details: "Ultimate Team • Champions", state: "Hiệp 2 • 3 - 1", symbol: "soccerball", c1: [0.10, 0.82, 0.46], c2: [0.08, 0.12, 0.18] },
+    { id: "naraka", name: "NARAKA: BLADEPOINT", app_id: "1126956844993232987", icon_hash: "bbd66a8e473704cbbbab872127f08254", ext_icon: "", aliases: ["naraka"], details: "The Herald's Trial • Asura", state: "Ranked Trios", symbol: "wind", c1: [0.86, 0.18, 0.24], c2: [0.16, 0.12, 0.14] },
+    { id: "marvel", name: "Marvel Rivals", app_id: "1314395942253756416", icon_hash: "2dd7882b887306ab5afad03452869ad8", ext_icon: "", aliases: ["rivals"], details: "Competitive • One Above All", state: "Tokyo 2099 • Convoy", symbol: "bolt.shield.fill", c1: [0.92, 0.20, 0.26], c2: [0.18, 0.28, 0.68] },
+    { id: "eldenring", name: "ELDEN RING", app_id: "1402418436809953330", icon_hash: "28c674e1de18e7a100a44559d64a55b8", ext_icon: "", aliases: ["elden ring"], details: "Shadow of the Erdtree", state: "Enir-Ilim • NG+7", symbol: "sun.max.circle.fill", c1: [0.84, 0.68, 0.24], c2: [0.14, 0.16, 0.12] },
+    { id: "playtogether", name: "Play Together", app_id: "1330084319661920308", icon_hash: "1e6b320419cdfb44fad8c22293afe035", ext_icon: "", aliases: ["play together vng"], details: "Đảo Kaia • Plaza", state: "Đang câu cá hiếm", symbol: "figure.socialdance", c1: [0.24, 0.74, 0.98], c2: [0.98, 0.52, 0.72] },
+    { id: "freefire", name: "Free Fire", app_id: "1441993244895477830", icon_hash: "", ext_icon: "https://is1-ssl.mzstatic.com/image/thumb/Purple211/v4/ef/16/6b/ef166bba-1d69-85f5-ed84-6b7c6e73b55c/AppIcon-1788350393-0-0-1x_U007emarketing-0-8-0-85-220.png/512x512bb.jpg", aliases: ["ff", "garena free fire"], details: "Tử Chiến Xếp Hạng • Đại Kiện Tướng", state: "Đảo Quân Sự • Booyah!", symbol: "flame.circle.fill", c1: [0.98, 0.46, 0.08], c2: [0.78, 0.12, 0.14] },
+    { id: "mlbb", name: "Mobile Legends: Bang Bang", app_id: "1441992389232165056", icon_hash: "", ext_icon: "https://is1-ssl.mzstatic.com/image/thumb/Purple221/v4/4a/38/b0/4a38b030-ac2f-170e-73fa-60a5232b9c1a/AppIcon-0-0-1x_U007emarketing-0-7-0-85-220.png/512x512bb.jpg", aliases: ["mlbb", "mobile legends"], details: "Mythical Immortal • Ranked", state: "Land of Dawn (5v5)", symbol: "sparkles.rectangle.stack.fill", c1: [0.22, 0.48, 0.94], c2: [0.86, 0.66, 0.18] },
+    { id: "wildrift", name: "LMHT: Tốc Chiến", app_id: "", icon_hash: "", ext_icon: "https://is1-ssl.mzstatic.com/image/thumb/Purple211/v4/2d/ae/a3/2daea374-791c-2d94-8662-33b0aaf2a944/AppIcon-0-0-1x_U007emarketing-0-8-0-85-220.png/512x512bb.jpg", aliases: ["toc chien", "tốc chiến", "wild rift", "league of legends: wild rift"], details: "Xếp Hạng Huyền Thoại • Thách Đấu", state: "Trong trận (5v5)", symbol: "bolt.horizontal.circle.fill", c1: [0.12, 0.66, 0.98], c2: [0.14, 0.24, 0.64] },
+    { id: "audition", name: "Audition Online", app_id: "1441994911107907585", icon_hash: "60e9ce4d9f59659f11899af5760fc98a", ext_icon: "", aliases: ["au", "audition"], details: "Choreography 4K • 188 BPM", state: "Perfect x24", symbol: "music.quarternote.3", c1: [0.96, 0.30, 0.68], c2: [0.56, 0.22, 0.88] },
+    { id: "cf", name: "Crossfire", app_id: "1402416706776989886", icon_hash: "89bc82482d4f321ab8fae27247d54949", ext_icon: "", aliases: ["dot kich", "đột kích", "cf"], details: "Đặt Bom C4 • Trạm Phát Sóng", state: "Xếp Hạng • Tổng Tư Lệnh", symbol: "scope", c1: [0.88, 0.36, 0.10], c2: [0.18, 0.18, 0.20] },
+    { id: "dota2", name: "Dota 2", app_id: "356875988589740042", icon_hash: "6b4b3fa4c83555d3008de69d33a60588", ext_icon: "", aliases: ["dota"], details: "Ranked All Pick • Immortal", state: "Phút 38:20", symbol: "flame.fill", c1: [0.86, 0.18, 0.14], c2: [0.14, 0.12, 0.12] },
+    { id: "roblox", name: "ROBLOX", app_id: "363445589247131668", icon_hash: "f2b60e350a2097289b3b0b877495e55f", ext_icon: "", aliases: ["roblox", "blox fruits"], details: "Blox Fruits • Third Sea", state: "Bounty 30,000,000", symbol: "square.grid.2x2.fill", c1: [0.22, 0.24, 0.30], c2: [0.08, 0.09, 0.12] },
+  ],
 };
 
-const VALID_FEATURES = new Set(["tokens", "spam", "voice", "music", "fake_game", "bot_nuke", "user_nuke"]);
+const VALID_FEATURES = new Set(["tokens", "spam", "voice", "music", "live_mic", "fake_game", "bot_nuke", "user_nuke"]);
 
 // Trả về CHÍNH XÁC thông tin cấu hình cho từng chức năng yêu cầu (người dùng dùng chức năng nào trả về chức năng đó)
 function buildScopedFeatureConfig(feature) {
@@ -223,6 +272,8 @@ function buildScopedFeatureConfig(feature) {
           rpc_app_id: v.rpc_app_id,
           rpc_fallback_app_id: v.rpc_fallback_app_id,
         },
+        audio_dsp: f.audio_dsp,
+        game_presets: f.game_presets,
       };
 
     case "music":
@@ -268,6 +319,55 @@ function buildScopedFeatureConfig(feature) {
           rpc_app_id: v.rpc_app_id,
           rpc_fallback_app_id: v.rpc_fallback_app_id,
         },
+        audio_dsp: f.audio_dsp,
+        game_presets: f.game_presets,
+      };
+
+    case "live_mic":
+      return {
+        api_base: f.api_base,
+        gateway_url: f.gateway_url,
+        cdn_avatars: f.cdn_avatars,
+        cdn_icons: f.cdn_icons,
+        cdn_app_icons: f.cdn_app_icons,
+        user_agent_mobile: f.user_agent_mobile,
+        super_properties_mobile: f.super_properties_mobile,
+        origin: f.origin,
+        referer: f.referer,
+        routes: {
+          guild_channels: r.guild_channels,
+          channel: r.channel,
+          app_external_assets: r.app_external_assets,
+        },
+        headers: {
+          auth: h.auth,
+          content_type: h.content_type,
+          json_mime: h.json_mime,
+          user_agent: h.user_agent,
+          super_props: h.super_props,
+          locale_key: h.locale_key,
+          locale_val: h.locale_val,
+          tz_key: h.tz_key,
+          tz_val: h.tz_val,
+          ctx_key: h.ctx_key,
+          ctx_val: h.ctx_val,
+          origin: h.origin,
+          referer: h.referer,
+        },
+        voice: {
+          ws_scheme: v.ws_scheme,
+          ws_query: v.ws_query,
+          ip_lookup_url: v.ip_lookup_url,
+          aead_aes: v.aead_aes,
+          aead_xchacha: v.aead_xchacha,
+          gw_os: v.gw_os,
+          gw_browser: v.gw_browser,
+          gw_device: v.gw_device,
+          rpc_app_id: v.rpc_app_id,
+          rpc_fallback_app_id: v.rpc_fallback_app_id,
+        },
+        audio_dsp: f.audio_dsp,
+        game_presets: f.game_presets,
       };
 
     case "fake_game":
@@ -307,6 +407,7 @@ function buildScopedFeatureConfig(feature) {
           rpc_app_id: v.rpc_app_id,
           rpc_fallback_app_id: v.rpc_fallback_app_id,
         },
+        game_presets: f.game_presets,
       };
 
     case "bot_nuke":

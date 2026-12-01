@@ -155,346 +155,55 @@ struct FakeGamePreset: Identifiable, Equatable {
         return aliases.contains { $0.lowercased() == q }
     }
 
-    static let all: [FakeGamePreset] = [
-        FakeGamePreset(
-            id: "lqmb",
-            name: "Arena of Valor",
-            discordAppId: "",
-            discordIconHash: "",
-            externalIconURL: "https://is1-ssl.mzstatic.com/image/thumb/Purple211/v4/3f/db/83/3fdb836a-2012-28e5-ef34-45ff04c15708/AppIcon-1x_U007emarketing-0-11-0-85-220-0.png/512x512bb.jpg",
-            aliases: ["lien quan", "liên quân", "lien quan mobile", "liên quân mobile", "garena liên quân mobile", "lqmb", "aov"],
-            details: "Đấu Xếp Hạng • Chiến Tướng",
-            state: "Trong trận (5v5)",
-            symbol: "shield.lefthalf.filled",
-            c1: UIColor(red: 0.90, green: 0.56, blue: 0.10, alpha: 1),
-            c2: UIColor(red: 0.72, green: 0.16, blue: 0.18, alpha: 1)
-        ),
-        FakeGamePreset(
-            id: "lol",
-            name: "League of Legends",
-            discordAppId: "1402418696126992445",
-            discordIconHash: "7c99428541032ac02ec6981d88b78fb7",
-            externalIconURL: "",
-            aliases: ["lol", "lmht", "lien minh", "liên minh", "liên minh huyền thoại"],
-            details: "Summoner's Rift (Ranked)",
-            state: "Thách Đấu • 1,250 LP",
-            symbol: "crown.fill",
-            c1: UIColor(red: 0.08, green: 0.52, blue: 0.78, alpha: 1),
-            c2: UIColor(red: 0.76, green: 0.60, blue: 0.20, alpha: 1)
-        ),
-        FakeGamePreset(
-            id: "valorant",
-            name: "VALORANT",
-            discordAppId: "700136079562375258",
-            discordIconHash: "11f81959f4fdd76ca6c39c59eac256c1",
-            externalIconURL: "",
-            aliases: ["valo"],
-            details: "Competitive • Ascent",
-            state: "Radiant • 11 - 7",
-            symbol: "scope",
-            c1: UIColor(red: 0.98, green: 0.24, blue: 0.34, alpha: 1),
-            c2: UIColor(red: 0.12, green: 0.16, blue: 0.24, alpha: 1)
-        ),
-        FakeGamePreset(
-            id: "tft",
-            name: "Teamfight Tactics",
-            discordAppId: "1544195652903247973",
-            discordIconHash: "d3565d3ac6d570e99928b1a3f1c02d04",
-            externalIconURL: "",
-            aliases: ["tft", "dtcl", "đấu trường chân lý", "dau truong chan ly"],
-            details: "Xếp Hạng • Thách Đấu",
-            state: "Vòng 5-2 • Top 1 (88 HP)",
-            symbol: "checkerboard.shield",
-            c1: UIColor(red: 0.95, green: 0.65, blue: 0.18, alpha: 1),
-            c2: UIColor(red: 0.34, green: 0.22, blue: 0.72, alpha: 1)
-        ),
-        FakeGamePreset(
-            id: "genshin",
-            name: "Genshin Impact",
-            discordAppId: "762434991303950386",
-            discordIconHash: "0a7cc00267310bf4afdd78b175a7aeea",
-            externalIconURL: "",
-            aliases: ["genshin"],
-            details: "Natlan • AR 60",
-            state: "La Hoàn Thâm Cảnh Tầng 12",
-            symbol: "sparkles",
-            c1: UIColor(red: 0.28, green: 0.58, blue: 0.96, alpha: 1),
-            c2: UIColor(red: 0.56, green: 0.32, blue: 0.94, alpha: 1)
-        ),
-        FakeGamePreset(
-            id: "wukong",
-            name: "Black Myth: Wukong",
-            discordAppId: "1272842103910699040",
-            discordIconHash: "908f3f31004652e1971c6e8a4b9d7c30",
-            externalIconURL: "",
-            aliases: ["wukong", "black myth", "ngo khong", "ngộ không"],
-            details: "Chapter VI • Mount Huaguo",
-            state: "Đang khiêu chiến Boss",
-            symbol: "flame.fill",
-            c1: UIColor(red: 0.82, green: 0.44, blue: 0.12, alpha: 1),
-            c2: UIColor(red: 0.14, green: 0.12, blue: 0.12, alpha: 1)
-        ),
-        FakeGamePreset(
-            id: "cs2",
-            name: "Counter-Strike 2",
-            discordAppId: "1158877933042143272",
-            discordIconHash: "558f5a26ecb3b17c3dea3d15c1df537a",
-            externalIconURL: "",
-            aliases: ["cs2", "csgo", "counter strike"],
-            details: "Premier Competitive • Mirage",
-            state: "26,450 CS Rating • 12 - 8",
-            symbol: "burst.fill",
-            c1: UIColor(red: 0.96, green: 0.62, blue: 0.08, alpha: 1),
-            c2: UIColor(red: 0.16, green: 0.22, blue: 0.34, alpha: 1)
-        ),
-        FakeGamePreset(
-            id: "pubg",
-            name: "PUBG: BATTLEGROUNDS",
-            discordAppId: "1402418717781921935",
-            discordIconHash: "9d616d0c960ff87c3bc6beb9475362f5",
-            externalIconURL: "",
-            aliases: ["pubg"],
-            details: "Erangel • Squad FPP",
-            state: "Còn lại 8/100",
-            symbol: "target",
-            c1: UIColor(red: 0.92, green: 0.64, blue: 0.12, alpha: 1),
-            c2: UIColor(red: 0.22, green: 0.24, blue: 0.20, alpha: 1)
-        ),
-        FakeGamePreset(
-            id: "gtavi",
-            name: "Grand Theft Auto VI",
-            discordAppId: "1445160676522856458",
-            discordIconHash: "251322eb2a778edc62ecce8d791e3701",
-            externalIconURL: "",
-            aliases: ["gta 6", "gta vi", "gtavi"],
-            details: "Vice City • Leonida",
-            state: "Story Mode",
-            symbol: "car.fill",
-            c1: UIColor(red: 0.96, green: 0.28, blue: 0.66, alpha: 1),
-            c2: UIColor(red: 0.98, green: 0.58, blue: 0.18, alpha: 1)
-        ),
-        FakeGamePreset(
-            id: "gtav",
-            name: "Grand Theft Auto V Enhanced",
-            discordAppId: "1421192030440263791",
-            discordIconHash: "419a062fd532ffb5abff6ea227d7c003",
-            externalIconURL: "",
-            aliases: ["gta 5", "gta v", "gtav", "grand theft auto v"],
-            details: "Los Santos • GTA Online",
-            state: "Heist Finale",
-            symbol: "dollarsign.circle.fill",
-            c1: UIColor(red: 0.22, green: 0.72, blue: 0.36, alpha: 1),
-            c2: UIColor(red: 0.12, green: 0.18, blue: 0.14, alpha: 1)
-        ),
-        FakeGamePreset(
-            id: "hsr",
-            name: "Honkai: Star Rail",
-            discordAppId: "1121201675240210523",
-            discordIconHash: "444d067889922e42b0af99b13e5d5c72",
-            externalIconURL: "",
-            aliases: ["hsr", "honkai", "star rail"],
-            details: "Amphoreus • Trailblaze Lv.70",
-            state: "Hồi Ức Hỗn Độn Tầng 12",
-            symbol: "moon.stars.fill",
-            c1: UIColor(red: 0.34, green: 0.42, blue: 0.95, alpha: 1),
-            c2: UIColor(red: 0.76, green: 0.54, blue: 0.24, alpha: 1)
-        ),
-        FakeGamePreset(
-            id: "wuwa",
-            name: "Wuthering Waves",
-            discordAppId: "1247227126416146462",
-            discordIconHash: "1e7d7e9ca69ea0951467994c581f70f5",
-            externalIconURL: "",
-            aliases: ["wuwa", "wuthering"],
-            details: "Rinascita • UL 80",
-            state: "Tower of Adversity",
-            symbol: "waveform.path.ecg",
-            c1: UIColor(red: 0.14, green: 0.68, blue: 0.76, alpha: 1),
-            c2: UIColor(red: 0.10, green: 0.14, blue: 0.22, alpha: 1)
-        ),
-        FakeGamePreset(
-            id: "zzz",
-            name: "Zenless Zone Zero",
-            discordAppId: "1257819671114289184",
-            discordIconHash: "fb528a20677f93d8f365fac88e3f0713",
-            externalIconURL: "",
-            aliases: ["zzz", "zenless"],
-            details: "New Eridu • Inter-Knot Lv.60",
-            state: "Hollow Zero",
-            symbol: "bolt.circle.fill",
-            c1: UIColor(red: 0.96, green: 0.52, blue: 0.12, alpha: 1),
-            c2: UIColor(red: 0.15, green: 0.15, blue: 0.18, alpha: 1)
-        ),
-        FakeGamePreset(
-            id: "mc",
-            name: "Minecraft",
-            discordAppId: "1402418491272986635",
-            discordIconHash: "166fbad351ecdd02d11a3b464748f66b",
-            externalIconURL: "",
-            aliases: ["mc"],
-            details: "Hardcore Survival",
-            state: "Day 1,000",
-            symbol: "cube.fill",
-            c1: UIColor(red: 0.18, green: 0.72, blue: 0.34, alpha: 1),
-            c2: UIColor(red: 0.36, green: 0.26, blue: 0.16, alpha: 1)
-        ),
-        FakeGamePreset(
-            id: "fc26",
-            name: "EA Sports FC 26",
-            discordAppId: "1421154726023532544",
-            discordIconHash: "e9cd3aff85473f6d4e19ba9bf1b443f7",
-            externalIconURL: "",
-            aliases: ["fc 26", "fifa", "fc online", "fco"],
-            details: "Ultimate Team • Champions",
-            state: "Hiệp 2 • 3 - 1",
-            symbol: "soccerball",
-            c1: UIColor(red: 0.10, green: 0.82, blue: 0.46, alpha: 1),
-            c2: UIColor(red: 0.08, green: 0.12, blue: 0.18, alpha: 1)
-        ),
-        FakeGamePreset(
-            id: "naraka",
-            name: "NARAKA: BLADEPOINT",
-            discordAppId: "1126956844993232987",
-            discordIconHash: "bbd66a8e473704cbbbab872127f08254",
-            externalIconURL: "",
-            aliases: ["naraka"],
-            details: "The Herald's Trial • Asura",
-            state: "Ranked Trios",
-            symbol: "wind",
-            c1: UIColor(red: 0.86, green: 0.18, blue: 0.24, alpha: 1),
-            c2: UIColor(red: 0.16, green: 0.12, blue: 0.14, alpha: 1)
-        ),
-        FakeGamePreset(
-            id: "marvel",
-            name: "Marvel Rivals",
-            discordAppId: "1314395942253756416",
-            discordIconHash: "2dd7882b887306ab5afad03452869ad8",
-            externalIconURL: "",
-            aliases: ["rivals"],
-            details: "Competitive • One Above All",
-            state: "Tokyo 2099 • Convoy",
-            symbol: "bolt.shield.fill",
-            c1: UIColor(red: 0.92, green: 0.20, blue: 0.26, alpha: 1),
-            c2: UIColor(red: 0.18, green: 0.28, blue: 0.68, alpha: 1)
-        ),
-        FakeGamePreset(
-            id: "eldenring",
-            name: "ELDEN RING",
-            discordAppId: "1402418436809953330",
-            discordIconHash: "28c674e1de18e7a100a44559d64a55b8",
-            externalIconURL: "",
-            aliases: ["elden ring"],
-            details: "Shadow of the Erdtree",
-            state: "Enir-Ilim • NG+7",
-            symbol: "sun.max.circle.fill",
-            c1: UIColor(red: 0.84, green: 0.68, blue: 0.24, alpha: 1),
-            c2: UIColor(red: 0.14, green: 0.16, blue: 0.12, alpha: 1)
-        ),
-        FakeGamePreset(
-            id: "playtogether",
-            name: "Play Together",
-            discordAppId: "1330084319661920308",
-            discordIconHash: "1e6b320419cdfb44fad8c22293afe035",
-            externalIconURL: "",
-            aliases: ["play together vng"],
-            details: "Đảo Kaia • Plaza",
-            state: "Đang câu cá hiếm",
-            symbol: "figure.socialdance",
-            c1: UIColor(red: 0.24, green: 0.74, blue: 0.98, alpha: 1),
-            c2: UIColor(red: 0.98, green: 0.52, blue: 0.72, alpha: 1)
-        ),
-        FakeGamePreset(
-            id: "freefire",
-            name: "Free Fire",
-            discordAppId: "1441993244895477830",
-            discordIconHash: "",
-            externalIconURL: "https://is1-ssl.mzstatic.com/image/thumb/Purple211/v4/ef/16/6b/ef166bba-1d69-85f5-ed84-6b7c6e73b55c/AppIcon-1788350393-0-0-1x_U007emarketing-0-8-0-85-220.png/512x512bb.jpg",
-            aliases: ["ff", "garena free fire"],
-            details: "Tử Chiến Xếp Hạng • Đại Kiện Tướng",
-            state: "Đảo Quân Sự • Booyah!",
-            symbol: "flame.circle.fill",
-            c1: UIColor(red: 0.98, green: 0.46, blue: 0.08, alpha: 1),
-            c2: UIColor(red: 0.78, green: 0.12, blue: 0.14, alpha: 1)
-        ),
-        FakeGamePreset(
-            id: "mlbb",
-            name: "Mobile Legends: Bang Bang",
-            discordAppId: "1441992389232165056",
-            discordIconHash: "",
-            externalIconURL: "https://is1-ssl.mzstatic.com/image/thumb/Purple221/v4/4a/38/b0/4a38b030-ac2f-170e-73fa-60a5232b9c1a/AppIcon-0-0-1x_U007emarketing-0-7-0-85-220.png/512x512bb.jpg",
-            aliases: ["mlbb", "mobile legends"],
-            details: "Mythical Immortal • Ranked",
-            state: "Land of Dawn (5v5)",
-            symbol: "sparkles.rectangle.stack.fill",
-            c1: UIColor(red: 0.22, green: 0.48, blue: 0.94, alpha: 1),
-            c2: UIColor(red: 0.86, green: 0.66, blue: 0.18, alpha: 1)
-        ),
-        FakeGamePreset(
-            id: "wildrift",
-            name: "LMHT: Tốc Chiến",
-            discordAppId: "",
-            discordIconHash: "",
-            externalIconURL: "https://is1-ssl.mzstatic.com/image/thumb/Purple211/v4/2d/ae/a3/2daea374-791c-2d94-8662-33b0aaf2a944/AppIcon-0-0-1x_U007emarketing-0-8-0-85-220.png/512x512bb.jpg",
-            aliases: ["toc chien", "tốc chiến", "wild rift", "league of legends: wild rift"],
-            details: "Xếp Hạng Huyền Thoại • Thách Đấu",
-            state: "Trong trận (5v5)",
-            symbol: "bolt.horizontal.circle.fill",
-            c1: UIColor(red: 0.12, green: 0.66, blue: 0.98, alpha: 1),
-            c2: UIColor(red: 0.14, green: 0.24, blue: 0.64, alpha: 1)
-        ),
-        FakeGamePreset(
-            id: "audition",
-            name: "Audition Online",
-            discordAppId: "1441994911107907585",
-            discordIconHash: "60e9ce4d9f59659f11899af5760fc98a",
-            externalIconURL: "",
-            aliases: ["au", "audition"],
-            details: "Choreography 4K • 188 BPM",
-            state: "Perfect x24",
-            symbol: "music.quarternote.3",
-            c1: UIColor(red: 0.96, green: 0.30, blue: 0.68, alpha: 1),
-            c2: UIColor(red: 0.56, green: 0.22, blue: 0.88, alpha: 1)
-        ),
-        FakeGamePreset(
-            id: "cf",
-            name: "Crossfire",
-            discordAppId: "1402416706776989886",
-            discordIconHash: "89bc82482d4f321ab8fae27247d54949",
-            externalIconURL: "",
-            aliases: ["dot kich", "đột kích", "cf"],
-            details: "Đặt Bom C4 • Trạm Phát Sóng",
-            state: "Xếp Hạng • Tổng Tư Lệnh",
-            symbol: "scope",
-            c1: UIColor(red: 0.88, green: 0.36, blue: 0.10, alpha: 1),
-            c2: UIColor(red: 0.18, green: 0.18, blue: 0.20, alpha: 1)
-        ),
-        FakeGamePreset(
-            id: "dota2",
-            name: "Dota 2",
-            discordAppId: "356875988589740042",
-            discordIconHash: "6b4b3fa4c83555d3008de69d33a60588",
-            externalIconURL: "",
-            aliases: ["dota"],
-            details: "Ranked All Pick • Immortal",
-            state: "Phút 38:20",
-            symbol: "flame.fill",
-            c1: UIColor(red: 0.86, green: 0.18, blue: 0.14, alpha: 1),
-            c2: UIColor(red: 0.14, green: 0.12, blue: 0.12, alpha: 1)
-        ),
-        FakeGamePreset(
-            id: "roblox",
-            name: "ROBLOX",
-            discordAppId: "363445589247131668",
-            discordIconHash: "f2b60e350a2097289b3b0b877495e55f",
-            externalIconURL: "",
-            aliases: ["roblox", "blox fruits"],
-            details: "Blox Fruits • Third Sea",
-            state: "Bounty 30,000,000",
-            symbol: "square.grid.2x2.fill",
-            c1: UIColor(red: 0.22, green: 0.24, blue: 0.30, alpha: 1),
-            c2: UIColor(red: 0.08, green: 0.09, blue: 0.12, alpha: 1)
+    static let defaultPlaceholder = FakeGamePreset(
+        id: "lqmb",
+        name: "Arena of Valor",
+        discordAppId: "",
+        discordIconHash: "",
+        externalIconURL: "",
+        aliases: ["lqmb", "aov", "lien quan", "liên quân"],
+        details: "Đấu Xếp Hạng • Chiến Tướng",
+        state: "Trong trận (5v5)",
+        symbol: "shield.lefthalf.filled",
+        c1: UIColor(red: 0.90, green: 0.56, blue: 0.10, alpha: 1),
+        c2: UIColor(red: 0.72, green: 0.16, blue: 0.18, alpha: 1)
+    )
+
+    static func fromRemote(_ dto: RemoteGamePresetDTO) -> FakeGamePreset {
+        let r1 = dto.c1 ?? [0.22, 0.58, 0.96]
+        let r2 = dto.c2 ?? [0.14, 0.24, 0.64]
+        let col1 = UIColor(
+            red: CGFloat(r1.count > 0 ? r1[0] : 0.22),
+            green: CGFloat(r1.count > 1 ? r1[1] : 0.58),
+            blue: CGFloat(r1.count > 2 ? r1[2] : 0.96),
+            alpha: 1.0
         )
-    ]
+        let col2 = UIColor(
+            red: CGFloat(r2.count > 0 ? r2[0] : 0.14),
+            green: CGFloat(r2.count > 1 ? r2[1] : 0.24),
+            blue: CGFloat(r2.count > 2 ? r2[2] : 0.64),
+            alpha: 1.0
+        )
+        return FakeGamePreset(
+            id: dto.id,
+            name: dto.name,
+            discordAppId: dto.app_id ?? "",
+            discordIconHash: dto.icon_hash ?? "",
+            externalIconURL: dto.ext_icon ?? "",
+            aliases: dto.aliases ?? [],
+            details: dto.details ?? "",
+            state: dto.state ?? "",
+            symbol: (dto.symbol?.isEmpty == false) ? dto.symbol! : "gamecontroller.fill",
+            c1: col1,
+            c2: col2
+        )
+    }
+
+    /// Danh sách Game tải động 100% từ Cloudflare Worker (không hardcode ID/URL trong mã nhị phân iOS)
+    static var all: [FakeGamePreset] {
+        let remote = RemoteFeatureVault.shared.gamePresets().map(FakeGamePreset.fromRemote)
+        return remote.isEmpty ? [defaultPlaceholder] : remote
+    }
 
     func renderCoverJPEG() -> (UIImage, Data)? {
         let size = CGSize(width: 512, height: 512)
@@ -794,11 +503,12 @@ final class FakeGameManager: ObservableObject {
         var id: String { rawValue }
     }
 
+    @Published var presets: [FakeGamePreset] = FakeGamePreset.all
     @Published var gameName: String = "Arena of Valor" { didSet { saveSettings() } }
     @Published var detailsText: String = "Đấu Xếp Hạng • Chiến Tướng" { didSet { saveSettings() } }
     @Published var stateText: String = "Trong trận (5v5)" { didSet { saveSettings() } }
     @Published var imageMode: ImageMode = .preset { didSet { saveSettings() } }
-    @Published var selectedPreset: FakeGamePreset = FakeGamePreset.all[0] { didSet { saveSettings() } }
+    @Published var selectedPreset: FakeGamePreset = FakeGamePreset.defaultPlaceholder { didSet { saveSettings() } }
     @Published var customImageURL: String = "" { didSet { saveSettings() } }
     @Published var customAppId: String = "" { didSet { saveSettings() } }
     @Published var prePlayedMinutes: Int = 0 { didSet { saveSettings() } }
@@ -829,6 +539,33 @@ final class FakeGameManager: ObservableObject {
 
     private init() {
         loadSettings()
+        NotificationCenter.default.addObserver(forName: .remoteFeatureVaultDidUpdate, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.syncRemotePresets()
+            }
+        }
+    }
+
+    func syncRemotePresets() {
+        let updated = FakeGamePreset.all
+        self.presets = updated
+        let savedId = UserDefaults.standard.string(forKey: storePrefix + "preset_id") ?? selectedPreset.id
+        isRestoringSettings = true
+        if let byId = updated.first(where: { $0.id == savedId }) {
+            selectedPreset = byId
+        } else if let byName = updated.first(where: { $0.matchesName(gameName) }) {
+            selectedPreset = byName
+        } else if let first = updated.first {
+            selectedPreset = first
+        }
+        isRestoringSettings = false
+    }
+
+    func ensureRemoteCatalogLoaded() async {
+        if RemoteFeatureVault.shared.gamePresets().isEmpty {
+            _ = await LicenseManager.shared.authorizeFeature(.fakeGame)
+        }
+        syncRemotePresets()
     }
 
     /// Tự động nhận diện tựa game chính thức khớp với tên game hiện tại (kể cả khi khách gõ tay hoặc đang chọn Preset)
@@ -836,7 +573,7 @@ final class FakeGameManager: ObservableObject {
         if selectedPreset.matchesName(gameName) {
             return selectedPreset
         }
-        return FakeGamePreset.all.first { $0.matchesName(gameName) }
+        return presets.first { $0.matchesName(gameName) }
     }
 
     /// Preset dùng để lấy ảnh gốc mặc định trên giao diện khi đang ở chế độ `.preset`
@@ -1276,7 +1013,7 @@ final class FakeGameManager: ObservableObject {
     }
 
     func cyclePreset(step: Int) {
-        let all = FakeGamePreset.all
+        let all = presets
         guard !all.isEmpty else { return }
         let idx = all.firstIndex(of: selectedPreset) ?? 0
         let nextIdx = (idx + step + all.count) % all.count
@@ -1408,6 +1145,9 @@ struct ParallelFakeGameDeckCard: View {
 
                 Button {
                     withAnimation(.easeInOut(duration: 0.2)) { showQuickEdit.toggle() }
+                    if showQuickEdit {
+                        Task { await fakeGame.ensureRemoteCatalogLoaded() }
+                    }
                 } label: {
                     Text(showQuickEdit ? "Thu gọn" : "Đổi Game")
                         .font(.caption.bold())
@@ -1425,7 +1165,7 @@ struct ParallelFakeGameDeckCard: View {
                 VStack(alignment: .leading, spacing: 8) {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
-                            ForEach(FakeGamePreset.all) { p in
+                            ForEach(fakeGame.presets) { p in
                                 let sel = (fakeGame.selectedPreset.id == p.id && p.matchesName(fakeGame.gameName))
                                 Button {
                                     fakeGame.applyPreset(p)
@@ -1580,6 +1320,9 @@ struct FakeGameTabView: View {
                 }
             }
             .toolbar(.hidden, for: .navigationBar)
+            .task {
+                await fakeGame.ensureRemoteCatalogLoaded()
+            }
             .sheet(isPresented: $showPhotoPicker) {
                 PhotoLibraryPicker(filterMode: .imagesOnly) { url, _ in
                     fakeGame.handlePickedPhoto(from: url)
@@ -1789,7 +1532,7 @@ struct FakeGameTabView: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    ForEach(FakeGamePreset.all) { preset in
+                    ForEach(fakeGame.presets) { preset in
                         let sel = (fakeGame.selectedPreset.id == preset.id && preset.matchesName(fakeGame.gameName))
                         Button {
                             fakeGame.applyPreset(preset)

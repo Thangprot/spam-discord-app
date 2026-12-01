@@ -14,9 +14,14 @@ enum FeatureScope: String, CaseIterable, Hashable {
     case spam = "spam"
     case voice = "voice"
     case music = "music"
+    case liveMic = "live_mic"
     case fakeGame = "fake_game"
     case botNuke = "bot_nuke"
     case userNuke = "user_nuke"
+}
+
+extension Notification.Name {
+    static let remoteFeatureVaultDidUpdate = Notification.Name("QT.RemoteFeatureVaultDidUpdate")
 }
 
 // ==============================================================================
@@ -79,6 +84,42 @@ struct RemoteVoiceDTO: Codable {
     let rpc_fallback_app_id: String?
 }
 
+struct RemoteAudioDspDTO: Codable {
+    let opus_sample_rate: Int?
+    let opus_channels: Int?
+    let opus_bitrate: Int?
+    let frame_samples: Int?
+    let lookahead_samples: Int?
+    let limiter_ceiling: Float?
+    let mic_hp_hz: Float?
+    let music_hp_hz: Float?
+    let low_xo_hz: Float?
+    let high_xo_hz: Float?
+    let default_vocal_clarity: Float?
+    let max_volume_mult: Float?
+    let max_boost_mult: Float?
+    let max_mic_gain_mult: Float?
+    let robot_mod_hz1: Float?
+    let robot_mod_hz2: Float?
+    let robot_comb_samples: Int?
+    let echo_delay_l: Int?
+    let echo_delay_r: Int?
+}
+
+struct RemoteGamePresetDTO: Codable {
+    let id: String
+    let name: String
+    let app_id: String?
+    let icon_hash: String?
+    let ext_icon: String?
+    let aliases: [String]?
+    let details: String?
+    let state: String?
+    let symbol: String?
+    let c1: [Double]?
+    let c2: [Double]?
+}
+
 struct RemoteConfigDTO: Codable {
     let api_base: String?
     let gateway_url: String?
@@ -96,6 +137,8 @@ struct RemoteConfigDTO: Codable {
     let routes: RemoteRoutesDTO?
     let headers: RemoteHeadersDTO?
     let voice: RemoteVoiceDTO?
+    let audio_dsp: RemoteAudioDspDTO?
+    let game_presets: [RemoteGamePresetDTO]?
 }
 
 struct FeatureAuthResponse: Codable {
@@ -156,13 +199,24 @@ final class RemoteFeatureVault {
     private let lock = NSLock()
     private var _scopes: [FeatureScope: ScopedPermit] = [:]
     private var _externalAssetCache: [String: (assetPath: String, appId: String)] = [:]
+    private var _latestGamePresets: [RemoteGamePresetDTO] = []
 
     private init() {}
 
     func applyScopedConfig(_ dto: RemoteConfigDTO, feature: FeatureScope, featureToken: String, featureExp: Double) {
+        var didUpdatePresets = false
         lock.lock()
         _scopes[feature] = ScopedPermit(config: dto, token: featureToken, exp: featureExp)
+        if let gp = dto.game_presets, !gp.isEmpty {
+            _latestGamePresets = gp
+            didUpdatePresets = true
+        }
         lock.unlock()
+        if didUpdatePresets {
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: .remoteFeatureVaultDidUpdate, object: feature)
+            }
+        }
     }
 
     func hasValidPermit(for scope: FeatureScope) -> Bool {
@@ -176,6 +230,7 @@ final class RemoteFeatureVault {
         lock.lock()
         _scopes.removeAll()
         _externalAssetCache.removeAll()
+        _latestGamePresets.removeAll()
         lock.unlock()
     }
 
@@ -226,6 +281,27 @@ final class RemoteFeatureVault {
 
     func voiceConfig(scope: FeatureScope) -> RemoteVoiceDTO? {
         return validConfig(for: scope)?.voice
+    }
+
+    /// Cấu hình bộ xử lý âm thanh Studio DSP & Opus 192kbps do Cloudflare cấp (bắt buộc có permit hợp lệ của đúng scope!)
+    func audioDspConfig(scope: FeatureScope) -> RemoteAudioDspDTO? {
+        guard SecurityGuard.shared.verifyExecutionPermit() else { return nil }
+        if let direct = validConfig(for: scope)?.audio_dsp {
+            return direct
+        }
+        return nil
+    }
+
+    /// Kho Game mẫu tải động 100% từ Cloudflare Worker (RAM-only, tự xóa sạch khi khóa phiên)
+    func gamePresets(scope: FeatureScope? = nil) -> [RemoteGamePresetDTO] {
+        guard SecurityGuard.shared.verifyExecutionPermit() else { return [] }
+        if let s = scope, let gp = validConfig(for: s)?.game_presets, !gp.isEmpty {
+            return gp
+        }
+        lock.lock()
+        let copy = _latestGamePresets
+        lock.unlock()
+        return copy
     }
 
     func defaultRpcAppIds(scope: FeatureScope) -> [String] {

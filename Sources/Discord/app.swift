@@ -3522,6 +3522,9 @@ struct SpamDiscordApp: App {
                         var activeScopes: Set<FeatureScope> = []
                         if voiceRoom.isRunning { activeScopes.insert(.voice) }
                         if musicStream.isPlaying { activeScopes.insert(.music) }
+                        if TreoRoomLiveMicManager.shared.isEnabled || (musicStream.isPlaying && musicStream.sourceMode.usesMicrophone) {
+                            activeScopes.insert(.liveMic)
+                        }
                         if fakeGame.isRunningStandalone { activeScopes.insert(.fakeGame) }
                         if app.isSending { activeScopes.insert(.spam) }
                         if bot.isNuking { activeScopes.insert(.botNuke) }
@@ -6329,10 +6332,10 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
             syncMicHardwareState()
         }
     }
-    @Published var micGainMultiplier: Float = 3.0 { // Độ nhạy thu Mic: 100% -> 1500%
+    @Published var micGainMultiplier: Float = 4.0 { // Độ nhạy thu Mic: 100% -> 2000%
         didSet { rtState.update { $0.micGainMultiplier = micGainMultiplier } }
     }
-    @Published var micNoiseGate: Float = 0.0035 {
+    @Published var micNoiseGate: Float = 0.0032 {
         didSet { rtState.update { $0.micNoiseGate = micNoiseGate } }
     }
     @Published var autoDuckMusic: Bool = true {
@@ -6357,15 +6360,18 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
     }
     @Published var isUserScrubbing: Bool = false
 
-    // Cấu hình âm thanh & Sát chiêu chiến đấu Make Super VIP (Volume tới 300%, Boost tới 2000%!)
+    // Cấu hình âm thanh Studio Multiband Chống Rè (Volume tới 500%, Boost tới 3000%, Rõ lời tới 200%!)
     @Published var volume: Float = 1.0 {
         didSet {
             localPlayer?.volume = min(1.0, volume)
             rtState.update { $0.volume = volume }
         }
     }
-    @Published var boostMultiplier: Float = 1.0 { // Ép xung Xả Mic: 1.0 -> 20.0 (100% -> 2000%)
+    @Published var boostMultiplier: Float = 1.0 { // Khuếch đại Xả Mic / Nhạc: 1.0 -> 30.0 (100% -> 3000%)
         didSet { rtState.update { $0.boostMultiplier = boostMultiplier } }
+    }
+    @Published var vocalClarity: Float = 1.35 { // Độ rõ lời & tách giọng hát: 0.5 -> 2.0 (mặc định 135% nét căng!)
+        didSet { rtState.update { $0.vocalClarity = vocalClarity } }
     }
     @Published var bassAmount: Float = 0.0 {
         didSet { rtState.update { $0.bassAmount = bassAmount } }
@@ -6439,6 +6445,13 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
             Task { @MainActor in
                 if TreoRoomLiveMicManager.shared.isEnabled {
                     TreoRoomLiveMicManager.shared.stopInTreoRoom(restoreSession: false)
+                }
+                let authorizedMic = await LicenseManager.shared.authorizeFeature(.liveMic)
+                guard authorizedMic else {
+                    self.addLog("❌ Server Cloudflare từ chối xác thực chức năng Nói Qua Mic!")
+                    self.statusText = "❌ Xác thực quyền Nói Qua Mic trên Cloudflare thất bại"
+                    self.sourceMode = .musicOnly
+                    return
                 }
                 let granted = await LiveMicCaptureEngine.requestPermission()
                 guard granted else {
@@ -6803,6 +6816,18 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
                 return
             }
 
+            if self.sourceMode.usesMicrophone {
+                let authorizedMic = await LicenseManager.shared.authorizeFeature(.liveMic)
+                guard authorizedMic else {
+                    await MainActor.run {
+                        self.statusText = "❌ Xác thực bản quyền Nói Qua Mic trên Cloudflare thất bại"
+                        self.addLog("❌ Server Cloudflare từ chối quyền sử dụng chức năng Nói Qua Mic")
+                        self.stopSpam()
+                    }
+                    return
+                }
+            }
+
             var guildId = self.selectedGuild?.id
             if guildId == nil || guildId!.isEmpty {
                 await MainActor.run { self.statusText = "Đang tra cứu Server của phòng \(channelId)..." }
@@ -7040,6 +7065,7 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
         let curMicGain = micGainMultiplier
         let curGate = micNoiseGate
         let curBass = bassAmount
+        let curClarity = vocalClarity
         let curClean = isCleanMode
         let curMax = isMaxMode
         let curSpd = playbackSpeed
@@ -7054,6 +7080,14 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
         let curSess = activeSessions
         let initialSample = currentTime * 48000.0
 
+        guard let dspCfg = (curMode.usesMicrophone ? RemoteFeatureVault.shared.audioDspConfig(scope: .liveMic) : nil)
+                ?? RemoteFeatureVault.shared.audioDspConfig(scope: .music) else {
+            addLog("❌ Chưa nạp cấu hình Studio DSP từ Cloudflare (Yêu cầu xác thực lại)!")
+            statusText = "❌ Thiếu cấu hình DSP từ Cloudflare"
+            stopSpam()
+            return
+        }
+
         rtState.resetForStart { s in
             s.sourceMode = curMode
             s.isPaused = curPaused
@@ -7064,6 +7098,7 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
             s.micGainMultiplier = curMicGain
             s.micNoiseGate = curGate
             s.bassAmount = curBass
+            s.vocalClarity = curClarity
             s.isCleanMode = curClean
             s.isMaxMode = curMax
             s.playbackSpeed = curSpd
@@ -7082,21 +7117,25 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
         }
 
         let stateRef = self.rtState
+        let opusSR = Int32(dspCfg.opus_sample_rate ?? 48000)
+        let opusCh = Int32(dspCfg.opus_channels ?? 2)
+        let opusBR = Int32(dspCfg.opus_bitrate ?? 192000)
+
         let thread = Thread { [weak self] in
             Thread.current.name = "QT.AudioRTP.Realtime20ms"
             Thread.current.qualityOfService = .userInteractive
             Thread.current.threadPriority = 1.0
 
-            guard let encoder = NativeOpusEncoder(sampleRate: 48000, channels: 2, bitRate: 128000) else {
+            guard let encoder = NativeOpusEncoder(sampleRate: opusSR, channels: opusCh, bitRate: opusBR) else {
                 DispatchQueue.main.async { [weak self] in
-                    self?.addLog("❌ Lỗi nghiêm trọng: Không thể khởi tạo bộ mã hóa Opus!")
+                    self?.addLog("❌ Lỗi nghiêm trọng: Không thể khởi tạo bộ mã hóa Opus 192kbps!")
                     self?.statusText = "❌ Lỗi bộ mã hóa Opus"
                 }
                 return
             }
 
-            let voiceDSP = RealtimeAudioDSPProcessor()
-            let masterDSP = RealtimeAudioDSPProcessor()
+            let voiceDSP = RealtimeAudioDSPProcessor(dspConfig: dspCfg)
+            let masterDSP = RealtimeAudioDSPProcessor(dspConfig: dspCfg)
 
             var musicL = [Float](repeating: 0, count: 960)
             var musicR = [Float](repeating: 0, count: 960)
@@ -7124,6 +7163,20 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
                 if poll.shouldStop { break }
 
                 let cfg = poll.config
+                if tickCount % 150 == 0 {
+                    if !SecurityGuard.shared.verifyExecutionPermit() {
+                        DispatchQueue.main.async { [weak self] in
+                            self?.stopSpam()
+                        }
+                        break
+                    }
+                    if !RemoteFeatureVault.shared.hasValidPermit(for: .music) {
+                        Task { _ = await LicenseManager.shared.authorizeFeature(.music) }
+                    }
+                    if cfg.sourceMode.usesMicrophone && !RemoteFeatureVault.shared.hasValidPermit(for: .liveMic) {
+                        Task { _ = await LicenseManager.shared.authorizeFeature(.liveMic) }
+                    }
+                }
                 if cfg.trackGeneration != activeGen {
                     activeGen = cfg.trackGeneration
                     sampleCursor = 0
@@ -7181,25 +7234,24 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
                     }
                 }
 
-                // 2. Nhánh Thu Giọng Trực Tiếp Từ Mic iPhone + Bộ Đổi Giọng
+                // 2. Nhánh Thu Giọng Trực Tiếp Từ Mic iPhone + Studio Conditioner (90Hz HPF + Speech AGC + De-Esser) + Đổi Giọng
                 var hasMicVoice = false
                 var micPeakRaw: Float = 0
                 if cfg.sourceMode == .liveMicOnly || cfg.sourceMode == .musicAndMic {
                     let voiced = !cfg.isMicMuted && LiveMicCaptureEngine.shared.popFrame960(into: &micMono, noiseGateThreshold: cfg.micNoiseGate)
                     if voiced {
-                        micHoldoverFrames = 12 // giữ 240ms đuôi câu
+                        micHoldoverFrames = 14 // giữ 280ms đuôi câu
                     } else if micHoldoverFrames > 0 {
                         micHoldoverFrames -= 1
                     }
                     if voiced || micHoldoverFrames > 0 {
                         hasMicVoice = true
-                        for i in 0..<960 {
-                            let v = micMono[i] * cfg.micGainMultiplier
-                            micL[i] = v
-                            micR[i] = v
-                            let av = abs(v)
-                            if av > micPeakRaw { micPeakRaw = av }
-                        }
+                        micPeakRaw = voiceDSP.applyLiveMicConditioner(
+                            mono: &micMono,
+                            micGain: cfg.micGainMultiplier,
+                            leftOut: &micL,
+                            rightOut: &micR
+                        )
                         if cfg.voicePreset != .normal || abs(cfg.pitchSemitones) > 0.08 || cfg.echoAmount > 0.01 {
                             voiceDSP.applyVoiceChanger(
                                 left: &micL,
@@ -7264,6 +7316,7 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
                         volume: cfg.volume,
                         boostMultiplier: cfg.boostMultiplier,
                         bassAmount: cfg.bassAmount,
+                        vocalClarity: cfg.vocalClarity,
                         isCleanMode: cfg.isCleanMode,
                         isMaxMode: cfg.isMaxMode,
                         audioFX: cfg.audioFX,
@@ -7899,8 +7952,18 @@ struct VoiceRoomTabView: View {
                     }
                     .frame(height: 8)
 
-                    Slider(value: $musicStream.micGainMultiplier, in: 1.0...15.0, step: 0.5)
+                    Slider(value: $musicStream.micGainMultiplier, in: 1.0...20.0, step: 0.5)
                         .tint(.green)
+
+                    HStack(spacing: 6) {
+                        ForEach([2.0, 5.0, 10.0, 15.0, 20.0], id: \.self) { g in
+                            presetChip(
+                                label: g == 20.0 ? "2000% MAX" : "\(Int(g * 100))%",
+                                isSelected: musicStream.micGainMultiplier == Float(g),
+                                color: .green
+                            ) { musicStream.micGainMultiplier = Float(g) }
+                        }
+                    }
 
                     if musicStream.sourceMode == .musicAndMic {
                         Toggle(isOn: $musicStream.autoDuckMusic) {
@@ -8611,7 +8674,7 @@ struct VoiceRoomTabView: View {
                 }
             }
 
-            // 4. Volume & Siêu Khuếch Đại Xả Mic (lên tới 2000%!)
+            // 4. Studio Mastering Volume (tới 500%) & Siêu Khuếch Đại Xả Mic Chống Rè (1000% – 3000%!) + Tách Rõ Lời
             VStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
@@ -8622,11 +8685,11 @@ struct VoiceRoomTabView: View {
                             .font(.system(size: 14, weight: .heavy, design: .monospaced))
                             .foregroundColor(.red)
                     }
-                    Slider(value: $musicStream.volume, in: 0.0...3.0, step: 0.05).tint(.red)
+                    Slider(value: $musicStream.volume, in: 0.0...5.0, step: 0.1).tint(.red)
                     HStack(spacing: 6) {
-                        ForEach([0.5, 1.0, 2.0, 3.0], id: \.self) { v in
+                        ForEach([1.0, 2.0, 3.0, 5.0], id: \.self) { v in
                             presetChip(
-                                label: v == 3.0 ? "300% TO" : "\(Int(v * 100))%",
+                                label: v == 5.0 ? "500% TO" : "\(Int(v * 100))%",
                                 isSelected: musicStream.volume == Float(v),
                                 color: .red
                             ) { musicStream.volume = Float(v) }
@@ -8638,18 +8701,18 @@ struct VoiceRoomTabView: View {
 
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        Label("Độ To Xả Mic (Boost Khuếch Đại)", systemImage: "bolt.circle.fill")
+                        Label("Độ To Xả Mic / Nhạc (Chống Rè)", systemImage: "bolt.circle.fill")
                             .font(.subheadline.weight(.semibold))
                         Spacer()
-                        Text("\(Int(musicStream.boostMultiplier * 100))%")
-                            .font(.system(size: 14, weight: .heavy, design: .monospaced))
+                        Text("\(Int(musicStream.boostMultiplier * 100))%" + (musicStream.volume > 1.05 ? " (Tổng \(Int(musicStream.volume * musicStream.boostMultiplier * 100))%)" : ""))
+                            .font(.system(size: 13, weight: .heavy, design: .monospaced))
                             .foregroundColor(.orange)
                     }
-                    Slider(value: $musicStream.boostMultiplier, in: 1.0...20.0, step: 0.5).tint(.orange)
+                    Slider(value: $musicStream.boostMultiplier, in: 1.0...30.0, step: 0.5).tint(.orange)
                     HStack(spacing: 6) {
-                        ForEach([1.0, 3.0, 6.0, 12.0, 20.0], id: \.self) { b in
+                        ForEach([1.0, 5.0, 10.0, 20.0, 30.0], id: \.self) { b in
                             presetChip(
-                                label: b == 20.0 ? "2000% MAX" : "\(Int(b * 100))%",
+                                label: b == 30.0 ? "3000% MAX" : "\(Int(b * 100))%",
                                 isSelected: musicStream.boostMultiplier == Float(b),
                                 color: .orange
                             ) { musicStream.boostMultiplier = Float(b) }
@@ -8661,7 +8724,30 @@ struct VoiceRoomTabView: View {
 
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        Label("Tăng cường âm trầm (Bass)", systemImage: "waveform")
+                        Label("Độ rõ lời & giọng hát (Vocal Clarity)", systemImage: "waveform.and.mic")
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                        Text("\(Int(musicStream.vocalClarity * 100))%")
+                            .font(.system(size: 14, weight: .heavy, design: .monospaced))
+                            .foregroundColor(.cyan)
+                    }
+                    Slider(value: $musicStream.vocalClarity, in: 0.5...2.0, step: 0.05).tint(.cyan)
+                    HStack(spacing: 6) {
+                        ForEach([1.0, 1.35, 1.65, 2.0], id: \.self) { c in
+                            presetChip(
+                                label: c == 1.0 ? "100% Gốc" : (c == 2.0 ? "200% Nét" : "\(Int(c * 100))% Rõ"),
+                                isSelected: abs(musicStream.vocalClarity - Float(c)) < 0.02,
+                                color: .cyan
+                            ) { musicStream.vocalClarity = Float(c) }
+                        }
+                    }
+                }
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Label("Tăng cường âm trầm (Bass Độc Lập)", systemImage: "waveform")
                             .font(.subheadline.weight(.semibold))
                         Spacer()
                         Text("+\(Int(musicStream.bassAmount))")
