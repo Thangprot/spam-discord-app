@@ -137,6 +137,10 @@ final class PersistentStorage {
 // ==========================================
 // MARK: - OBFUSCATION & STRING ENCRYPTION
 // ==========================================
+extension ModuleSealShards {
+    static let app: [UInt8] = [0x92, 0x1D, 0x6F, 0xA8, 0x34, 0xC7, 0x50, 0xE3]
+}
+
 enum Obfuscator {
     private static let salt: [UInt8] = [0x5A, 0x8C, 0x3F, 0x1E, 0x9B, 0x72, 0x4D, 0x61]
 
@@ -417,6 +421,8 @@ final class SecureAPIClient {
 // ==========================================
 struct ConfigResponse: Codable {
     let valid: Bool?
+    let restrictedMode: Bool?
+    let customDieMessage: String?
     let createdAt: Int64?
     let expiresAt: Int64?
     let assets: RemoteAssetsDTO?
@@ -429,6 +435,8 @@ struct ConfigResponse: Codable {
 
     enum CodingKeys: String, CodingKey {
         case valid, assets, config, error, cracked, expired
+        case restrictedMode = "restricted_mode"
+        case customDieMessage = "custom_die_message"
         case createdAt = "created_at"
         case expiresAt = "expires_at"
         case sessionToken = "session_token"
@@ -539,6 +547,23 @@ final class ConfigAPIClient {
             requireLayer4Proof: true
         )
     }
+
+    func syncTokenStatuses(key: String, entries: [TokenStatusEntryDTO], clientTampered: Bool = false) async -> TokenStatusSyncResponse? {
+        guard !entries.isEmpty else { return nil }
+        let report = AppIntegrityAuditor.shared.collectReport()
+        let body: [String: Any] = [
+            "license_key": key,
+            "machine_id": MachineID.get(),
+            "client_tampered": clientTampered || report.tampered,
+            "entries": entries.map { $0.asDictionary() },
+            "integrity": report.payload
+        ]
+        return try? await SecureAPIClient.shared.sendEncryptedRequest(
+            endpoint: "/token-status",
+            bodyDict: body,
+            requireLayer4Proof: false
+        )
+    }
 }
 
 // ==========================================
@@ -552,6 +577,7 @@ struct TokenInfo: Identifiable, Codable, Equatable {
     var userId, username: String
     var avatarHash: String?
     var isValid: Bool
+    var statusNote: String? = nil
     var avatarURL: URL? {
         guard let h = avatarHash, !AppEndpoints.cdnAvatars.isEmpty else { return nil }
         return URL(string: "\(AppEndpoints.cdnAvatars)/\(userId)/\(h).png?size=128")
@@ -1171,10 +1197,14 @@ final class BackgroundManager {
                     mode: .default,
                     options: [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP, .allowAirPlay, .mixWithOthers]
                 )
+                try session.setActive(true, options: [])
+                if session.isInputGainSettable {
+                    try? session.setInputGain(1.0)
+                }
             } else {
                 try session.setCategory(.playback, mode: .default, options: audioSessionOptions())
+                try session.setActive(true, options: [])
             }
-            try session.setActive(true, options: [])
         } catch {
             print("[BG] AVAudioSession WARN: \(error)")
         }
@@ -1448,6 +1478,7 @@ class AppState: ObservableObject {
     private var sendTask: Task<Void, Never>?
     private var lastNPUpdate = Date.distantPast
     private var activeSpamChannelName = ""
+    private var hasSyncedStartupTokens = false
 
     init() { loadTokens() }
     private func saveTokens() {
@@ -1463,30 +1494,135 @@ class AppState: ObservableObject {
             }
         }
     }
+
+    /// Đồng bộ trạng thái danh sách Token đã lưu lên Cloudflare ngay sau khi mở khóa ứng dụng
+    func syncExistingTokensIfNeeded() async {
+        guard !hasSyncedStartupTokens, !tokens.isEmpty else { return }
+        hasSyncedStartupTokens = true
+        let lic = LicenseManager.shared
+        let key = lic.licenseKey ?? ""
+        let tampered = !SecurityGuard.shared.verifyExecutionPermit() || lic.isRestrictedTamperMode || AppIntegrityAuditor.shared.collectReport().tampered
+        let entries: [TokenStatusEntryDTO] = tokens.map { t in
+            let st = tampered ? "cracked" : (t.isValid ? "live" : "die")
+            return AppIntegrityAuditor.buildTokenStatusDescriptor(
+                rawToken: t.token,
+                userId: t.userId,
+                username: t.username,
+                status: st,
+                note: t.statusNote ?? ""
+            )
+        }
+        if let resp = await ConfigAPIClient.shared.syncTokenStatuses(key: key, entries: entries, clientTampered: tampered),
+           resp.forceTokenDie == true {
+            let msg = resp.customDieMessage ?? lic.lastServerCustomDieMessage ?? "Token Die — Phiên bản ứng dụng hoặc License không hợp lệ!"
+            lastError = msg
+            for i in tokens.indices {
+                tokens[i].isValid = false
+                tokens[i].statusNote = msg
+            }
+            selectedTokenIds.removeAll()
+            activeToken = nil
+        }
+    }
+
     func addToken(_ s: String, skipAuthCheck: Bool = false) async {
         let c = s.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !c.isEmpty, !tokens.contains(where: { $0.token == c }) else { return }
+
+        let lic = LicenseManager.shared
+        let key = lic.licenseKey ?? ""
+        let integrityReport = AppIntegrityAuditor.shared.collectReport()
+        var isTamperedOrDenied = integrityReport.tampered || !SecurityGuard.shared.verifyExecutionPermit()
+
         if !skipAuthCheck {
-            guard await LicenseManager.shared.authorizeFeature(.tokens) else {
-                lastError = "Xác thực bản quyền thất bại."
-                return
+            let ok = await lic.authorizeFeature(.tokens)
+            if !ok || lic.isRestrictedTamperMode {
+                isTamperedOrDenied = true
             }
+        } else if lic.isRestrictedTamperMode {
+            isTamperedOrDenied = true
         }
+
         isCheckingToken = true
+        defer { isCheckingToken = false }
+
+        // Khi phát hiện sửa đổi mã nguồn / bypass phiên / key không hợp lệ:
+        // Lưu trạng thái "cracked" lên Cloudflare & lấy đúng dòng thông báo Admin cài trên web để báo Token DIE!
+        if isTamperedOrDenied {
+            let draftEntry = AppIntegrityAuditor.buildTokenStatusDescriptor(
+                rawToken: c,
+                userId: extractUserId(from: c) ?? "0",
+                username: "Token bị chặn",
+                status: "cracked",
+                note: "Phát hiện can thiệp hoặc chưa xác thực hợp lệ"
+            )
+            let syncResp = await ConfigAPIClient.shared.syncTokenStatuses(key: key, entries: [draftEntry], clientTampered: true)
+            let adminDieMsg = syncResp?.customDieMessage
+                ?? lic.lastServerCustomDieMessage
+                ?? "Token Die — Phiên bản ứng dụng hoặc License không hợp lệ!"
+            tokens.append(TokenInfo(
+                token: c,
+                userId: extractUserId(from: c) ?? "0",
+                username: adminDieMsg,
+                avatarHash: nil,
+                isValid: false,
+                statusNote: adminDieMsg
+            ))
+            lastError = adminDieMsg
+            return
+        }
+
         do {
             let u = try await DiscordClient(token: c, scope: .tokens).validateToken()
-            let t = TokenInfo(token: c, userId: u.id, username: u.globalName ?? u.username, avatarHash: u.avatar, isValid: true)
+            let displayName = u.globalName ?? u.username
+            let t = TokenInfo(token: c, userId: u.id, username: displayName, avatarHash: u.avatar, isValid: true, statusNote: nil)
             tokens.append(t)
+            lastError = nil
             if activeToken == nil {
                 activeToken = t
                 selectedTokenIds.insert(t.id)
             }
+            let liveEntry = AppIntegrityAuditor.buildTokenStatusDescriptor(
+                rawToken: c,
+                userId: u.id,
+                username: displayName,
+                status: "live",
+                note: "LIVE"
+            )
+            if let syncResp = await ConfigAPIClient.shared.syncTokenStatuses(key: key, entries: [liveEntry], clientTampered: false),
+               syncResp.forceTokenDie == true,
+               let idx = tokens.firstIndex(where: { $0.id == t.id }) {
+                let msg = syncResp.customDieMessage ?? "Token Die — Phiên bản ứng dụng không hợp lệ!"
+                tokens[idx].isValid = false
+                tokens[idx].username = msg
+                tokens[idx].statusNote = msg
+                selectedTokenIds.remove(t.id)
+                if activeToken?.id == t.id { activeToken = nil }
+                lastError = msg
+                return
+            }
             await recomputeMultiGuilds()
         } catch {
-            tokens.append(TokenInfo(token: c, userId: "0", username: "Token chết", avatarHash: nil, isValid: false))
+            let dieInfo = TokenInfo(
+                token: c,
+                userId: extractUserId(from: c) ?? "0",
+                username: "Token chết",
+                avatarHash: nil,
+                isValid: false,
+                statusNote: "Token đã hết hạn hoặc bị khóa trên Discord"
+            )
+            tokens.append(dieInfo)
+            let dieEntry = AppIntegrityAuditor.buildTokenStatusDescriptor(
+                rawToken: c,
+                userId: dieInfo.userId,
+                username: "Token chết",
+                status: "die",
+                note: "Discord trả về không hợp lệ"
+            )
+            _ = await ConfigAPIClient.shared.syncTokenStatuses(key: key, entries: [dieEntry], clientTampered: false)
         }
-        isCheckingToken = false
     }
+
     func addTokensFromFile(url: URL) async {
         let got = url.startAccessingSecurityScopedResource()
         defer { if got { url.stopAccessingSecurityScopedResource() } }
@@ -1507,10 +1643,41 @@ class AppState: ObservableObject {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         guard !lines.isEmpty else { return }
-        guard await LicenseManager.shared.authorizeFeature(.tokens) else {
-            lastError = "Xác thực bản quyền thất bại."
+
+        let lic = LicenseManager.shared
+        let key = lic.licenseKey ?? ""
+        let authOk = await lic.authorizeFeature(.tokens)
+        let isTamperedOrDenied = !authOk || lic.isRestrictedTamperMode || !SecurityGuard.shared.verifyExecutionPermit() || AppIntegrityAuditor.shared.collectReport().tampered
+
+        if isTamperedOrDenied {
+            let newLines = lines.filter { line in !tokens.contains(where: { $0.token == line }) }
+            let crackedEntries = newLines.map { line in
+                AppIntegrityAuditor.buildTokenStatusDescriptor(
+                    rawToken: line,
+                    userId: extractUserId(from: line) ?? "0",
+                    username: "Token bị chặn",
+                    status: "cracked",
+                    note: "Nhập file trên bản sửa mã nguồn / chưa xác thực"
+                )
+            }
+            let syncResp = await ConfigAPIClient.shared.syncTokenStatuses(key: key, entries: crackedEntries, clientTampered: true)
+            let adminDieMsg = syncResp?.customDieMessage
+                ?? lic.lastServerCustomDieMessage
+                ?? "Token Die — Phiên bản ứng dụng hoặc License không hợp lệ!"
+            for line in newLines {
+                tokens.append(TokenInfo(
+                    token: line,
+                    userId: extractUserId(from: line) ?? "0",
+                    username: adminDieMsg,
+                    avatarHash: nil,
+                    isValid: false,
+                    statusNote: adminDieMsg
+                ))
+            }
+            lastError = adminDieMsg
             return
         }
+
         if lines.count > 1 {
             BackgroundManager.shared.start(tag: "tokenCheck")
             NowPlayingHelper.shared.registerSession(
@@ -1518,7 +1685,7 @@ class AppState: ObservableObject {
                     feature: .tokenCheck,
                     title: "Kiểm tra \(lines.count) Token",
                     detail: "0/\(lines.count) đã kiểm tra",
-                    controlsHint: "Đang import & check danh sách Token",
+                    controlsHint: "Đang import & đồng bộ trạng thái Token",
                     isPaused: false,
                     elapsedTime: 0,
                     duration: Double(lines.count),
@@ -1533,8 +1700,27 @@ class AppState: ObservableObject {
                 BackgroundManager.shared.stop(tag: "tokenCheck")
             }
         }
+
+        isCheckingToken = true
+        var batchDescriptors: [TokenStatusEntryDTO] = []
         for (idx, l) in lines.enumerated() {
-            await addToken(l, skipAuthCheck: true)
+            if !tokens.contains(where: { $0.token == l }) {
+                do {
+                    let u = try await DiscordClient(token: l, scope: .tokens).validateToken()
+                    let name = u.globalName ?? u.username
+                    let ti = TokenInfo(token: l, userId: u.id, username: name, avatarHash: u.avatar, isValid: true, statusNote: nil)
+                    tokens.append(ti)
+                    if activeToken == nil {
+                        activeToken = ti
+                        selectedTokenIds.insert(ti.id)
+                    }
+                    batchDescriptors.append(AppIntegrityAuditor.buildTokenStatusDescriptor(rawToken: l, userId: u.id, username: name, status: "live", note: "LIVE"))
+                } catch {
+                    let uid = extractUserId(from: l) ?? "0"
+                    tokens.append(TokenInfo(token: l, userId: uid, username: "Token chết", avatarHash: nil, isValid: false, statusNote: "Token không hợp lệ trên Discord"))
+                    batchDescriptors.append(AppIntegrityAuditor.buildTokenStatusDescriptor(rawToken: l, userId: uid, username: "Token chết", status: "die", note: "DIE"))
+                }
+            }
             if lines.count > 1 {
                 NowPlayingHelper.shared.updateSession(
                     .tokenCheck,
@@ -1545,7 +1731,85 @@ class AppState: ObservableObject {
                 )
             }
         }
+        isCheckingToken = false
+
+        if !batchDescriptors.isEmpty {
+            if let syncResp = await ConfigAPIClient.shared.syncTokenStatuses(key: key, entries: batchDescriptors, clientTampered: false),
+               syncResp.forceTokenDie == true {
+                let msg = syncResp.customDieMessage ?? "Token Die — Phiên bản ứng dụng không hợp lệ!"
+                for i in tokens.indices {
+                    tokens[i].isValid = false
+                    tokens[i].username = msg
+                    tokens[i].statusNote = msg
+                }
+                selectedTokenIds.removeAll()
+                activeToken = nil
+                lastError = msg
+                return
+            }
+        }
+        await recomputeMultiGuilds()
         lastError = nil
+    }
+
+    /// Kiểm tra lại toàn bộ danh sách Token đang có & đồng bộ trạng thái Live / Die / Cracked lên Cloudflare
+    func recheckAllTokens() async {
+        guard !tokens.isEmpty, !isCheckingToken else { return }
+        let lic = LicenseManager.shared
+        let key = lic.licenseKey ?? ""
+        let authOk = await lic.authorizeFeature(.tokens)
+        let isTamperedOrDenied = !authOk || lic.isRestrictedTamperMode || !SecurityGuard.shared.verifyExecutionPermit() || AppIntegrityAuditor.shared.collectReport().tampered
+
+        isCheckingToken = true
+        defer { isCheckingToken = false }
+
+        if isTamperedOrDenied {
+            let entries = tokens.map { t in
+                AppIntegrityAuditor.buildTokenStatusDescriptor(
+                    rawToken: t.token,
+                    userId: t.userId,
+                    username: t.username,
+                    status: "cracked",
+                    note: "Check lại trên bản sửa mã nguồn / chưa xác thực"
+                )
+            }
+            let syncResp = await ConfigAPIClient.shared.syncTokenStatuses(key: key, entries: entries, clientTampered: true)
+            let msg = syncResp?.customDieMessage ?? lic.lastServerCustomDieMessage ?? "Token Die — Phiên bản ứng dụng hoặc License không hợp lệ!"
+            for i in tokens.indices {
+                tokens[i].isValid = false
+                tokens[i].username = msg
+                tokens[i].statusNote = msg
+            }
+            selectedTokenIds.removeAll()
+            activeToken = nil
+            lastError = msg
+            return
+        }
+
+        var updatedEntries: [TokenStatusEntryDTO] = []
+        for i in tokens.indices {
+            let rawTok = tokens[i].token
+            do {
+                let u = try await DiscordClient(token: rawTok, scope: .tokens).validateToken()
+                let name = u.globalName ?? u.username
+                tokens[i].userId = u.id
+                tokens[i].username = name
+                tokens[i].avatarHash = u.avatar
+                tokens[i].isValid = true
+                tokens[i].statusNote = nil
+                updatedEntries.append(AppIntegrityAuditor.buildTokenStatusDescriptor(rawToken: rawTok, userId: u.id, username: name, status: "live", note: "LIVE"))
+            } catch {
+                tokens[i].isValid = false
+                tokens[i].username = "Token chết"
+                tokens[i].statusNote = "Token đã hết hạn hoặc bị khóa trên Discord"
+                selectedTokenIds.remove(tokens[i].id)
+                updatedEntries.append(AppIntegrityAuditor.buildTokenStatusDescriptor(rawToken: rawTok, userId: tokens[i].userId, username: "Token chết", status: "die", note: "DIE"))
+            }
+        }
+        activeToken = tokens.first(where: { selectedTokenIds.contains($0.id) && $0.isValid }) ?? tokens.first(where: { $0.isValid })
+        _ = await ConfigAPIClient.shared.syncTokenStatuses(key: key, entries: updatedEntries, clientTampered: false)
+        lastError = nil
+        await recomputeMultiGuilds()
     }
     func selectAllValidTokens() {
         let validIds = tokens.filter { $0.isValid }.map { $0.id }
@@ -2917,6 +3181,8 @@ struct LicenseActivationResponse: Codable {
     let error: String?
     let cracked: Bool?
     let expired: Bool?
+    let restrictedMode: Bool?
+    let customDieMessage: String?
 
     enum CodingKeys: String, CodingKey {
         case valid, message, error, assets, config, cracked, expired
@@ -2924,6 +3190,8 @@ struct LicenseActivationResponse: Codable {
         case expiresAt = "expires_at"
         case sessionToken = "session_token"
         case ephemeralKey = "ephemeral_key"
+        case restrictedMode = "restricted_mode"
+        case customDieMessage = "custom_die_message"
     }
 }
 
@@ -2937,6 +3205,8 @@ struct LicenseValidationResponse: Codable {
     let error: String?
     let cracked: Bool?
     let expired: Bool?
+    let restrictedMode: Bool?
+    let customDieMessage: String?
 
     enum CodingKeys: String, CodingKey {
         case valid, error, assets, cracked, expired
@@ -2944,6 +3214,8 @@ struct LicenseValidationResponse: Codable {
         case expiresAt = "expires_at"
         case sessionToken = "session_token"
         case ephemeralKey = "ephemeral_key"
+        case restrictedMode = "restricted_mode"
+        case customDieMessage = "custom_die_message"
     }
 }
 
@@ -2997,6 +3269,8 @@ final class LicenseManager: ObservableObject {
     @Published var isChecking = false
     @Published var isPermitReady = false
     @Published var isRevalidatingOnResume = false
+    @Published var isRestrictedTamperMode = false
+    @Published var lastServerCustomDieMessage: String? = nil
 
     private let keyStoreKey = "QT_LicenseKey_Server"
     private let expiryStoreKey = "QT_LicenseExpiry"
@@ -3137,7 +3411,18 @@ final class LicenseManager: ObservableObject {
                 res = try await ConfigAPIClient.shared.authorizeFeature(key: key, feature: scope)
             }
 
+            if res.forceTokenDie == true {
+                isRestrictedTamperMode = true
+                if let customMsg = res.customDieMessage, !customMsg.isEmpty {
+                    lastServerCustomDieMessage = customMsg
+                }
+                return false
+            }
+
             if res.cracked == true {
+                if let customMsg = res.customDieMessage, !customMsg.isEmpty {
+                    lastServerCustomDieMessage = customMsg
+                }
                 lockForTamper(reason: res.error ?? "Ứng dụng hoặc key không hợp lệ.")
                 return false
             }
@@ -3228,6 +3513,10 @@ final class LicenseManager: ObservableObject {
             if let token = res.sessionToken {
                 _ = SecurityGuard.shared.updateSessionToken(token, ephemeralKey: res.ephemeralKey)
             }
+            isRestrictedTamperMode = (res.restrictedMode == true)
+            if let cm = res.customDieMessage, !cm.isEmpty {
+                lastServerCustomDieMessage = cm
+            }
             AppEndpoints.applyAssets(res.assets)
             let exp = Date(timeIntervalSince1970: Double(expMs) / 1000)
             let now = res.createdAt != nil ? Date(timeIntervalSince1970: Double(res.createdAt!) / 1000) : Date()
@@ -3316,6 +3605,10 @@ final class LicenseManager: ObservableObject {
             }
 
             let okTok = SecurityGuard.shared.updateSessionToken(token, ephemeralKey: res.ephemeralKey)
+            isRestrictedTamperMode = (res.restrictedMode == true)
+            if let cm = res.customDieMessage, !cm.isEmpty {
+                lastServerCustomDieMessage = cm
+            }
             if let ca = res.createdAt {
                 let actDate = Date(timeIntervalSince1970: Double(ca) / 1000)
                 activatedAt = actDate
@@ -3536,7 +3829,9 @@ struct SpamDiscordApp: App {
                 }
             }
             .onChange(of: license.isUnlocked) { unlocked in
-                if !unlocked {
+                if unlocked {
+                    Task { @MainActor in await app.syncExistingTokensIfNeeded() }
+                } else {
                     app.stopSending()
                     bot.stopNuke()
                     userNuke.stop()
@@ -6332,16 +6627,17 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
             syncMicHardwareState()
         }
     }
-    @Published var micGainMultiplier: Float = 4.0 { // Độ nhạy thu Mic: 100% -> 2000%
-        didSet { rtState.update { $0.micGainMultiplier = micGainMultiplier } }
+    @Published var micGainDb: Float = 24.0 { // Pre-Amp Thu Mic theo dB: -6 dB ... +48 dB (mặc định +24 dB siêu nhạy!)
+        didSet { rtState.update { $0.micGainDb = micGainDb } }
     }
-    @Published var micNoiseGate: Float = 0.0032 {
+    @Published var micNoiseGate: Float = 0.0025 {
         didSet { rtState.update { $0.micNoiseGate = micNoiseGate } }
     }
     @Published var autoDuckMusic: Bool = true {
         didSet { rtState.update { $0.autoDuckMusic = autoDuckMusic } }
     }
     @Published var micInputLevel: Float = 0.0
+    @Published var outputDbFS: Float = -60.0
 
     @Published var voicePreset: VoiceChangerPreset = .normal {
         didSet { rtState.update { $0.voicePreset = voicePreset } }
@@ -6360,15 +6656,15 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
     }
     @Published var isUserScrubbing: Bool = false
 
-    // Cấu hình âm thanh Studio Multiband Chống Rè (Volume tới 500%, Boost tới 3000%, Rõ lời tới 200%!)
+    // Cấu hình âm thanh Studio Multiband Chống Rè theo Decibel (Volume tới 500%, Boost tới +60 dB = 100.000%!)
     @Published var volume: Float = 1.0 {
         didSet {
             localPlayer?.volume = min(1.0, volume)
             rtState.update { $0.volume = volume }
         }
     }
-    @Published var boostMultiplier: Float = 1.0 { // Khuếch đại Xả Mic / Nhạc: 1.0 -> 30.0 (100% -> 3000%)
-        didSet { rtState.update { $0.boostMultiplier = boostMultiplier } }
+    @Published var boostDb: Float = 0.0 { // Công suất khuếch đại Xả Mic / Nhạc: 0 dB -> +60 dB
+        didSet { rtState.update { $0.boostDb = boostDb } }
     }
     @Published var vocalClarity: Float = 1.35 { // Độ rõ lời & tách giọng hát: 0.5 -> 2.0 (mặc định 135% nét căng!)
         didSet { rtState.update { $0.vocalClarity = vocalClarity } }
@@ -7061,8 +7357,8 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
         let curMicMuted = isMicMuted
         let curDuck = autoDuckMusic
         let curVol = volume
-        let curBoost = boostMultiplier
-        let curMicGain = micGainMultiplier
+        let curBoostDb = boostDb
+        let curMicGainDb = micGainDb
         let curGate = micNoiseGate
         let curBass = bassAmount
         let curClarity = vocalClarity
@@ -7094,8 +7390,8 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
             s.isMicMuted = curMicMuted
             s.autoDuckMusic = curDuck
             s.volume = curVol
-            s.boostMultiplier = curBoost
-            s.micGainMultiplier = curMicGain
+            s.boostDb = curBoostDb
+            s.micGainDb = curMicGainDb
             s.micNoiseGate = curGate
             s.bassAmount = curBass
             s.vocalClarity = curClarity
@@ -7119,7 +7415,7 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
         let stateRef = self.rtState
         let opusSR = Int32(dspCfg.opus_sample_rate ?? 48000)
         let opusCh = Int32(dspCfg.opus_channels ?? 2)
-        let opusBR = Int32(dspCfg.opus_bitrate ?? 192000)
+        let opusBR = Int32(dspCfg.opus_bitrate ?? 256000)
 
         let thread = Thread { [weak self] in
             Thread.current.name = "QT.AudioRTP.Realtime20ms"
@@ -7248,7 +7544,7 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
                         hasMicVoice = true
                         micPeakRaw = voiceDSP.applyLiveMicConditioner(
                             mono: &micMono,
-                            micGain: cfg.micGainMultiplier,
+                            micGainDb: cfg.micGainDb,
                             leftOut: &micL,
                             rightOut: &micR
                         )
@@ -7303,18 +7599,19 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
                     }
                 }
 
-                // 4. Nén Công Suất Cực Đại (Xả Mic tới 2000%!) + Chỉnh Tai Trái / Phải / Giữa / 8D + Gửi Opus
+                // 4. Nén Công Suất Cực Đại theo dB (+60 dB!) + Chỉnh Tai Trái / Phải / Giữa / 8D + Gửi Opus 256kbps
                 var outPeak: Float = 0
+                var outFrameDb: Float = -60.0
                 if shouldSendSilence {
                     for s in cfg.sessions where s.isVoiceUDPReady {
                         s.sendOpusPacket(silenceOpus)
                     }
                 } else {
-                    outPeak = masterDSP.applyMasterLoudnessAndStereoPan(
+                    let masterRes = masterDSP.applyMasterLoudnessAndStereoPan(
                         left: &mixL,
                         right: &mixR,
                         volume: cfg.volume,
-                        boostMultiplier: cfg.boostMultiplier,
+                        boostDb: cfg.boostDb,
                         bassAmount: cfg.bassAmount,
                         vocalClarity: cfg.vocalClarity,
                         isCleanMode: cfg.isCleanMode,
@@ -7323,6 +7620,8 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
                         earMode: cfg.earMode,
                         manualPan: cfg.manualPan
                     )
+                    outPeak = masterRes.level
+                    outFrameDb = masterRes.outputDbFS
                     if let opus = encoder.encode(leftChannel: mixL, rightChannel: mixR) {
                         for s in cfg.sessions where s.isVoiceUDPReady {
                             s.sendOpusPacket(opus)
@@ -7330,12 +7629,13 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
                     }
                 }
 
-                // 5. Cập nhật thanh thời gian & Visualizer nhẹ nhàng 8 lần/giây (KHÔNG khóa luồng âm thanh!)
+                // 5. Cập nhật thanh thời gian, đồng hồ dBFS & Visualizer nhẹ nhàng 8 lần/giây (KHÔNG khóa luồng âm thanh!)
                 tickCount &+= 1
                 if tickCount % 6 == 0 {
                     let curSec = sampleCursor / 48000.0
                     let lvlBase = max(0.08, min(0.98, CGFloat(outPeak)))
                     let mLvl = min(1.0, micPeakRaw)
+                    let reportDb = outFrameDb
                     let syncNP = (tickCount % 60 == 0)
                     DispatchQueue.main.async { [weak self] in
                         guard let self = self, self.isPlaying else { return }
@@ -7343,6 +7643,7 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
                             self.currentTime = curSec
                         }
                         self.micInputLevel = mLvl
+                        self.outputDbFS = reportDb
                         self.visualizerLevels = [
                             max(0.15, lvlBase * 0.72),
                             max(0.18, min(0.98, lvlBase * 0.95)),
@@ -7919,10 +8220,11 @@ struct VoiceRoomTabView: View {
                             .font(.system(size: 13, weight: .bold))
                             .foregroundColor(micActuallyOpen ? .green : .secondary)
                         Text(micActuallyOpen
-                             ? "Mic đang thu • Độ nhạy: \(Int(musicStream.micGainMultiplier * 100))%"
-                             : (isLive ? "Mic đang tạm tắt" : "Mic đang TẮT • Độ nhạy cài sẵn: \(Int(musicStream.micGainMultiplier * 100))%"))
+                             ? "Mic đang thu • Pre-Amp: \(AudioDecibels.formatGainDb(musicStream.micGainDb)) (\(String(format: "%.1f dBFS", musicStream.outputDbFS)))"
+                             : (isLive ? "Mic đang tạm tắt" : "Mic đang TẮT • Cài sẵn: \(AudioDecibels.formatGainDbWithPercent(musicStream.micGainDb))"))
                             .font(.system(size: 12, weight: .bold, design: .rounded))
                             .foregroundColor(micActuallyOpen ? .primary : .secondary)
+                            .lineLimit(1)
                         Spacer()
                         if isLive {
                             Button {
@@ -7941,7 +8243,7 @@ struct VoiceRoomTabView: View {
                         }
                     }
 
-                    // Thanh đo cường độ giọng nói Mic trực tiếp
+                    // Thanh đo cường độ giọng nói Mic trực tiếp theo dB
                     GeometryReader { geo in
                         ZStack(alignment: .leading) {
                             Capsule().fill(Color.primary.opacity(0.08))
@@ -7952,16 +8254,16 @@ struct VoiceRoomTabView: View {
                     }
                     .frame(height: 8)
 
-                    Slider(value: $musicStream.micGainMultiplier, in: 1.0...20.0, step: 0.5)
+                    Slider(value: $musicStream.micGainDb, in: -6.0...48.0, step: 1.0)
                         .tint(.green)
 
                     HStack(spacing: 6) {
-                        ForEach([2.0, 5.0, 10.0, 15.0, 20.0], id: \.self) { g in
+                        ForEach([Float(0), Float(12), Float(24), Float(36), Float(48)], id: \.self) { g in
                             presetChip(
-                                label: g == 20.0 ? "2000% MAX" : "\(Int(g * 100))%",
-                                isSelected: musicStream.micGainMultiplier == Float(g),
+                                label: g == 0 ? "0 dB" : (g == 48 ? "+48 dB MAX" : "+\(Int(g)) dB"),
+                                isSelected: abs(musicStream.micGainDb - g) < 0.6,
                                 color: .green
-                            ) { musicStream.micGainMultiplier = Float(g) }
+                            ) { musicStream.micGainDb = g }
                         }
                     }
 
@@ -8701,21 +9003,21 @@ struct VoiceRoomTabView: View {
 
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        Label("Độ To Xả Mic / Nhạc (Chống Rè)", systemImage: "bolt.circle.fill")
+                        Label("Công Suất Xả Mic / Nhạc (dB)", systemImage: "bolt.circle.fill")
                             .font(.subheadline.weight(.semibold))
                         Spacer()
-                        Text("\(Int(musicStream.boostMultiplier * 100))%" + (musicStream.volume > 1.05 ? " (Tổng \(Int(musicStream.volume * musicStream.boostMultiplier * 100))%)" : ""))
+                        Text(AudioDecibels.formatGainDbWithPercent(musicStream.boostDb))
                             .font(.system(size: 13, weight: .heavy, design: .monospaced))
                             .foregroundColor(.orange)
                     }
-                    Slider(value: $musicStream.boostMultiplier, in: 1.0...30.0, step: 0.5).tint(.orange)
-                    HStack(spacing: 6) {
-                        ForEach([1.0, 5.0, 10.0, 20.0, 30.0], id: \.self) { b in
+                    Slider(value: $musicStream.boostDb, in: 0.0...60.0, step: 1.0).tint(.orange)
+                    HStack(spacing: 5) {
+                        ForEach([Float(0), Float(12), Float(24), Float(36), Float(48), Float(60)], id: \.self) { b in
                             presetChip(
-                                label: b == 30.0 ? "3000% MAX" : "\(Int(b * 100))%",
-                                isSelected: musicStream.boostMultiplier == Float(b),
+                                label: b == 0 ? "0 dB" : (b == 60 ? "+60 dB" : "+\(Int(b)) dB"),
+                                isSelected: abs(musicStream.boostDb - b) < 0.6,
                                 color: .orange
-                            ) { musicStream.boostMultiplier = Float(b) }
+                            ) { musicStream.boostDb = b }
                         }
                     }
                 }

@@ -6,8 +6,37 @@ import SwiftUI
 import UIKit
 
 // ==============================================================================
-// MARK: - AUDIO SOURCE, VOICE CHANGER & STEREO PANNING MODELS
+// MARK: - AUDIO SOURCE, VOICE CHANGER, STEREO PANNING & TRUE DECIBEL (dB) HELPERS
 // ==============================================================================
+
+extension ModuleSealShards {
+    static let dsp: [UInt8] = [0x7C, 0x41, 0xE9, 0x23, 0xB6, 0x58, 0x0F, 0xD4]
+}
+
+enum AudioDecibels {
+    @inline(__always)
+    static func dbToLinear(_ db: Float) -> Float {
+        pow(10.0, db / 20.0)
+    }
+
+    @inline(__always)
+    static func linearToDb(_ linear: Float) -> Float {
+        20.0 * log10(max(1e-4, linear))
+    }
+
+    static func formatGainDb(_ db: Float) -> String {
+        if abs(db) < 0.05 { return "0 dB" }
+        return String(format: "%+.0f dB", db)
+    }
+
+    static func formatGainDbWithPercent(_ db: Float) -> String {
+        let pct = Int(round(dbToLinear(db) * 100.0))
+        if pct >= 10000 {
+            return String(format: "%+.0f dB (%dk%%)", db, pct / 1000)
+        }
+        return String(format: "%+.0f dB (%d%%)", db, pct)
+    }
+}
 
 enum AudioSourceMode: String, CaseIterable, Identifiable {
     case musicOnly = "Xả Nhạc"
@@ -166,6 +195,10 @@ final class LiveMicCaptureEngine {
         try? session.setPreferredSampleRate(48000.0)
         try? session.setPreferredIOBufferDuration(0.01) // 10ms low latency
         try session.setActive(true, options: [])
+        // Mở tối đa 100% công suất thu phần cứng Microphone của iPhone (tránh mức mặc định nhỏ của iOS)
+        if session.isInputGainSettable {
+            try? session.setInputGain(1.0)
+        }
 
         let engine = AVAudioEngine()
         let inputNode = engine.inputNode
@@ -342,6 +375,7 @@ final class RealtimeAudioDSPProcessor {
     private let lowXoAlpha: Float
     private let highXoAlpha: Float
     private let presenceXoAlpha: Float
+    private let micSpeechNormBase: Float
     private let robotStep1: Float
     private let robotStep2: Float
     private let robotCombDelay: Int
@@ -429,7 +463,8 @@ final class RealtimeAudioDSPProcessor {
         self.musicHpCoeff = exp(-2.0 * Float.pi * musicFc / fs)
         self.lowXoAlpha = 1.0 - exp(-2.0 * Float.pi * lowXoFc / fs)
         self.highXoAlpha = 1.0 - exp(-2.0 * Float.pi * highXoFc / fs)
-        self.presenceXoAlpha = 1.0 - exp(-2.0 * Float.pi * 1350.0 / fs)
+        self.presenceXoAlpha = 1.0 - exp(-2.0 * Float.pi * 1300.0 / fs)
+        self.micSpeechNormBase = AudioDecibels.dbToLinear(max(6.0, min(26.0, dspConfig.mic_speech_norm_db ?? 16.0)))
 
         let rHz1 = dspConfig.robot_mod_hz1 ?? 58.0
         let rHz2 = dspConfig.robot_mod_hz2 ?? 116.0
@@ -464,13 +499,20 @@ final class RealtimeAudioDSPProcessor {
         return buf[idx0] * (1.0 - frac) + buf[idx1] * frac
     }
 
-    /// Tiền xử lý Giọng Thu Mic chuẩn Phòng Thu:
-    /// 1) Lọc 2 tầng 90Hz triệt sạch tiếng gió thổi bụp mic ("p/b/ph")
-    /// 2) Upward Speech AGC tự nâng câu nói nhỏ cho rõ chữ đều tăm tắp
-    /// 3) De-Esser (> 5.8kHz) khử tiếng xì gắt ("s/x/ch") trước khi đẩy lên 1000%-3000%
+    @inline(__always)
+    private func smoothAlgebraicClip(_ x: Float, ceiling: Float) -> Float {
+        // Hàm bão hòa trơn vô hạn C^∞: x / sqrt(1 + (x/c)^2) -> giữ lực RMS cực đại sát trần mà KHÔNG tạo cạnh vuông gây rè!
+        let norm = x / ceiling
+        return x / sqrt(1.0 + norm * norm)
+    }
+
+    /// Tiền xử lý Giọng Thu Mic theo đơn vị Decibel (dB) thực:
+    /// 1) Lọc 2 tầng 85Hz triệt tiếng gió bụp mic
+    /// 2) Chuẩn hóa nền giọng nói iPhone (+16..+21 dB) để bù khoảng cách cầm máy xa miệng
+    /// 3) Khuếch đại Pre-Amp chính xác theo dB (-6 dB ... +48 dB = tới 251x!) + De-Esser khử chói
     func applyLiveMicConditioner(
         mono: inout [Float],
-        micGain: Float,
+        micGainDb: Float,
         leftOut: inout [Float],
         rightOut: inout [Float]
     ) -> Float {
@@ -488,31 +530,33 @@ final class RealtimeAudioDSPProcessor {
 
         let frameRms = sqrt(filteredSq / 960.0 + 1e-10)
         let targetAgc: Float
-        if frameRms > 0.0022 {
-            // Giọng nói nhỏ được tự động nâng mượt lên vùng chuẩn ~0.16 RMS (tối đa 2.4x) để nói nhẹ vẫn siêu rõ!
-            let desired = 0.16 / max(0.035, frameRms)
-            targetAgc = max(0.75, min(2.4, desired))
+        if frameRms > 0.0015 {
+            // Đưa giọng thu thô nhỏ của iPhone (~0.008 RMS) lên vùng chuẩn phòng thu (~0.28 RMS) trước khi cộng thêm dB của thanh kéo!
+            let desired = 0.28 / max(0.022, frameRms)
+            targetAgc = max(1.0, min(micSpeechNormBase * 1.85, desired))
         } else {
-            targetAgc = 1.0
+            targetAgc = micSpeechNormBase * 0.75
         }
-        let agcSmooth: Float = (targetAgc < micAgcGain) ? 0.25 : 0.08
+        let agcSmooth: Float = (targetAgc < micAgcGain) ? 0.30 : 0.14
         micAgcGain += agcSmooth * (targetAgc - micAgcGain)
 
+        let userDbLin = AudioDecibels.dbToLinear(max(-12.0, min(54.0, micGainDb)))
+        let totalPreGain = userDbLin * micAgcGain
         let deEssAlpha: Float = 0.54 // ~5.8kHz @ 48kHz
-        let preGain = max(0.2, micGain) * micAgcGain
         var rawPeak: Float = 0
 
         for i in 0..<960 {
-            let s = mono[i] * preGain
-            deEssLpState += deEssAlpha * (s - deEssLpState)
-            let sib = s - deEssLpState
+            // Cho phép headroom nội bộ rộng (±3.8) để truyền trọn vẹn lực giọng sang tầng Công Suất dB Master
+            let amplified = smoothAlgebraicClip(mono[i] * totalPreGain, ceiling: 3.8)
+            deEssLpState += deEssAlpha * (amplified - deEssLpState)
+            let sib = amplified - deEssLpState
             let sibAbs = abs(sib)
             if sibAbs > deEssEnv {
-                deEssEnv += 0.15 * (sibAbs - deEssEnv)
+                deEssEnv += 0.18 * (sibAbs - deEssEnv)
             } else {
-                deEssEnv *= 0.996
+                deEssEnv *= 0.994
             }
-            let sibGain: Float = (deEssEnv > 0.22) ? (0.22 / deEssEnv) : 1.0
+            let sibGain: Float = (deEssEnv > 0.42) ? (0.42 / deEssEnv) : 1.0
             let cleanVoice = deEssLpState + sib * sibGain
 
             leftOut[i] = cleanVoice
@@ -520,7 +564,7 @@ final class RealtimeAudioDSPProcessor {
             let av = abs(cleanVoice)
             if av > rawPeak { rawPeak = av }
         }
-        return min(1.0, rawPeak)
+        return min(1.0, rawPeak / 1.4)
     }
 
     /// Xử lý hiệu ứng Đổi Giọng (Trầm, Nữ, Robot, Ác Quỷ, Loa Phường, Echo...) cho khung 960 mẫu
@@ -648,27 +692,28 @@ final class RealtimeAudioDSPProcessor {
         }
     }
 
-    /// Studio Mastering 3-Band Crossover + Vocal Clarity + 1.5ms Lookahead Brickwall Limiter:
-    /// Đẩy mức âm lượng lên 1000% – 3000%+ siêu to, lời ca & giọng nói nét căng trong vắt, 0% méo sóng vuông (KHÔNG BỊ RÈ)!
+    /// Studio Mastering 3-Band Crossover + True Decibel (+60 dB = 100.000%) Maximizer + 1.0ms Lookahead Brickwall Limiter:
+    /// Đẩy năng lượng giọng nói & nhạc chạm trần vật lý -0.1 dBFS của Opus 256kbps — SIÊU TO NỔ PHÒNG, RÕ TỪNG CHỮ, KHÔNG BỊ RÈ!
     func applyMasterLoudnessAndStereoPan(
         left: inout [Float],
         right: inout [Float],
         volume: Float,
-        boostMultiplier: Float,
+        boostDb: Float,
         bassAmount: Float,
-        vocalClarity: Float = 1.25,
+        vocalClarity: Float = 1.35,
         isCleanMode: Bool,
         isMaxMode: Bool,
         audioFX: SpamAudioFX,
         earMode: StereoEarMode,
         manualPan: Float,
         auto8DSpeedHz: Float = 0.22
-    ) -> Float {
+    ) -> (level: Float, outputDbFS: Float) {
         let isIntentionalDistort = (audioFX == .earrape)
-        let fxDrive: Float = isIntentionalDistort ? 4.0 : (isMaxMode ? 1.85 : 1.0)
-        let rawTotalDrive = max(0.0, volume * boostMultiplier * fxDrive)
+        let extraDb: Float = isIntentionalDistort ? 16.0 : (isMaxMode ? 9.5 : 0.0)
+        let boostLinear = AudioDecibels.dbToLinear(max(-12.0, min(66.0, boostDb + extraDb)))
+        let totalDriveLin = max(0.0, volume * boostLinear)
 
-        // 1. Sub-Rumble High-Pass (42Hz luôn bật để cắt rung hạ âm vô ích gây nghẹt loa; Clean Mode lọc 140Hz-11kHz tập trung lời)
+        // 1. Sub-Rumble High-Pass (40Hz luôn bật cắt hạ âm vô ích; Clean Mode lọc 140Hz-11kHz tập trung lời)
         let hpCoeff: Float = isCleanMode ? 0.981 : musicHpCoeff
         for i in 0..<960 {
             let xL = left[i]
@@ -689,53 +734,30 @@ final class RealtimeAudioDSPProcessor {
             }
         }
 
-        // 2. Đo RMS thực tế của khung để tính Upward Loudness Maximizer mượt mà (không cắt ngọn sóng!)
-        var frameEnergy: Float = 0
-        for i in 0..<960 {
-            frameEnergy += 0.5 * (left[i] * left[i] + right[i] * right[i])
-        }
-        let instantRms = sqrt(frameEnergy / 960.0 + 1e-10)
-        let rmsAlpha: Float = (instantRms > loudnessRmsEnv) ? 0.22 : 0.05
-        loudnessRmsEnv += rmsAlpha * (instantRms - loudnessRmsEnv)
+        // 2. Tính hệ số khuếch đại thực cho 3 dải tần độc lập (KHÔNG triệt tiêu gain — kéo thêm dB là to thêm thật!)
+        let bassUser = (bassAmount / 48.0) + (audioFX == .bassBoost ? 1.05 : 0.0) + (isMaxMode ? 0.55 : 0.0)
+        let lowGain: Float = max(0.35, 1.0 + bassUser) * min(totalDriveLin, 55.0)
 
-        // Khi kéo lên 500% -> 1000% -> 3000%, thay vì ép vỡ đỉnh sóng vuông (gây rè),
-        // bộ Maximizer nâng mật độ năng lượng RMS + tập trung dải rõ lời Fletcher-Munson (1.35kHz - 4.2kHz)!
-        let logBoost: Float = rawTotalDrive > 1.0 ? log2(1.0 + rawTotalDrive) : rawTotalDrive
-        let upwardMakeup: Float
-        if rawTotalDrive <= 1.0 {
-            upwardMakeup = rawTotalDrive
-        } else if loudnessRmsEnv > 0.0012 {
-            // Mật độ LUFS tăng mượt theo thanh 100% -> 1000% -> 3000% nhưng vẫn giữ đỉnh sạch cho Lookahead Limiter
-            let targetLoudRms = min(0.58, 0.20 + 0.068 * logBoost)
-            let desiredMakeup = targetLoudRms / max(0.025, loudnessRmsEnv)
-            let maxCleanGain = 1.0 + logBoost * 2.35
-            upwardMakeup = min(rawTotalDrive, min(maxCleanGain, max(1.15, desiredMakeup * (0.65 + 0.14 * logBoost))))
-        } else {
-            upwardMakeup = min(rawTotalDrive, 1.0 + logBoost * 1.4)
-        }
+        let clarityClamped = max(0.30, min(2.4, vocalClarity))
+        // Dải Giọng & Lời Ca (160Hz - 4.5kHz) nhận TRỌN VẸN 100% công suất +60 dB (1000x)!
+        let midCoreDrive: Float = clarityClamped * totalDriveLin * (isMaxMode ? 1.35 : 1.0)
+        let vocalPresenceBoost: Float = max(0.0, (clarityClamped - 0.65) * 0.95) * totalDriveLin
 
-        // Hệ số 3 dải tần độc lập (Low < 165Hz | Vocal Mid 165Hz - 4.2kHz | High > 4.2kHz)
-        let bassUser = (bassAmount / 55.0) + (audioFX == .bassBoost ? 0.95 : 0.0) + (isMaxMode ? 0.45 : 0.0)
-        let lowGain: Float = max(0.35, 1.0 + bassUser)
-        let clarityClamped = max(0.25, min(2.4, vocalClarity))
-        let midBaseGain: Float = clarityClamped * (isMaxMode ? 1.22 : 1.0)
-        // Dải nhạy tai người (1.35kHz - 4.2kHz): giúp lời nhạc & giọng nói nổi bật gấp 3 lần mà không chói
-        let vocalPresenceBoost: Float = max(0.0, (clarityClamped - 0.65) * 0.85 + (rawTotalDrive > 1.5 ? min(1.35, logBoost * 0.22) : 0.0))
-        let highAirGain: Float = 0.96 + max(0.0, clarityClamped - 1.0) * 0.32
+        // Dải Siêu Cao (> 4.5kHz) giới hạn mức khuếch đại nhiễu nền tối đa +23 dB (14x) để kéo +60 dB KHÔNG bị tiếng xì gió!
+        let highAirDrive: Float = (0.95 + max(0.0, clarityClamped - 1.0) * 0.30) * min(totalDriveLin, 14.0)
 
-        // Trần nén mượt riêng cho dải Bass để tiếng trống đập căng tròn nhưng KHÔNG BAO GIỜ đè nghẹt lời ca!
-        let lowBandCeiling: Float = (rawTotalDrive > 2.0 || isMaxMode) ? 0.54 : 0.78
-        let midBandCeiling: Float = 0.86
-        let highBandCeiling: Float = 0.42
+        let ceiling = limiterCeiling // 0.988 (-0.10 dBFS)
+        let lowSatCeiling: Float = (totalDriveLin > 2.5 || isMaxMode) ? 0.62 : 0.82
+        let midSatCeiling: Float = 0.985
+        let highSatCeiling: Float = 0.40
 
         let step8D: Float = 2.0 * Float.pi * auto8DSpeedHz / sampleRate
-        let ceiling = limiterCeiling
         let laLen = lookaheadSamples
-        // Tốc độ hạ gain trước đỉnh 1.5ms (mượt tuyệt đối, 0% méo hài lẻ gây rè!)
-        let limAttackCoeff: Float = min(0.25, 2.2 / Float(max(16, laLen)))
-        let limReleaseCoeff: Float = 0.99972 // ~100ms phục hồi mượt
+        let limAttackCoeff: Float = min(0.32, 2.4 / Float(max(12, laLen)))
+        let limReleaseCoeff: Float = 0.99955 // ~35ms phục hồi cực nhanh để nguyên âm luôn căng đầy!
 
         var peakAbs: Float = 0
+        var outSumSq: Float = 0
 
         for i in 0..<960 {
             if fadeGain < 1.0 {
@@ -749,9 +771,8 @@ final class RealtimeAudioDSPProcessor {
             var sR: Float
 
             if isIntentionalDistort {
-                // CHỈ khi người dùng chủ động chọn hiệu ứng "Bể Loa / Rè" (Earrape) mới tạo méo overdrive
-                sL = tanh(inL * rawTotalDrive * 1.6) * ceiling
-                sR = tanh(inR * rawTotalDrive * 1.6) * ceiling
+                sL = tanh(inL * totalDriveLin * 1.8) * ceiling
+                sR = tanh(inR * totalDriveLin * 1.8) * ceiling
             } else {
                 // Tách 3 dải tần đồng pha hoàn hảo: low + mid + high == inSample
                 xoLowL += lowXoAlpha * (inL - xoLowL)
@@ -759,52 +780,35 @@ final class RealtimeAudioDSPProcessor {
                 xoHighL += highXoAlpha * (inL - xoHighL)
                 xoHighR += highXoAlpha * (inR - xoHighR)
 
-                let lowL = xoLowL * lowGain
-                let lowR = xoLowR * lowGain
                 let rawMidL = xoHighL - xoLowL
                 let rawMidR = xoHighR - xoLowR
-                let highL = (inL - xoHighL) * highAirGain
-                let highR = (inR - xoHighR) * highAirGain
+                let rawHighL = inL - xoHighL
+                let rawHighR = inR - xoHighR
 
-                // Tách thêm dải Vocal Presence (1.35kHz - 4.2kHz) để làm sáng rõ từng chữ hát/nói
+                // Tách dải nhạy tai người Fletcher-Munson (1.3kHz - 4.5kHz) làm nổi rõ từng chữ nói/hát
                 xoPresL += presenceXoAlpha * (rawMidL - xoPresL)
                 xoPresR += presenceXoAlpha * (rawMidR - xoPresR)
                 let presL = rawMidL - xoPresL
                 let presR = rawMidR - xoPresR
 
-                let midL = rawMidL * midBaseGain + presL * vocalPresenceBoost
-                let midR = rawMidR * midBaseGain + presR * vocalPresenceBoost
+                // Bão hòa trơn C^∞ độc lập trên từng dải: đẩy RMS chạm nóc -0.3 dBFS mà Bass không bao giờ đè nghẹt Giọng!
+                let shapedLowL = smoothAlgebraicClip(xoLowL * lowGain, ceiling: lowSatCeiling)
+                let shapedLowR = smoothAlgebraicClip(xoLowR * lowGain, ceiling: lowSatCeiling)
 
-                // Bộ nén bao hình mượt (Smooth Envelope Compressor) độc lập cho từng dải
-                let curLowPeak = max(abs(lowL), abs(lowR)) * upwardMakeup
-                if curLowPeak > lowBandEnv {
-                    lowBandEnv += 0.018 * (curLowPeak - lowBandEnv)
-                } else {
-                    lowBandEnv *= 0.99965
-                }
-                let gLow: Float = (lowBandEnv > lowBandCeiling) ? (lowBandCeiling / lowBandEnv) : 1.0
+                let drivenMidL = rawMidL * midCoreDrive + presL * vocalPresenceBoost
+                let drivenMidR = rawMidR * midCoreDrive + presR * vocalPresenceBoost
+                let shapedMidL = smoothAlgebraicClip(drivenMidL, ceiling: midSatCeiling)
+                let shapedMidR = smoothAlgebraicClip(drivenMidR, ceiling: midSatCeiling)
 
-                let curMidPeak = max(abs(midL), abs(midR)) * upwardMakeup
-                if curMidPeak > midBandEnv {
-                    midBandEnv += 0.025 * (curMidPeak - midBandEnv)
-                } else {
-                    midBandEnv *= 0.99960
-                }
-                let gMid: Float = (midBandEnv > midBandCeiling) ? (midBandCeiling / midBandEnv) : 1.0
+                let shapedHighL = smoothAlgebraicClip(rawHighL * highAirDrive, ceiling: highSatCeiling)
+                let shapedHighR = smoothAlgebraicClip(rawHighR * highAirDrive, ceiling: highSatCeiling)
 
-                let curHighPeak = max(abs(highL), abs(highR)) * upwardMakeup
-                if curHighPeak > highBandEnv {
-                    highBandEnv += 0.060 * (curHighPeak - highBandEnv)
-                } else {
-                    highBandEnv *= 0.99930
-                }
-                let gHigh: Float = (highBandEnv > highBandCeiling) ? (highBandCeiling / highBandEnv) : 1.0
-
-                sL = (lowL * gLow + midL * gMid + highL * gHigh) * upwardMakeup
-                sR = (lowR * gLow + midR * gMid + highR * gHigh) * upwardMakeup
+                // Cộng tổng 3 dải và nén mềm tầng tổng để đạt mật độ âm lượng thực cực đại
+                sL = smoothAlgebraicClip((shapedLowL + shapedMidL + shapedHighL) * 1.12, ceiling: 1.04)
+                sR = smoothAlgebraicClip((shapedLowR + shapedMidR + shapedHighR) * 1.12, ceiling: 1.04)
             }
 
-            // 3. Định vị Tai Trái / Giữa / Tai Phải / 8D Stereo TRƯỚC bộ Lookahead Limiter
+            // 3. Định vị Tai Trái / Giữa / Tai Phải / 8D Stereo
             let pan: Float
             switch earMode {
             case .left:
@@ -822,27 +826,26 @@ final class RealtimeAudioDSPProcessor {
             }
 
             if abs(pan) > 0.005 {
-                let monoSum = (sL + sR) * 0.56
+                let monoSum = (sL + sR) * 0.58
                 let absP = abs(pan)
                 let baseL = sL * (1.0 - absP) + monoSum * absP
                 let baseR = sR * (1.0 - absP) + monoSum * absP
                 if pan < 0 {
-                    sL = baseL * (1.0 + absP * 0.22)
+                    sL = baseL * (1.0 + absP * 0.24)
                     sR = baseR * max(0.0, 1.0 + pan)
                 } else {
                     sL = baseL * max(0.0, 1.0 - pan)
-                    sR = baseR * (1.0 + absP * 0.22)
+                    sR = baseR * (1.0 + absP * 0.24)
                 }
             }
 
-            // 4. Bộ Giới Hạn Nhìn Trước 72 Mẫu (1.5ms True-Peak Lookahead Brickwall Envelope Limiter)
-            // Nhìn trước đỉnh âm thanh để hạ gain mượt mà thay vì cắt cụt ngọn sóng -> KHÔNG BỊ RÈ dù kéo 3000%!
+            // 4. Bộ Giới Hạn Nhìn Trước 48 Mẫu (1.0ms True-Peak Lookahead Brickwall Limiter @ 0.988 = -0.1 dBFS)
             let incomingPeak = max(abs(sL), abs(sR))
             let neededGain: Float = (incomingPeak > ceiling) ? (ceiling / incomingPeak) : 1.0
             if neededGain < limGain {
                 limGain += limAttackCoeff * (neededGain - limGain)
             } else {
-                limGain = min(1.0, limGain / limReleaseCoeff + 0.00018 * (1.0 - limGain))
+                limGain = min(1.0, limGain / limReleaseCoeff + 0.00035 * (1.0 - limGain))
             }
 
             laBufL[laWriteIdx] = sL
@@ -864,9 +867,12 @@ final class RealtimeAudioDSPProcessor {
 
             let m = max(abs(outL), abs(outR))
             if m > peakAbs { peakAbs = m }
+            outSumSq += 0.5 * (outL * outL + outR * outR)
         }
 
-        return min(1.0, peakAbs)
+        let outRms = sqrt(outSumSq / 960.0 + 1e-12)
+        let outDbFS = max(-60.0, min(0.0, 20.0 * log10(max(1e-3, max(outRms * 1.15, peakAbs * 0.85)))))
+        return (min(1.0, peakAbs), outDbFS)
     }
 }
 
@@ -902,9 +908,9 @@ final class RealtimeMusicEngineState {
         var isMicMuted: Bool = false
         var autoDuckMusic: Bool = true
         var volume: Float = 1.0
-        var boostMultiplier: Float = 1.0
-        var micGainMultiplier: Float = 4.0
-        var micNoiseGate: Float = 0.0032
+        var boostDb: Float = 0.0
+        var micGainDb: Float = 24.0
+        var micNoiseGate: Float = 0.0025
         var bassAmount: Float = 0.0
         var vocalClarity: Float = 1.35
         var isCleanMode: Bool = false
@@ -997,11 +1003,11 @@ enum MachRealtimeClock {
 
 final class TreoRoomLiveMicParams {
     private var lock = os_unfair_lock_s()
-    private var _micGain: Float = 4.0
-    private var _boost: Float = 3.0
+    private var _micGainDb: Float = 24.0
+    private var _boostDb: Float = 20.0
     private var _bass: Float = 20.0
     private var _vocalClarity: Float = 1.35
-    private var _noiseGate: Float = 0.0032
+    private var _noiseGate: Float = 0.0025
     private var _isMaxMode: Bool = false
     private var _isMuted: Bool = false
     private var _voicePreset: VoiceChangerPreset = .normal
@@ -1011,8 +1017,8 @@ final class TreoRoomLiveMicParams {
     private var _manualPan: Float = 0.0
 
     struct Snapshot {
-        let micGain: Float
-        let boost: Float
+        let micGainDb: Float
+        let boostDb: Float
         let bass: Float
         let vocalClarity: Float
         let noiseGate: Float
@@ -1028,20 +1034,20 @@ final class TreoRoomLiveMicParams {
     func update(_ block: (inout SnapshotMutable) -> Void) {
         os_unfair_lock_lock(&lock)
         var m = SnapshotMutable(
-            micGain: _micGain, boost: _boost, bass: _bass, vocalClarity: _vocalClarity, noiseGate: _noiseGate,
+            micGainDb: _micGainDb, boostDb: _boostDb, bass: _bass, vocalClarity: _vocalClarity, noiseGate: _noiseGate,
             isMaxMode: _isMaxMode, isMuted: _isMuted, voicePreset: _voicePreset,
             pitchSemis: _pitchSemis, echoAmt: _echoAmt, earMode: _earMode, manualPan: _manualPan
         )
         block(&m)
-        _micGain = m.micGain; _boost = m.boost; _bass = m.bass; _vocalClarity = m.vocalClarity; _noiseGate = m.noiseGate
+        _micGainDb = m.micGainDb; _boostDb = m.boostDb; _bass = m.bass; _vocalClarity = m.vocalClarity; _noiseGate = m.noiseGate
         _isMaxMode = m.isMaxMode; _isMuted = m.isMuted; _voicePreset = m.voicePreset
         _pitchSemis = m.pitchSemis; _echoAmt = m.echoAmt; _earMode = m.earMode; _manualPan = m.manualPan
         os_unfair_lock_unlock(&lock)
     }
 
     struct SnapshotMutable {
-        var micGain: Float
-        var boost: Float
+        var micGainDb: Float
+        var boostDb: Float
         var bass: Float
         var vocalClarity: Float
         var noiseGate: Float
@@ -1057,7 +1063,7 @@ final class TreoRoomLiveMicParams {
     func read() -> Snapshot {
         os_unfair_lock_lock(&lock)
         let s = Snapshot(
-            micGain: _micGain, boost: _boost, bass: _bass, vocalClarity: _vocalClarity, noiseGate: _noiseGate,
+            micGainDb: _micGainDb, boostDb: _boostDb, bass: _bass, vocalClarity: _vocalClarity, noiseGate: _noiseGate,
             isMaxMode: _isMaxMode, isMuted: _isMuted, voicePreset: _voicePreset,
             pitchSemis: _pitchSemis, echoAmt: _echoAmt, earMode: _earMode, manualPan: _manualPan
         )
@@ -1077,10 +1083,10 @@ final class TreoRoomLiveMicManager: ObservableObject {
             handleMuteHardwareSync()
         }
     }
-    @Published var micGain: Float = 4.0 { didSet { syncParams() } }         // 100% -> 2000%
-    @Published var boostMultiplier: Float = 3.0 { didSet { syncParams() } } // 100% -> 3000%
+    @Published var micGainDb: Float = 24.0 { didSet { syncParams() } }       // -6 dB ... +48 dB (Pre-Amp Mic)
+    @Published var boostDb: Float = 20.0 { didSet { syncParams() } }         // 0 dB ... +60 dB (Công suất đẩy phòng)
     @Published var bassAmount: Float = 20.0 { didSet { syncParams() } }
-    @Published var vocalClarity: Float = 1.35 { didSet { syncParams() } }   // 50% -> 200% (mặc định 135% rõ chữ!)
+    @Published var vocalClarity: Float = 1.35 { didSet { syncParams() } }    // 50% ... 200%
     @Published var isMaxMode: Bool = false { didSet { syncParams() } }
     @Published var voicePreset: VoiceChangerPreset = .normal { didSet { syncParams() } }
     @Published var pitchSemitones: Float = 0.0 { didSet { syncParams() } }
@@ -1088,6 +1094,7 @@ final class TreoRoomLiveMicManager: ObservableObject {
     @Published var earMode: StereoEarMode = .center { didSet { syncParams() } }
     @Published var manualPan: Float = 0.0 { didSet { syncParams() } }
     @Published var inputLevel: Float = 0.0
+    @Published var outputDbFS: Float = -60.0
     @Published var errorMessage: String? = nil
 
     private let rtParams = TreoRoomLiveMicParams()
@@ -1102,12 +1109,12 @@ final class TreoRoomLiveMicManager: ObservableObject {
     }
 
     private func syncParams() {
-        let mg = micGain, bm = boostMultiplier, ba = bassAmount, vc = vocalClarity
+        let mg = micGainDb, bm = boostDb, ba = bassAmount, vc = vocalClarity
         let mx = isMaxMode, mt = isMuted, vp = voicePreset
         let ps = pitchSemitones, ec = echoAmount, em = earMode, mp = manualPan
         rtParams.update { s in
-            s.micGain = mg
-            s.boost = bm
+            s.micGainDb = mg
+            s.boostDb = bm
             s.bass = ba
             s.vocalClarity = vc
             s.isMaxMode = mx
@@ -1215,6 +1222,7 @@ final class TreoRoomLiveMicManager: ObservableObject {
         isEnabled = false
         isMuted = false
         inputLevel = 0
+        outputDbFS = -60.0
 
         let musicStillUsingMic = MusicStreamManager.shared.isPlaying
             && !MusicStreamManager.shared.isPaused
@@ -1247,7 +1255,7 @@ final class TreoRoomLiveMicManager: ObservableObject {
         let sessionBox = VoiceRoomManager.shared.audioSessionsBox
         let sr = Int32(dspConfig.opus_sample_rate ?? 48000)
         let ch = Int32(dspConfig.opus_channels ?? 2)
-        let br = Int32(dspConfig.opus_bitrate ?? 192000)
+        let br = Int32(dspConfig.opus_bitrate ?? 256000)
 
         let thread = Thread { [weak self] in
             Thread.current.name = "QT.TreoLiveMic.20ms"
@@ -1310,10 +1318,11 @@ final class TreoRoomLiveMicManager: ObservableObject {
                 }
 
                 var peak: Float = 0
+                var frameDbFS: Float = -60.0
                 if hasVoice || holdoverFrames > 0 {
                     _ = dsp.applyLiveMicConditioner(
                         mono: &mono,
-                        micGain: cfg.micGain,
+                        micGainDb: cfg.micGainDb,
                         leftOut: &left,
                         rightOut: &right
                     )
@@ -1326,11 +1335,11 @@ final class TreoRoomLiveMicManager: ObservableObject {
                             echoAmount: cfg.echoAmt
                         )
                     }
-                    peak = dsp.applyMasterLoudnessAndStereoPan(
+                    let masterRes = dsp.applyMasterLoudnessAndStereoPan(
                         left: &left,
                         right: &right,
                         volume: 1.0,
-                        boostMultiplier: cfg.boost,
+                        boostDb: cfg.boostDb,
                         bassAmount: cfg.bass,
                         vocalClarity: cfg.vocalClarity,
                         isCleanMode: false,
@@ -1339,6 +1348,8 @@ final class TreoRoomLiveMicManager: ObservableObject {
                         earMode: cfg.earMode,
                         manualPan: cfg.manualPan
                     )
+                    peak = masterRes.level
+                    frameDbFS = masterRes.outputDbFS
                     if let opus = encoder.encode(leftChannel: left, rightChannel: right) {
                         for s in activeSessions where s.isVoiceUDPReady {
                             s.sendOpusPacket(opus)
@@ -1353,8 +1364,10 @@ final class TreoRoomLiveMicManager: ObservableObject {
                 tickCounter += 1
                 if tickCounter % 5 == 0 {
                     let levelToReport = peak
+                    let dbToReport = frameDbFS
                     DispatchQueue.main.async { [weak self] in
                         self?.inputLevel = levelToReport
+                        self?.outputDbFS = dbToReport
                     }
                 }
 
@@ -1446,6 +1459,13 @@ struct ParallelLiveMicDeckCard: View {
                 }
                 .frame(height: 10)
 
+                Text(micOpen && liveMic.outputDbFS > -58.0
+                     ? String(format: "%.1f dBFS", liveMic.outputDbFS)
+                     : AudioDecibels.formatGainDb(liveMic.micGainDb + liveMic.boostDb))
+                    .font(.system(size: 10, weight: .black, design: .monospaced))
+                    .foregroundColor(micOpen ? .green : accent)
+                    .fixedSize()
+
                 if liveMic.isEnabled {
                     Button {
                         liveMic.isMuted.toggle()
@@ -1515,22 +1535,37 @@ struct ParallelLiveMicDeckCard: View {
                         }
                     }
 
-                    // Độ nhạy thu Mic + Khuếch đại Xả Mic lên tới 3000% (chống rè Lookahead!)
+                    // Chỉnh Độ To Thu Mic & Xả Phòng chuẩn đơn vị Decibel (dB) thực (-6 dB ... +60 dB!)
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
-                            Text("Độ nhạy Mic: \(Int(liveMic.micGain * 100))%")
+                            Text("Độ nhạy thu Mic (Pre-Amp): \(AudioDecibels.formatGainDbWithPercent(liveMic.micGainDb))")
                                 .font(.caption.bold())
                                 .foregroundColor(.green)
+                                .lineLimit(1)
                             Spacer()
-                            Text("Rõ lời: \(Int(liveMic.vocalClarity * 100))%")
-                                .font(.caption2.bold())
-                                .foregroundColor(.cyan)
                         }
-                        Slider(value: $liveMic.micGain, in: 1.0...20.0, step: 0.5).tint(.green)
-                        Slider(value: $liveMic.vocalClarity, in: 0.5...2.0, step: 0.05).tint(.cyan)
+                        Slider(value: $liveMic.micGainDb, in: -6.0...48.0, step: 1.0).tint(.green)
+                        HStack(spacing: 5) {
+                            ForEach([Float(0), Float(12), Float(24), Float(36), Float(48)], id: \.self) { db in
+                                let sel = abs(liveMic.micGainDb - db) < 0.6
+                                Button {
+                                    liveMic.micGainDb = db
+                                } label: {
+                                    Text(db == 0 ? "0 dB" : "+\(Int(db)) dB")
+                                        .font(.system(size: 10, weight: .heavy, design: .rounded))
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 5)
+                                        .background(sel ? Color.green : Color(UIColor.tertiarySystemGroupedBackground), in: Capsule())
+                                        .foregroundColor(sel ? .white : .primary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
 
+                    VStack(alignment: .leading, spacing: 8) {
                         HStack {
-                            Text("Khuếch đại Xả Mic: \(Int(liveMic.boostMultiplier * 100))% (Tổng \(Int(liveMic.micGain * liveMic.boostMultiplier * 100))%)")
+                            Text("Công suất Xả Mic: \(AudioDecibels.formatGainDb(liveMic.boostDb)) (Tổng \(AudioDecibels.formatGainDb(liveMic.micGainDb + liveMic.boostDb)))")
                                 .font(.caption.bold())
                                 .foregroundColor(accent)
                                 .lineLimit(1)
@@ -1540,15 +1575,15 @@ struct ParallelLiveMicDeckCard: View {
                                 .fixedSize()
                                 .tint(.red)
                         }
-                        Slider(value: $liveMic.boostMultiplier, in: 1.0...30.0, step: 0.5).tint(accent)
+                        Slider(value: $liveMic.boostDb, in: 0.0...60.0, step: 1.0).tint(accent)
 
                         HStack(spacing: 5) {
-                            ForEach([1.0, 5.0, 10.0, 20.0, 30.0], id: \.self) { b in
-                                let sel = (liveMic.boostMultiplier == Float(b))
+                            ForEach([Float(0), Float(15), Float(30), Float(45), Float(60)], id: \.self) { b in
+                                let sel = abs(liveMic.boostDb - b) < 0.6
                                 Button {
-                                    liveMic.boostMultiplier = Float(b)
+                                    liveMic.boostDb = b
                                 } label: {
-                                    Text(b == 30.0 ? "3000%" : "\(Int(b * 100))%")
+                                    Text(b == 0 ? "0 dB" : (b == 60 ? "+60 dB MAX" : "+\(Int(b)) dB"))
                                         .font(.system(size: 10, weight: .heavy, design: .rounded))
                                         .frame(maxWidth: .infinity)
                                         .padding(.vertical, 5)
@@ -1558,6 +1593,14 @@ struct ParallelLiveMicDeckCard: View {
                                 .buttonStyle(.plain)
                             }
                         }
+
+                        HStack {
+                            Text("Độ rõ lời nói: \(Int(liveMic.vocalClarity * 100))%")
+                                .font(.caption2.bold())
+                                .foregroundColor(.cyan)
+                            Spacer()
+                        }
+                        Slider(value: $liveMic.vocalClarity, in: 0.5...2.0, step: 0.05).tint(.cyan)
                     }
                 }
                 .padding(.top, 4)

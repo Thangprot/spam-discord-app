@@ -6,6 +6,10 @@ import MediaPlayer
 // MARK: - NOW PLAYING FEATURE & SESSION MODELS (MULTI-FEATURE iOS LOCK SCREEN)
 // ==============================================================================
 
+extension ModuleSealShards {
+    static let design: [UInt8] = [0x44, 0xB8, 0x2E, 0x91, 0x73, 0xFA, 0x16, 0xC9]
+}
+
 enum NowPlayingFeature: String, CaseIterable, Identifiable, Hashable {
     case music
     case treoVoice

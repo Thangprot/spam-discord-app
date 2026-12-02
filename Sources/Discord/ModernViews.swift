@@ -6,6 +6,10 @@ import MediaPlayer
 // ==============================================================================
 // MARK: - MAIN TAB VIEW (MODERN STUDIO SHELL + FLOATING iPHONE NOW PLAYING BAR)
 // ==============================================================================
+
+extension ModuleSealShards {
+    static let views: [UInt8] = [0x3B, 0x84, 0xD2, 0x17, 0xF5, 0x6A, 0x90, 0x4E]
+}
 struct MainTabView: View {
     @ObservedObject private var nowPlaying = NowPlayingHelper.shared
     @State private var selectedTab: Int = 0
@@ -476,6 +480,13 @@ struct LicenseAdminInfoView: View {
                             Text(AppIntegrityAuditor.shared.computeSourceSignature())
                                 .font(.system(.caption2, design: .monospaced))
                                 .textSelection(.enabled)
+                            Text("CODE SEAL (LỚP 5)")
+                                .font(.caption2.bold())
+                                .foregroundStyle(.secondary)
+                                .padding(.top, 4)
+                            Text(AppIntegrityAuditor.shared.computeMultiModuleCodeSeal())
+                                .font(.system(.caption2, design: .monospaced))
+                                .textSelection(.enabled)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .studioCard()
@@ -931,6 +942,24 @@ struct TokenListView: View {
                     } else {
                         ScrollView(showsIndicators: false) {
                             VStack(spacing: 14) {
+                                if let err = app.lastError, !err.isEmpty {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: "exclamationmark.triangle.fill")
+                                            .foregroundStyle(.red)
+                                        Text(err)
+                                            .font(.caption.bold())
+                                            .foregroundStyle(.red)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                        Spacer(minLength: 0)
+                                    }
+                                    .padding(12)
+                                    .background(Color.red.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                            .stroke(Color.red.opacity(0.32), lineWidth: 1)
+                                    )
+                                }
+
                                 // 3-Column Metrics
                                 HStack(spacing: 10) {
                                     StudioMiniMetricTile(title: "Tổng Token", value: "\(app.tokens.count)", icon: "key.fill", color: .blue)
@@ -943,7 +972,7 @@ struct TokenListView: View {
                                     Button { app.selectAllValidTokens() } label: {
                                         Label("Chọn tất cả", systemImage: "checkmark.circle")
                                             .font(.caption.bold())
-                                            .padding(.horizontal, 11)
+                                            .padding(.horizontal, 10)
                                             .padding(.vertical, 7)
                                             .background(Color.teal.opacity(0.14), in: Capsule())
                                             .foregroundColor(.teal)
@@ -953,7 +982,7 @@ struct TokenListView: View {
                                         Button { app.clearTokenSelection() } label: {
                                             Label("Bỏ chọn", systemImage: "xmark.circle")
                                                 .font(.caption.bold())
-                                                .padding(.horizontal, 11)
+                                                .padding(.horizontal, 10)
                                                 .padding(.vertical, 7)
                                                 .background(Color.orange.opacity(0.14), in: Capsule())
                                                 .foregroundColor(.orange)
@@ -962,10 +991,21 @@ struct TokenListView: View {
 
                                     Spacer()
 
+                                    Button {
+                                        Task { await app.recheckAllTokens() }
+                                    } label: {
+                                        Label("Check Live", systemImage: "arrow.triangle.2.circlepath")
+                                            .font(.caption.bold())
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 7)
+                                            .background(Color.green.opacity(0.14), in: Capsule())
+                                            .foregroundColor(.green)
+                                    }
+
                                     Button { showImport = true } label: {
                                         Label("Nhập file", systemImage: "doc.badge.plus")
                                             .font(.caption.bold())
-                                            .padding(.horizontal, 11)
+                                            .padding(.horizontal, 10)
                                             .padding(.vertical, 7)
                                             .background(Color(UIColor.secondarySystemGroupedBackground), in: Capsule())
                                             .foregroundColor(.primary)
@@ -981,8 +1021,15 @@ struct TokenListView: View {
 
                                             VStack(alignment: .leading, spacing: 3) {
                                                 Text(t.username)
-                                                    .font(.system(size: 15, weight: .bold, design: .rounded))
-                                                    .lineLimit(1)
+                                                    .font(.system(size: 14, weight: .bold, design: .rounded))
+                                                    .foregroundColor(t.isValid ? .primary : .red)
+                                                    .lineLimit(2)
+                                                if !t.isValid, let note = t.statusNote, !note.isEmpty, note != t.username {
+                                                    Text(note)
+                                                        .font(.system(size: 11, weight: .semibold))
+                                                        .foregroundStyle(.red.opacity(0.85))
+                                                        .lineLimit(2)
+                                                }
                                                 HStack(spacing: 6) {
                                                     Text(t.isValid ? "LIVE" : "DIE")
                                                         .font(.system(size: 9, weight: .black, design: .rounded))

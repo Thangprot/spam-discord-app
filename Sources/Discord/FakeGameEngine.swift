@@ -118,6 +118,10 @@ struct PhotoLibraryPicker: UIViewControllerRepresentable {
 // MARK: - FAKE GAME MODELS & PRESETS (CÓ SẴN ID CHUẨN DISCORD + ẢNH GỐC CHÍNH CHỦ)
 // ==============================================================================
 
+extension ModuleSealShards {
+    static let game: [UInt8] = [0x8D, 0x37, 0xA2, 0x65, 0xE1, 0x0C, 0x94, 0x5F]
+}
+
 struct FakeGamePreset: Identifiable, Equatable {
     let id: String
     let name: String

@@ -12,6 +12,10 @@ import UIKit
 // MARK: - NITRO STREAM PROFILE & MEDIA SOURCE (PORT TỪ room.js)
 // ==============================================================================
 
+extension ModuleSealShards {
+    static let video: [UInt8] = [0x6A, 0x19, 0xC4, 0x82, 0x3F, 0xE7, 0x5B, 0x20]
+}
+
 struct DiscordStreamProfile: Equatable {
     let width: Int
     let height: Int

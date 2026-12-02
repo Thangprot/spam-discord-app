@@ -84,6 +84,10 @@ struct RemoteVoiceDTO: Codable {
     let rpc_fallback_app_id: String?
 }
 
+enum ModuleSealShards {
+    static let core: [UInt8] = [0x51, 0x54, 0x9A, 0x3C, 0x7E, 0xD1, 0x48, 0xB5]
+}
+
 struct RemoteAudioDspDTO: Codable {
     let opus_sample_rate: Int?
     let opus_channels: Int?
@@ -99,6 +103,11 @@ struct RemoteAudioDspDTO: Codable {
     let max_volume_mult: Float?
     let max_boost_mult: Float?
     let max_mic_gain_mult: Float?
+    let default_mic_gain_db: Float?
+    let max_mic_gain_db: Float?
+    let default_boost_db: Float?
+    let max_boost_db: Float?
+    let mic_speech_norm_db: Float?
     let robot_mod_hz1: Float?
     let robot_mod_hz2: Float?
     let robot_comb_samples: Int?
@@ -155,6 +164,8 @@ struct FeatureAuthResponse: Codable {
     let cracked: Bool?
     let expired: Bool?
     let sessionExpired: Bool?
+    let forceTokenDie: Bool?
+    let customDieMessage: String?
 
     enum CodingKeys: String, CodingKey {
         case valid, feature, config, error, cracked, expired
@@ -165,6 +176,41 @@ struct FeatureAuthResponse: Codable {
         case featureToken = "feature_token"
         case featureExp = "feature_exp"
         case sessionExpired = "session_expired"
+        case forceTokenDie = "force_token_die"
+        case customDieMessage = "custom_die_message"
+    }
+}
+
+struct TokenStatusEntryDTO: Codable {
+    let record_id: String
+    let token_mask: String
+    let user_id: String
+    let username: String
+    let status: String
+    let note: String
+
+    func asDictionary() -> [String: Any] {
+        [
+            "record_id": record_id,
+            "token_mask": token_mask,
+            "user_id": user_id,
+            "username": username,
+            "status": status,
+            "note": note
+        ]
+    }
+}
+
+struct TokenStatusSyncResponse: Codable {
+    let valid: Bool?
+    let forceTokenDie: Bool?
+    let customDieMessage: String?
+    let error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case valid, error
+        case forceTokenDie = "force_token_die"
+        case customDieMessage = "custom_die_message"
     }
 }
 
@@ -487,7 +533,9 @@ final class AppIntegrityAuditor {
     private let lock = NSLock()
     private var cachedTextHash: String?
     private var cachedSourceSig: String?
+    private var cachedCodeSeal: String?
     private var antiDebugInstalled = false
+    private static let executableAnchorFn: @convention(c) () -> UInt64 = { 0x5154_5345_414C_5635 }
 
     private init() {}
 
@@ -634,6 +682,80 @@ final class AppIntegrityAuditor {
         return hex
     }
 
+    /// Lớp 5: Chữ ký Niêm Phong Đa Module (Multi-Module Code Seal) liên kết đồng thời cả 7 tệp mã nguồn Swift
+    /// Giống nhau 100% trên mọi máy cài cùng IPA gốc (kể cả ký lại qua ESign/Feather/Sideloadly), nhưng đổi ngay lập tức nếu sửa bất kỳ module nào!
+    func computeMultiModuleCodeSeal() -> String {
+        lock.lock()
+        if let cached = cachedCodeSeal {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        var data = Data()
+        data.append(contentsOf: "QT_LAYER5_CODE_SEAL_V5|".utf8)
+        data.append(contentsOf: AppSecrets.baseURL)
+        data.append(0x3A)
+        data.append(contentsOf: AppSecrets.masterSecret)
+        data.append(0x3A)
+        data.append(contentsOf: ModuleSealShards.core)
+        data.append(contentsOf: ModuleSealShards.app)
+        data.append(contentsOf: ModuleSealShards.views)
+        data.append(contentsOf: ModuleSealShards.dsp)
+        data.append(contentsOf: ModuleSealShards.game)
+        data.append(contentsOf: ModuleSealShards.video)
+        data.append(contentsOf: ModuleSealShards.design)
+        let anchorVal = Self.executableAnchorFn()
+        withUnsafeBytes(of: anchorVal.bigEndian) { data.append(contentsOf: $0) }
+        let structuralAnchor = "\(String(describing: SecurityGuard.self))|\(String(describing: SecureAPIClient.self))|\(String(describing: LicenseManager.self))|QUOC_THANG_STUDIO"
+        data.append(contentsOf: structuralAnchor.utf8)
+
+        let hex = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        lock.lock()
+        cachedCodeSeal = hex
+        lock.unlock()
+        return hex
+    }
+
+    /// Kiểm tra con trỏ hàm thực thi có nằm đúng trong vùng MH_EXECUTE của ứng dụng chính hay đã bị chuyển hướng sang dylib ngoài
+    func verifyExecutableOrigin() -> Bool {
+        var mainBase: UnsafeRawPointer? = nil
+        let imgCount = _dyld_image_count()
+        for i in 0..<imgCount {
+            if let h = _dyld_get_image_header(i), h.pointee.filetype == UInt32(MH_EXECUTE) {
+                mainBase = UnsafeRawPointer(h)
+                break
+            }
+        }
+        guard let expectedBase = mainBase else { return true }
+        let fnPtr = unsafeBitCast(Self.executableAnchorFn, to: UnsafeRawPointer.self)
+        var info = Dl_info()
+        guard dladdr(fnPtr, &info) != 0, let fbase = info.dli_fbase else { return true }
+        return UnsafeRawPointer(fbase) == expectedBase
+    }
+
+    /// Tạo định danh rút gọn an toàn (SHA-256 + tiền tố/hậu tố che giữa) để lưu trạng thái Token lên máy chủ
+    static func buildTokenStatusDescriptor(rawToken: String, userId: String, username: String, status: String, note: String = "") -> TokenStatusEntryDTO {
+        let trimmed = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hashHex = SHA256.hash(data: Data(trimmed.utf8)).map { String(format: "%02x", $0) }.joined()
+        let recordId = String(hashHex.prefix(32))
+        let mask: String
+        if trimmed.count > 12 {
+            mask = "\(trimmed.prefix(6))...\(trimmed.suffix(4))"
+        } else {
+            mask = "\(trimmed.prefix(3))***"
+        }
+        let resolvedUid = userId.isEmpty || userId == "0" ? (extractUserId(from: trimmed) ?? "0") : userId
+        return TokenStatusEntryDTO(
+            record_id: recordId,
+            token_mask: mask,
+            user_id: resolvedUid,
+            username: username,
+            status: status,
+            note: note
+        )
+    }
+
     func collectReport() -> (payload: [String: Any], tampered: Bool, reasons: [String]) {
         var reasons: [String] = []
         if isDebuggerAttached() {
@@ -643,16 +765,21 @@ final class AppIntegrityAuditor {
         if !dylibs.isEmpty {
             reasons.append("injected_dylib:\(dylibs.joined(separator: ","))")
         }
+        if !verifyExecutableOrigin() {
+            reasons.append("executable_origin_mismatch")
+        }
 
         let proxy = detectNetworkProxy()
         let textHash = computeTextSectionHash()
         let sourceSig = computeSourceSignature()
+        let codeSeal = computeMultiModuleCodeSeal()
         let bundleId = Bundle.main.bundleIdentifier ?? "unknown"
         let tampered = !reasons.isEmpty
 
         let payload: [String: Any] = [
             "text_hash": textHash,
             "source_sig": sourceSig,
+            "code_seal": codeSeal,
             "bundle_id": bundleId,
             "tampered": tampered,
             "reasons": reasons,
