@@ -8254,14 +8254,14 @@ struct VoiceRoomTabView: View {
                     }
                     .frame(height: 8)
 
-                    Slider(value: $musicStream.micGainDb, in: -6.0...48.0, step: 1.0)
+                    Slider(value: $musicStream.micGainDb, in: -6.0...1000.0, step: 2.0)
                         .tint(.green)
 
                     HStack(spacing: 6) {
-                        ForEach([Float(0), Float(12), Float(24), Float(36), Float(48)], id: \.self) { g in
+                        ForEach([Float(0), Float(50), Float(200), Float(500), Float(1000)], id: \.self) { g in
                             presetChip(
-                                label: g == 0 ? "0 dB" : (g == 48 ? "+48 dB MAX" : "+\(Int(g)) dB"),
-                                isSelected: abs(musicStream.micGainDb - g) < 0.6,
+                                label: g == 0 ? "0 dB" : (g == 1000 ? "+1000 dB MAX" : "+\(Int(g)) dB"),
+                                isSelected: abs(musicStream.micGainDb - g) < 1.5,
                                 color: .green
                             ) { musicStream.micGainDb = g }
                         }
@@ -9010,12 +9010,12 @@ struct VoiceRoomTabView: View {
                             .font(.system(size: 13, weight: .heavy, design: .monospaced))
                             .foregroundColor(.orange)
                     }
-                    Slider(value: $musicStream.boostDb, in: 0.0...60.0, step: 1.0).tint(.orange)
+                    Slider(value: $musicStream.boostDb, in: 0.0...1000.0, step: 5.0).tint(.orange)
                     HStack(spacing: 5) {
-                        ForEach([Float(0), Float(12), Float(24), Float(36), Float(48), Float(60)], id: \.self) { b in
+                        ForEach([Float(0), Float(60), Float(250), Float(500), Float(1000)], id: \.self) { b in
                             presetChip(
-                                label: b == 0 ? "0 dB" : (b == 60 ? "+60 dB" : "+\(Int(b)) dB"),
-                                isSelected: abs(musicStream.boostDb - b) < 0.6,
+                                label: b == 0 ? "0 dB" : (b == 1000 ? "+1000 dB MAX" : "+\(Int(b)) dB"),
+                                isSelected: abs(musicStream.boostDb - b) < 2.6,
                                 color: .orange
                             ) { musicStream.boostDb = b }
                         }
