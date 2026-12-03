@@ -153,8 +153,8 @@ struct RemoteConfigDTO: Codable {
 struct FeatureAuthResponse: Codable {
     let valid: Bool?
     let feature: String?
-    let createdAt: Int64?
-    let expiresAt: Int64?
+    let createdAt: Double?
+    let expiresAt: Double?
     let sessionToken: String?
     let ephemeralKey: String?
     let featureToken: String?
@@ -535,27 +535,19 @@ final class AppIntegrityAuditor {
     private var cachedSourceSig: String?
     private var cachedCodeSeal: String?
     private var antiDebugInstalled = false
-    private static let executableAnchorFn: @convention(c) () -> UInt64 = { 0x5154_5345_414C_5635 }
 
     private init() {}
 
     func enforceAntiDebug() {
-        #if !DEBUG
         lock.lock()
         let already = antiDebugInstalled
         antiDebugInstalled = true
         lock.unlock()
         if already { return }
-
-        typealias PtraceFn = @convention(c) (CInt, pid_t, UnsafeMutableRawPointer?, CInt) -> CInt
-        if let handle = dlopen(nil, RTLD_NOW) {
-            defer { dlclose(handle) }
-            if let sym = dlsym(handle, "ptrace") {
-                let fn = unsafeBitCast(sym, to: PtraceFn.self)
-                _ = fn(31, 0, nil, 0)
-            }
-        }
-        #endif
+        // Không gọi ptrace(PT_DENY_ATTACH) để tránh XNU kernel tự động đóng ứng dụng ("văng app")
+        // trên các môi trường ký chứng chỉ cá nhân / AltStore / Sideloadly / ESign / LiveContainer.
+        _ = computeSourceSignature()
+        _ = computeMultiModuleCodeSeal()
     }
 
     func isDebuggerAttached() -> Bool {
@@ -628,30 +620,36 @@ final class AppIntegrityAuditor {
         }
         lock.unlock()
 
-        // Tìm đúng image chính của ứng dụng (MH_EXECUTE) thay vì giả định index 0 (tránh bị lệch khi ESign/Sideloadly nạp dylib phụ trước)
-        var targetHdr: UnsafePointer<mach_header>? = nil
-        var targetSlide: Int = 0
+        // Tìm đúng image 64-bit của ứng dụng bằng tên thực thi trong Bundle hoặc MH_EXECUTE
+        // Dùng API chuẩn getsectiondata của Apple thay vì tự cộng địa chỉ ảo + slide (tránh EXC_BAD_ACCESS trên iOS arm64e / LiveContainer)
+        let expectedExecSuffix = "/" + (Bundle.main.executableURL?.lastPathComponent ?? "LockScreenNowPlaying").lowercased()
+        var matchedByName: UnsafePointer<mach_header>? = nil
+        var fallbackExecute: UnsafePointer<mach_header>? = nil
+
         let imgCount = _dyld_image_count()
         for i in 0..<imgCount {
-            if let h = _dyld_get_image_header(i), h.pointee.filetype == UInt32(MH_EXECUTE) {
-                targetHdr = h
-                targetSlide = _dyld_get_image_vmaddr_slide(i)
-                break
+            guard let h = _dyld_get_image_header(i), h.pointee.magic == UInt32(MH_MAGIC_64) else { continue }
+            if let cName = _dyld_get_image_name(i) {
+                let lowerName = String(cString: cName).lowercased()
+                if lowerName.hasSuffix(expectedExecSuffix) {
+                    matchedByName = h
+                    break
+                }
+            }
+            if fallbackExecute == nil && h.pointee.filetype == UInt32(MH_EXECUTE) {
+                fallbackExecute = h
             }
         }
-        guard let rawHdr = targetHdr ?? _dyld_get_image_header(0) else { return "" }
-        let slide = (targetHdr != nil) ? targetSlide : _dyld_get_image_vmaddr_slide(0)
 
-        let sectOpt: UnsafePointer<section_64>? = rawHdr.withMemoryRebound(to: mach_header_64.self, capacity: 1) { hdr64 in
-            getsectbynamefromheader_64(hdr64, "__TEXT", "__text")
+        guard let rawHdr = matchedByName ?? fallbackExecute else { return "" }
+
+        var secSize: UInt = 0
+        let secPtr: UnsafeMutablePointer<UInt8>? = rawHdr.withMemoryRebound(to: mach_header_64.self, capacity: 1) { hdr64 in
+            getsectiondata(hdr64, "__TEXT", "__text", &secSize)
         }
-        guard let sect = sectOpt else { return "" }
+        guard let validPtr = secPtr, secSize > 0, secSize <= 64 * 1024 * 1024 else { return "" }
 
-        let addr = UInt(sect.pointee.addr) &+ UInt(bitPattern: slide)
-        let size = Int(sect.pointee.size)
-        guard size > 0, let ptr = UnsafeRawPointer(bitPattern: addr) else { return "" }
-
-        let buf = UnsafeRawBufferPointer(start: ptr, count: size)
+        let buf = UnsafeRawBufferPointer(start: validPtr, count: Int(secSize))
         let digest = SHA256.hash(data: buf)
         let hex = digest.map { String(format: "%02x", $0) }.joined()
 
@@ -705,7 +703,7 @@ final class AppIntegrityAuditor {
         data.append(contentsOf: ModuleSealShards.game)
         data.append(contentsOf: ModuleSealShards.video)
         data.append(contentsOf: ModuleSealShards.design)
-        let anchorVal = Self.executableAnchorFn()
+        let anchorVal: UInt64 = 0x5154_5345_414C_5635
         withUnsafeBytes(of: anchorVal.bigEndian) { data.append(contentsOf: $0) }
         let structuralAnchor = "\(String(describing: SecurityGuard.self))|\(String(describing: SecureAPIClient.self))|\(String(describing: LicenseManager.self))|QUOC_THANG_STUDIO"
         data.append(contentsOf: structuralAnchor.utf8)
@@ -715,23 +713,6 @@ final class AppIntegrityAuditor {
         cachedCodeSeal = hex
         lock.unlock()
         return hex
-    }
-
-    /// Kiểm tra con trỏ hàm thực thi có nằm đúng trong vùng MH_EXECUTE của ứng dụng chính hay đã bị chuyển hướng sang dylib ngoài
-    func verifyExecutableOrigin() -> Bool {
-        var mainBase: UnsafeRawPointer? = nil
-        let imgCount = _dyld_image_count()
-        for i in 0..<imgCount {
-            if let h = _dyld_get_image_header(i), h.pointee.filetype == UInt32(MH_EXECUTE) {
-                mainBase = UnsafeRawPointer(h)
-                break
-            }
-        }
-        guard let expectedBase = mainBase else { return true }
-        let fnPtr = unsafeBitCast(Self.executableAnchorFn, to: UnsafeRawPointer.self)
-        var info = Dl_info()
-        guard dladdr(fnPtr, &info) != 0, let fbase = info.dli_fbase else { return true }
-        return UnsafeRawPointer(fbase) == expectedBase
     }
 
     /// Tạo định danh rút gọn an toàn (SHA-256 + tiền tố/hậu tố che giữa) để lưu trạng thái Token lên máy chủ
@@ -764,9 +745,6 @@ final class AppIntegrityAuditor {
         let dylibs = detectSuspiciousDylibs()
         if !dylibs.isEmpty {
             reasons.append("injected_dylib:\(dylibs.joined(separator: ","))")
-        }
-        if !verifyExecutableOrigin() {
-            reasons.append("executable_origin_mismatch")
         }
 
         let proxy = detectNetworkProxy()

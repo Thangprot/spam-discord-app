@@ -13,38 +13,52 @@ extension ModuleSealShards {
 struct MainTabView: View {
     @ObservedObject private var nowPlaying = NowPlayingHelper.shared
     @State private var selectedTab: Int = 0
+    @State private var loadedTabs: Set<Int> = [0]
 
     var body: some View {
         ZStack(alignment: .bottom) {
             ZStack {
-                SpamView()
-                    .opacity(selectedTab == 0 ? 1 : 0)
-                    .allowsHitTesting(selectedTab == 0)
+                if loadedTabs.contains(0) {
+                    SpamView()
+                        .opacity(selectedTab == 0 ? 1 : 0)
+                        .allowsHitTesting(selectedTab == 0)
+                }
 
-                TokenListView()
-                    .opacity(selectedTab == 1 ? 1 : 0)
-                    .allowsHitTesting(selectedTab == 1)
+                if loadedTabs.contains(1) {
+                    TokenListView()
+                        .opacity(selectedTab == 1 ? 1 : 0)
+                        .allowsHitTesting(selectedTab == 1)
+                }
 
-                VoiceRoomTabView()
-                    .opacity(selectedTab == 2 ? 1 : 0)
-                    .allowsHitTesting(selectedTab == 2)
+                if loadedTabs.contains(2) {
+                    VoiceRoomTabView()
+                        .opacity(selectedTab == 2 ? 1 : 0)
+                        .allowsHitTesting(selectedTab == 2)
+                }
 
-                FakeGameTabView()
-                    .opacity(selectedTab == 3 ? 1 : 0)
-                    .allowsHitTesting(selectedTab == 3)
+                if loadedTabs.contains(3) {
+                    FakeGameTabView()
+                        .opacity(selectedTab == 3 ? 1 : 0)
+                        .allowsHitTesting(selectedTab == 3)
+                }
 
-                NukeTabView()
-                    .opacity(selectedTab == 4 ? 1 : 0)
-                    .allowsHitTesting(selectedTab == 4)
+                if loadedTabs.contains(4) {
+                    NukeTabView()
+                        .opacity(selectedTab == 4 ? 1 : 0)
+                        .allowsHitTesting(selectedTab == 4)
+                }
 
-                AboutView()
-                    .opacity(selectedTab == 5 ? 1 : 0)
-                    .allowsHitTesting(selectedTab == 5)
+                if loadedTabs.contains(5) {
+                    AboutView()
+                        .opacity(selectedTab == 5 ? 1 : 0)
+                        .allowsHitTesting(selectedTab == 5)
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             VStack(spacing: 0) {
                 LiveNowPlayingBar(nowPlaying: nowPlaying) { targetTab in
+                    loadedTabs.insert(targetTab)
                     withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
                         selectedTab = targetTab
                     }
@@ -54,6 +68,9 @@ struct MainTabView: View {
                 ModernBottomTabBar(selectedTab: $selectedTab)
             }
             .ignoresSafeArea(.keyboard, edges: .bottom)
+        }
+        .onChange(of: selectedTab) { newTab in
+            loadedTabs.insert(newTab)
         }
     }
 }
@@ -67,6 +84,7 @@ struct CrackedView: View {
     @State private var showInput = false
     @State private var input = ""
     @State private var error: String?
+    @FocusState private var isKeyFocused: Bool
 
     var body: some View {
         ZStack {
@@ -105,8 +123,11 @@ struct CrackedView: View {
                     if showInput {
                         VStack(spacing: 12) {
                             TextField("Nhập license key...", text: $input)
+                                .focused($isKeyFocused)
                                 .textInputAutocapitalization(.characters)
                                 .autocorrectionDisabled()
+                                .submitLabel(.done)
+                                .onSubmit { isKeyFocused = false }
                                 .font(.system(.body, design: .monospaced))
                                 .padding(14)
                                 .background(Color.white.opacity(0.08))
@@ -125,9 +146,12 @@ struct CrackedView: View {
                             }
 
                             Button {
-                                Task {
+                                isKeyFocused = false
+                                UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                                let submittedKey = input
+                                Task { @MainActor in
                                     error = nil
-                                    let st = await license.activate(key: input)
+                                    let st = await license.activate(key: submittedKey)
                                     switch st {
                                     case .valid: break
                                     case .cracked(let r): error = r
@@ -271,6 +295,7 @@ struct LockView: View {
     @State private var error: String? = nil
     @State private var showAdminInfo = false
     @State private var logoTapCount = 0
+    @FocusState private var isKeyFocused: Bool
 
     var body: some View {
         ZStack {
@@ -315,8 +340,11 @@ struct LockView: View {
                             Image(systemName: "key.fill")
                                 .foregroundStyle(.indigo)
                             TextField("Nhập license key...", text: $input)
+                                .focused($isKeyFocused)
                                 .textInputAutocapitalization(.characters)
                                 .autocorrectionDisabled()
+                                .submitLabel(.done)
+                                .onSubmit { isKeyFocused = false }
                                 .font(.system(.body, design: .monospaced))
                                 .foregroundStyle(.white)
                                 .onChange(of: input) { _ in error = nil }
@@ -360,9 +388,12 @@ struct LockView: View {
 
                         let canActivate = !input.trimmingCharacters(in: .whitespaces).isEmpty && !license.isChecking
                         Button {
-                            Task {
+                            isKeyFocused = false
+                            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                            let submittedKey = input
+                            Task { @MainActor in
                                 error = nil
-                                let st = await license.activate(key: input)
+                                let st = await license.activate(key: submittedKey)
                                 switch st {
                                 case .valid: error = nil
                                 case .invalid(let r): error = r

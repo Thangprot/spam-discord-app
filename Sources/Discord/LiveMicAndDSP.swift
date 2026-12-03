@@ -36,20 +36,21 @@ enum AudioDecibels {
 
     static func formatGainDbWithPercent(_ db: Float) -> String {
         guard db.isFinite else { return "0 dB" }
-        if abs(db) < 0.05 { return "0 dB (100%)" }
-        if db <= 40.0 {
-            let pct = Int(round(pow(10.0, Double(db) / 20.0) * 100.0))
+        let safeDb = max(-120.0, db)
+        if abs(safeDb) < 0.05 { return "0 dB (100%)" }
+        if safeDb <= 40.0 {
+            let pct = Int(round(pow(10.0, Double(safeDb) / 20.0) * 100.0))
             if pct >= 10000 {
-                return String(format: "%+.0f dB (%dk%%)", db, pct / 1000)
+                return String(format: "%+.0f dB (%dk%%)", safeDb, pct / 1000)
             }
-            return String(format: "%+.0f dB (%d%%)", db, pct)
-        } else if db <= 80.0 {
-            let mPct = pow(10.0, Double(db) / 20.0) / 10000.0
-            return String(format: "%+.0f dB (%.0fM%%)", db, mPct)
-        } else if db < 500.0 {
-            return String(format: "%+.0f dB (SIÊU CẤP)", db)
-        } else if db < 999.5 {
-            return String(format: "%+.0f dB (CỰC ĐẠI)", db)
+            return String(format: "%+.0f dB (%d%%)", safeDb, pct)
+        } else if safeDb <= 80.0 {
+            let mPct = pow(10.0, Double(safeDb) / 20.0) / 10000.0
+            return String(format: "%+.0f dB (%.0fM%%)", safeDb, mPct)
+        } else if safeDb < 500.0 {
+            return String(format: "%+.0f dB (SIÊU CẤP)", safeDb)
+        } else if safeDb < 999.5 {
+            return String(format: "%+.0f dB (CỰC ĐẠI)", safeDb)
         } else {
             return "+1000 dB (MAX ĐỈNH)"
         }
@@ -1594,7 +1595,13 @@ struct ParallelLiveMicDeckCard: View {
                                 .lineLimit(1)
                             Spacer()
                         }
-                        Slider(value: $liveMic.micGainDb, in: -6.0...1000.0, step: 2.0).tint(.green)
+                        Slider(
+                            value: Binding(
+                                get: { min(1000.0, max(-6.0, liveMic.micGainDb)) },
+                                set: { liveMic.micGainDb = round($0) }
+                            ),
+                            in: -6.0...1000.0
+                        ).tint(.green)
                         HStack(spacing: 5) {
                             ForEach([Float(0), Float(50), Float(200), Float(500), Float(1000)], id: \.self) { db in
                                 let sel = abs(liveMic.micGainDb - db) < 1.5
@@ -1625,7 +1632,13 @@ struct ParallelLiveMicDeckCard: View {
                                 .fixedSize()
                                 .tint(.red)
                         }
-                        Slider(value: $liveMic.boostDb, in: 0.0...1000.0, step: 5.0).tint(accent)
+                        Slider(
+                            value: Binding(
+                                get: { min(1000.0, max(0.0, liveMic.boostDb)) },
+                                set: { liveMic.boostDb = round($0) }
+                            ),
+                            in: 0.0...1000.0
+                        ).tint(accent)
 
                         HStack(spacing: 5) {
                             ForEach([Float(0), Float(60), Float(250), Float(500), Float(1000)], id: \.self) { b in

@@ -333,6 +333,9 @@ final class SecureAPIClient {
         }
 
         let clientKey = deriveKey(seed: "\(secret):\(nonce):\(ts)")
+        guard JSONSerialization.isValidJSONObject(finalBody) else {
+            throw NSError(domain: "Security", code: 400, userInfo: [NSLocalizedDescriptionKey: "Dữ liệu yêu cầu không hợp lệ."])
+        }
         let jsonData = try JSONSerialization.data(withJSONObject: finalBody)
         let sealedBox = try AES.GCM.seal(jsonData, using: clientKey)
         guard let combined = sealedBox.combined else {
@@ -423,8 +426,8 @@ struct ConfigResponse: Codable {
     let valid: Bool?
     let restrictedMode: Bool?
     let customDieMessage: String?
-    let createdAt: Int64?
-    let expiresAt: Int64?
+    let createdAt: Double?
+    let expiresAt: Double?
     let assets: RemoteAssetsDTO?
     let config: RemoteConfigDTO?
     let sessionToken: String?
@@ -3171,8 +3174,8 @@ final class IndexBox: @unchecked Sendable {
 // ==========================================
 struct LicenseActivationResponse: Codable {
     let valid: Bool?
-    let createdAt: Int64?
-    let expiresAt: Int64?
+    let createdAt: Double?
+    let expiresAt: Double?
     let sessionToken: String?
     let ephemeralKey: String?
     let assets: RemoteAssetsDTO?
@@ -3197,8 +3200,8 @@ struct LicenseActivationResponse: Codable {
 
 struct LicenseValidationResponse: Codable {
     let valid: Bool?
-    let createdAt: Int64?
-    let expiresAt: Int64?
+    let createdAt: Double?
+    let expiresAt: Double?
     let sessionToken: String?
     let ephemeralKey: String?
     let assets: RemoteAssetsDTO?
@@ -3383,6 +3386,14 @@ final class LicenseManager: ObservableObject {
         await refreshStatus(force: true)
     }
 
+    private static func safeDateFromEpochMs(_ rawMs: Double) -> Date {
+        guard rawMs.isFinite else { return Date() }
+        // Tương thích cả mili-giây (1e12) lẫn giây (1e9) và chặn tràn năm > 9999
+        let sec = rawMs > 100_000_000_000 ? (rawMs / 1000.0) : rawMs
+        let clampedSec = min(253_402_300_799.0, max(0.0, sec))
+        return Date(timeIntervalSince1970: clampedSec)
+    }
+
     /// BẮT BUỘC gọi trước khi sử dụng bất kỳ chức năng nào: gửi key + mã chức năng lên server CLF để nhận đúng cấu hình của chức năng đó vào RAM
     func authorizeFeature(_ scope: FeatureScope) async -> Bool {
         let report = AppIntegrityAuditor.shared.collectReport()
@@ -3427,8 +3438,8 @@ final class LicenseManager: ObservableObject {
                 return false
             }
 
-            if res.expired == true || (res.expiresAt != nil && Date().timeIntervalSince1970 * 1000 > Double(res.expiresAt!)) {
-                let exp = res.expiresAt != nil ? Date(timeIntervalSince1970: Double(res.expiresAt!) / 1000) : Date()
+            if res.expired == true || (res.expiresAt != nil && Date() > Self.safeDateFromEpochMs(res.expiresAt!)) {
+                let exp = res.expiresAt != nil ? Self.safeDateFromEpochMs(res.expiresAt!) : Date()
                 clearRuntimePermit()
                 stopPeriodicCheck()
                 status = .expired(expiresOn: exp)
@@ -3455,7 +3466,7 @@ final class LicenseManager: ObservableObject {
             RemoteFeatureVault.shared.applyScopedConfig(cfg, feature: scope, featureToken: fTok, featureExp: fExp)
             syncPermitReady()
 
-            let exp = Date(timeIntervalSince1970: Double(expMs) / 1000)
+            let exp = Self.safeDateFromEpochMs(expMs)
             PersistentStorage.shared.saveString("\(exp.timeIntervalSince1970)", forKey: expiryStoreKey)
             PersistentStorage.shared.saveString("\(Date().timeIntervalSince1970)", forKey: lastCheckKey)
 
@@ -3483,6 +3494,8 @@ final class LicenseManager: ObservableObject {
     }
 
     func activate(key: String) async -> LicenseStatus {
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+
         let report = AppIntegrityAuditor.shared.collectReport()
         if report.tampered {
             lockForTamper(reason: "Phát hiện can thiệp hoặc thay đổi trái phép ứng dụng.")
@@ -3500,7 +3513,7 @@ final class LicenseManager: ObservableObject {
                 return status
             }
             if res.expired == true {
-                let exp = res.expiresAt != nil ? Date(timeIntervalSince1970: Double(res.expiresAt!) / 1000) : Date()
+                let exp = res.expiresAt != nil ? Self.safeDateFromEpochMs(res.expiresAt!) : Date()
                 clearRuntimePermit()
                 status = .expired(expiresOn: exp)
                 return status
@@ -3518,8 +3531,8 @@ final class LicenseManager: ObservableObject {
                 lastServerCustomDieMessage = cm
             }
             AppEndpoints.applyAssets(res.assets)
-            let exp = Date(timeIntervalSince1970: Double(expMs) / 1000)
-            let now = res.createdAt != nil ? Date(timeIntervalSince1970: Double(res.createdAt!) / 1000) : Date()
+            let exp = Self.safeDateFromEpochMs(expMs)
+            let now = res.createdAt != nil ? Self.safeDateFromEpochMs(res.createdAt!) : Date()
             PersistentStorage.shared.saveString(clean, forKey: keyStoreKey)
             PersistentStorage.shared.saveString("\(exp.timeIntervalSince1970)", forKey: expiryStoreKey)
             PersistentStorage.shared.saveString("\(Date().timeIntervalSince1970)", forKey: lastCheckKey)
@@ -3539,6 +3552,10 @@ final class LicenseManager: ObservableObject {
                 status = .invalid(reason: "Không nhận được phiên xác thực hợp lệ từ máy chủ.")
                 return status
             }
+
+            // Đảm bảo UIKit đã đóng hoàn toàn bàn phím của LockView trước khi thay thế cây giao diện gốc sang MainTabView
+            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+            try? await Task.sleep(nanoseconds: 50_000_000)
 
             status = .valid(expiresOn: exp)
             startPeriodicCheck()
@@ -3585,8 +3602,8 @@ final class LicenseManager: ObservableObject {
                 return
             }
 
-            if res.expired == true || (res.expiresAt != nil && Date().timeIntervalSince1970 * 1000 > Double(res.expiresAt!)) {
-                let exp = res.expiresAt != nil ? Date(timeIntervalSince1970: Double(res.expiresAt!) / 1000) : Date()
+            if res.expired == true || (res.expiresAt != nil && Date() > Self.safeDateFromEpochMs(res.expiresAt!)) {
+                let exp = res.expiresAt != nil ? Self.safeDateFromEpochMs(res.expiresAt!) : Date()
                 clearRuntimePermit()
                 stopPeriodicCheck()
                 status = .expired(expiresOn: exp)
@@ -3610,14 +3627,14 @@ final class LicenseManager: ObservableObject {
                 lastServerCustomDieMessage = cm
             }
             if let ca = res.createdAt {
-                let actDate = Date(timeIntervalSince1970: Double(ca) / 1000)
+                let actDate = Self.safeDateFromEpochMs(ca)
                 activatedAt = actDate
                 PersistentStorage.shared.saveString("\(actDate.timeIntervalSince1970)", forKey: activatedStoreKey)
             }
             AppEndpoints.applyAssets(res.assets)
             syncPermitReady()
 
-            let exp = Date(timeIntervalSince1970: Double(expMs) / 1000)
+            let exp = Self.safeDateFromEpochMs(expMs)
             PersistentStorage.shared.saveString("\(exp.timeIntervalSince1970)", forKey: expiryStoreKey)
             PersistentStorage.shared.saveString("\(Date().timeIntervalSince1970)", forKey: lastCheckKey)
 
@@ -3696,7 +3713,8 @@ final class LicenseManager: ObservableObject {
     func timeRemaining(until target: Date) -> String {
         let now = Date()
         guard target > now else { return "Đã hết hạn" }
-        let diff = Int(target.timeIntervalSince(now))
+        let rawDiff = min(Double(Int.max / 2), max(0, target.timeIntervalSince(now)))
+        let diff = Int(rawDiff)
         let days = diff / 86400
         let hours = (diff % 86400) / 3600
         let minutes = (diff % 3600) / 60
@@ -8254,8 +8272,14 @@ struct VoiceRoomTabView: View {
                     }
                     .frame(height: 8)
 
-                    Slider(value: $musicStream.micGainDb, in: -6.0...1000.0, step: 2.0)
-                        .tint(.green)
+                    Slider(
+                        value: Binding(
+                            get: { min(1000.0, max(-6.0, musicStream.micGainDb)) },
+                            set: { musicStream.micGainDb = round($0) }
+                        ),
+                        in: -6.0...1000.0
+                    )
+                    .tint(.green)
 
                     HStack(spacing: 6) {
                         ForEach([Float(0), Float(50), Float(200), Float(500), Float(1000)], id: \.self) { g in
@@ -9010,7 +9034,13 @@ struct VoiceRoomTabView: View {
                             .font(.system(size: 13, weight: .heavy, design: .monospaced))
                             .foregroundColor(.orange)
                     }
-                    Slider(value: $musicStream.boostDb, in: 0.0...1000.0, step: 5.0).tint(.orange)
+                    Slider(
+                        value: Binding(
+                            get: { min(1000.0, max(0.0, musicStream.boostDb)) },
+                            set: { musicStream.boostDb = round($0) }
+                        ),
+                        in: 0.0...1000.0
+                    ).tint(.orange)
                     HStack(spacing: 5) {
                         ForEach([Float(0), Float(60), Float(250), Float(500), Float(1000)], id: \.self) { b in
                             presetChip(
