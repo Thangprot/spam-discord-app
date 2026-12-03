@@ -15,6 +15,15 @@ struct MainTabView: View {
     @State private var selectedTab: Int = 0
     @State private var loadedTabs: Set<Int> = [0]
 
+    private func selectTabSynchronously(_ target: Int) {
+        var tx = Transaction()
+        tx.disablesAnimations = true
+        withTransaction(tx) {
+            loadedTabs.insert(target)
+            selectedTab = target
+        }
+    }
+
     var body: some View {
         ZStack(alignment: .bottom) {
             ZStack {
@@ -58,19 +67,15 @@ struct MainTabView: View {
 
             VStack(spacing: 0) {
                 LiveNowPlayingBar(nowPlaying: nowPlaying) { targetTab in
-                    loadedTabs.insert(targetTab)
-                    withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
-                        selectedTab = targetTab
-                    }
+                    selectTabSynchronously(targetTab)
                 }
                 .animation(.spring(response: 0.35, dampingFraction: 0.82), value: nowPlaying.currentSession?.feature)
 
-                ModernBottomTabBar(selectedTab: $selectedTab)
+                ModernBottomTabBar(selectedTab: $selectedTab) { targetTab in
+                    selectTabSynchronously(targetTab)
+                }
             }
             .ignoresSafeArea(.keyboard, edges: .bottom)
-        }
-        .onChange(of: selectedTab) { newTab in
-            loadedTabs.insert(newTab)
         }
     }
 }
@@ -1509,7 +1514,7 @@ struct SendView: View {
                                     .font(.system(size: 14, weight: .heavy, design: .monospaced))
                                     .foregroundStyle(app.delaySeconds < 1.0 ? .red : .indigo)
                             }
-                            Slider(value: $app.delaySeconds, in: 0.1...5.0, step: 0.1).tint(.indigo)
+                            StudioSmoothDoubleSlider(value: $app.delaySeconds, range: 0.1...5.0, step: 0.1, tint: .indigo)
                             HStack(spacing: 6) {
                                 ForEach([0.5, 1.0, 2.0, 3.0], id: \.self) { val in
                                     let active = abs(app.delaySeconds - val) < 0.05
@@ -2342,7 +2347,7 @@ struct NukeConfigSheet: View {
                             .keyboardType(.numberPad)
                         HStack {
                             Text("Delay ban")
-                            Slider(value: $config.banDelay, in: 0...1.0, step: 0.01).tint(.red)
+                            StudioSmoothDoubleSlider(value: $config.banDelay, range: 0.0...1.0, step: 0.01, tint: .red)
                             Text("\(String(format: "%.2f", config.banDelay))s").font(.caption.monospacedDigit())
                         }
                     }

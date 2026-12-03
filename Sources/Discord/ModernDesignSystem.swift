@@ -217,6 +217,7 @@ enum StudioPalette {
 
 struct ModernBottomTabBar: View {
     @Binding var selectedTab: Int
+    var onSelect: ((Int) -> Void)? = nil
 
     private let items: [(index: Int, title: String, icon: String, activeColor: Color)] = [
         (0, "Spam", "paperplane.fill", Color(red: 0.28, green: 0.39, blue: 0.98)),
@@ -232,7 +233,9 @@ struct ModernBottomTabBar: View {
             ForEach(items, id: \.index) { item in
                 let isSelected = (selectedTab == item.index)
                 Button {
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.80)) {
+                    if let onSelect = onSelect {
+                        onSelect(item.index)
+                    } else {
                         selectedTab = item.index
                     }
                 } label: {
@@ -261,6 +264,71 @@ struct ModernBottomTabBar: View {
                 .fill(Color.primary.opacity(0.08))
                 .frame(height: 0.5)
         }
+    }
+}
+
+/// Thanh trượt 64-bit Double mượt mà (KHÔNG dùng tham số step: của SwiftUI Slider để tránh lỗi văng Float/tick-marks trên iOS 16–26)
+struct StudioSmoothSlider: View {
+    @Binding var value: Float
+    let range: ClosedRange<Double>
+    var step: Double = 0
+    var tint: Color = .accentColor
+    var onChanged: ((Float) -> Void)? = nil
+
+    var body: some View {
+        Slider(
+            value: Binding<Double>(
+                get: {
+                    let raw = Double(value)
+                    guard raw.isFinite else { return range.lowerBound }
+                    return min(range.upperBound, max(range.lowerBound, raw))
+                },
+                set: { newVal in
+                    guard newVal.isFinite else { return }
+                    let quantized: Double
+                    if step > 0 {
+                        quantized = ((newVal - range.lowerBound) / step).rounded() * step + range.lowerBound
+                    } else {
+                        quantized = newVal
+                    }
+                    let clamped = Float(min(range.upperBound, max(range.lowerBound, quantized)))
+                    value = clamped
+                    onChanged?(clamped)
+                }
+            ),
+            in: range
+        )
+        .tint(tint)
+    }
+}
+
+struct StudioSmoothDoubleSlider: View {
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+    var step: Double = 0
+    var tint: Color = .accentColor
+
+    var body: some View {
+        Slider(
+            value: Binding<Double>(
+                get: {
+                    guard value.isFinite else { return range.lowerBound }
+                    return min(range.upperBound, max(range.lowerBound, value))
+                },
+                set: { newVal in
+                    guard newVal.isFinite else { return }
+                    let quantized: Double
+                    if step > 0 {
+                        quantized = ((newVal - range.lowerBound) / step).rounded() * step + range.lowerBound
+                    } else {
+                        quantized = newVal
+                    }
+                    value = min(range.upperBound, max(range.lowerBound, quantized))
+                }
+            ),
+            in: range
+        )
+        .tint(tint)
     }
 }
 

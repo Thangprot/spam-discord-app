@@ -253,7 +253,7 @@ struct PresetArtworkView: View {
     var body: some View {
         ZStack {
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .fill(LinearGradient(colors: [Color(preset.c1), Color(preset.c2)], startPoint: .topLeading, endPoint: .bottomTrailing))
+                .fill(LinearGradient(colors: [Color(uiColor: preset.c1), Color(uiColor: preset.c2)], startPoint: .topLeading, endPoint: .bottomTrailing))
                 .frame(width: size, height: size)
 
             Image(systemName: preset.symbol)

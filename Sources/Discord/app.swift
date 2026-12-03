@@ -7714,13 +7714,18 @@ struct VoiceRoomTabView: View {
         var id: String { rawValue }
     }
 
-    @State private var showGuildPicker = false
-    @State private var showDocumentPicker = false
-    @State private var showMusicPhotoPicker = false
-    @State private var showStreamMediaPicker = false
-    @State private var showCamMediaPicker = false
-    @State private var showStreamPhotoPicker = false
-    @State private var showCamPhotoPicker = false
+    enum ActiveSheet: String, Identifiable {
+        case guildPicker
+        case musicDocument
+        case musicPhoto
+        case streamMedia
+        case camMedia
+        case streamPhoto
+        case camPhoto
+        var id: String { rawValue }
+    }
+
+    @State private var activeSheet: ActiveSheet? = nil
     @State private var copiedMusicLog = false
     @State private var copiedRoomLog = false
     @State private var pulseLive = false
@@ -7783,37 +7788,34 @@ struct VoiceRoomTabView: View {
             .onAppear {
                 pulseLive = true
             }
-            .sheet(isPresented: $showGuildPicker) {
-                VoiceGuildPickerSheet(isForSpam: mode == .xaMic)
-            }
-            .sheet(isPresented: $showDocumentPicker) {
-                DocumentPicker(contentTypes: [.audio, .movie, .video, .mpeg4Movie, .quickTimeMovie], allowsMultipleSelection: true) { _ in } onPickMultiple: { urls in
-                    musicStream.addFiles(urls: urls)
-                }
-            }
-            .sheet(isPresented: $showMusicPhotoPicker) {
-                PhotoLibraryPicker(filterMode: .videosOnly) { url, _ in
-                    musicStream.addFiles(urls: [url])
-                }
-            }
-            .sheet(isPresented: $showStreamMediaPicker) {
-                DocumentPicker(contentTypes: [.movie, .video, .mpeg4Movie, .quickTimeMovie, .image, .audio], allowsMultipleSelection: false) { url in
-                    voiceRoom.pickMediaFile(url: url, forStream: true)
-                }
-            }
-            .sheet(isPresented: $showCamMediaPicker) {
-                DocumentPicker(contentTypes: [.movie, .video, .mpeg4Movie, .quickTimeMovie, .image, .audio], allowsMultipleSelection: false) { url in
-                    voiceRoom.pickMediaFile(url: url, forStream: false)
-                }
-            }
-            .sheet(isPresented: $showStreamPhotoPicker) {
-                PhotoLibraryPicker(filterMode: .imagesAndVideos) { url, _ in
-                    voiceRoom.pickMediaFile(url: url, forStream: true)
-                }
-            }
-            .sheet(isPresented: $showCamPhotoPicker) {
-                PhotoLibraryPicker(filterMode: .imagesAndVideos) { url, _ in
-                    voiceRoom.pickMediaFile(url: url, forStream: false)
+            .sheet(item: $activeSheet) { sheet in
+                switch sheet {
+                case .guildPicker:
+                    VoiceGuildPickerSheet(isForSpam: mode == .xaMic)
+                case .musicDocument:
+                    DocumentPicker(contentTypes: [.audio, .movie, .video, .mpeg4Movie, .quickTimeMovie], allowsMultipleSelection: true) { _ in } onPickMultiple: { urls in
+                        musicStream.addFiles(urls: urls)
+                    }
+                case .musicPhoto:
+                    PhotoLibraryPicker(filterMode: .videosOnly) { url, _ in
+                        musicStream.addFiles(urls: [url])
+                    }
+                case .streamMedia:
+                    DocumentPicker(contentTypes: [.movie, .video, .mpeg4Movie, .quickTimeMovie, .image, .audio], allowsMultipleSelection: false) { url in
+                        voiceRoom.pickMediaFile(url: url, forStream: true)
+                    }
+                case .camMedia:
+                    DocumentPicker(contentTypes: [.movie, .video, .mpeg4Movie, .quickTimeMovie, .image, .audio], allowsMultipleSelection: false) { url in
+                        voiceRoom.pickMediaFile(url: url, forStream: false)
+                    }
+                case .streamPhoto:
+                    PhotoLibraryPicker(filterMode: .imagesAndVideos) { url, _ in
+                        voiceRoom.pickMediaFile(url: url, forStream: true)
+                    }
+                case .camPhoto:
+                    PhotoLibraryPicker(filterMode: .imagesAndVideos) { url, _ in
+                        voiceRoom.pickMediaFile(url: url, forStream: false)
+                    }
                 }
             }
         }
@@ -8272,14 +8274,7 @@ struct VoiceRoomTabView: View {
                     }
                     .frame(height: 8)
 
-                    Slider(
-                        value: Binding(
-                            get: { min(1000.0, max(-6.0, musicStream.micGainDb)) },
-                            set: { musicStream.micGainDb = round($0) }
-                        ),
-                        in: -6.0...1000.0
-                    )
-                    .tint(.green)
+                    StudioSmoothSlider(value: $musicStream.micGainDb, range: -6.0...1000.0, step: 1.0, tint: .green)
 
                     HStack(spacing: 6) {
                         ForEach([Float(0), Float(50), Float(200), Float(500), Float(1000)], id: \.self) { g in
@@ -8307,30 +8302,33 @@ struct VoiceRoomTabView: View {
 
             // 5. Thanh Thời Gian & Kéo Tua Nhạc Mượt Mà (Seek Scrubbing + Tua Nhanh -10s / +10s)
             if musicStream.sourceMode != .liveMicOnly {
-                let totalDur = max(musicStream.duration, 0.1)
-                let shownTime = isDraggingTimeline ? dragTimelineSeconds : min(musicStream.currentTime, totalDur)
-                let remainTime = max(0, musicStream.duration - shownTime)
+                let totalDur = (musicStream.duration.isFinite && musicStream.duration > 0.1) ? musicStream.duration : 0.1
+                let safeCur = musicStream.currentTime.isFinite ? max(0, musicStream.currentTime) : 0
+                let shownTime = isDraggingTimeline ? min(max(0, dragTimelineSeconds), totalDur) : min(safeCur, totalDur)
+                let remainTime = max(0, totalDur - shownTime)
 
                 VStack(spacing: 6) {
-                    if musicStream.duration > 0 {
+                    if musicStream.duration.isFinite && musicStream.duration > 0.1 {
                         Slider(
                             value: Binding(
-                                get: { isDraggingTimeline ? dragTimelineSeconds : min(musicStream.currentTime, totalDur) },
+                                get: { min(totalDur, max(0, shownTime)) },
                                 set: { newVal in
-                                    dragTimelineSeconds = newVal
+                                    guard newVal.isFinite else { return }
+                                    let clamped = min(totalDur, max(0, newVal))
+                                    dragTimelineSeconds = clamped
                                     if !isDraggingTimeline {
-                                        musicStream.seek(to: newVal)
+                                        musicStream.seek(to: clamped)
                                     }
                                 }
                             ),
                             in: 0...totalDur,
                             onEditingChanged: { editing in
                                 if editing {
-                                    dragTimelineSeconds = musicStream.currentTime
+                                    dragTimelineSeconds = min(totalDur, max(0, safeCur))
                                     isDraggingTimeline = true
                                     musicStream.isUserScrubbing = true
                                 } else {
-                                    let target = dragTimelineSeconds
+                                    let target = min(totalDur, max(0, dragTimelineSeconds))
                                     isDraggingTimeline = false
                                     musicStream.isUserScrubbing = false
                                     musicStream.seek(to: target)
@@ -8578,7 +8576,7 @@ struct VoiceRoomTabView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
 
                     Button {
-                        showGuildPicker = true
+                        activeSheet = .guildPicker
                     } label: {
                         HStack(spacing: 5) {
                             Image(systemName: "speaker.wave.2.fill")
@@ -8628,7 +8626,7 @@ struct VoiceRoomTabView: View {
                 Spacer()
 
                 Button {
-                    showDocumentPicker = true
+                    activeSheet = .musicDocument
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "folder.badge.plus")
@@ -8645,7 +8643,7 @@ struct VoiceRoomTabView: View {
 
             HStack(spacing: 8) {
                 Button {
-                    showMusicPhotoPicker = true
+                    activeSheet = .musicPhoto
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "photo.on.rectangle.angled").font(.caption2)
@@ -8877,7 +8875,7 @@ struct VoiceRoomTabView: View {
                         .font(.system(size: 12, weight: .bold, design: .monospaced))
                         .foregroundColor(.purple)
                 }
-                Slider(value: $musicStream.pitchSemitones, in: -12.0...12.0, step: 0.5).tint(.purple)
+                StudioSmoothSlider(value: $musicStream.pitchSemitones, range: -12.0...12.0, step: 0.5, tint: .purple)
 
                 HStack {
                     Text("Độ vang phòng thu (Echo)")
@@ -8888,7 +8886,7 @@ struct VoiceRoomTabView: View {
                         .font(.system(size: 12, weight: .bold, design: .monospaced))
                         .foregroundColor(.indigo)
                 }
-                Slider(value: $musicStream.echoAmount, in: 0.0...1.0, step: 0.05).tint(.indigo)
+                StudioSmoothSlider(value: $musicStream.echoAmount, range: 0.0...1.0, step: 0.05, tint: .indigo)
             }
             .padding(12)
             .background(Color(UIColor.tertiarySystemGroupedBackground))
@@ -8929,21 +8927,17 @@ struct VoiceRoomTabView: View {
                     }
                 }
 
-                Slider(
-                    value: Binding(
-                        get: { musicStream.manualPan },
-                        set: { val in
-                            musicStream.manualPan = val
-                            if abs(val) < 0.04 { musicStream.earMode = .center }
-                            else if val <= -0.96 { musicStream.earMode = .left }
-                            else if val >= 0.96 { musicStream.earMode = .right }
-                            else { musicStream.earMode = .custom }
-                        }
-                    ),
-                    in: -1.0...1.0,
-                    step: 0.05
-                )
-                .tint(.indigo)
+                StudioSmoothSlider(
+                    value: $musicStream.manualPan,
+                    range: -1.0...1.0,
+                    step: 0.05,
+                    tint: .indigo
+                ) { val in
+                    if abs(val) < 0.04 { musicStream.earMode = .center }
+                    else if val <= -0.96 { musicStream.earMode = .left }
+                    else if val >= 0.96 { musicStream.earMode = .right }
+                    else { musicStream.earMode = .custom }
+                }
 
                 HStack {
                     Text("100% Tai Trái")
@@ -9011,7 +9005,7 @@ struct VoiceRoomTabView: View {
                             .font(.system(size: 14, weight: .heavy, design: .monospaced))
                             .foregroundColor(.red)
                     }
-                    Slider(value: $musicStream.volume, in: 0.0...5.0, step: 0.1).tint(.red)
+                    StudioSmoothSlider(value: $musicStream.volume, range: 0.0...5.0, step: 0.1, tint: .red)
                     HStack(spacing: 6) {
                         ForEach([1.0, 2.0, 3.0, 5.0], id: \.self) { v in
                             presetChip(
@@ -9034,13 +9028,7 @@ struct VoiceRoomTabView: View {
                             .font(.system(size: 13, weight: .heavy, design: .monospaced))
                             .foregroundColor(.orange)
                     }
-                    Slider(
-                        value: Binding(
-                            get: { min(1000.0, max(0.0, musicStream.boostDb)) },
-                            set: { musicStream.boostDb = round($0) }
-                        ),
-                        in: 0.0...1000.0
-                    ).tint(.orange)
+                    StudioSmoothSlider(value: $musicStream.boostDb, range: 0.0...1000.0, step: 1.0, tint: .orange)
                     HStack(spacing: 5) {
                         ForEach([Float(0), Float(60), Float(250), Float(500), Float(1000)], id: \.self) { b in
                             presetChip(
@@ -9063,7 +9051,7 @@ struct VoiceRoomTabView: View {
                             .font(.system(size: 14, weight: .heavy, design: .monospaced))
                             .foregroundColor(.cyan)
                     }
-                    Slider(value: $musicStream.vocalClarity, in: 0.5...2.0, step: 0.05).tint(.cyan)
+                    StudioSmoothSlider(value: $musicStream.vocalClarity, range: 0.5...2.0, step: 0.05, tint: .cyan)
                     HStack(spacing: 6) {
                         ForEach([1.0, 1.35, 1.65, 2.0], id: \.self) { c in
                             presetChip(
@@ -9086,7 +9074,7 @@ struct VoiceRoomTabView: View {
                             .font(.system(size: 14, weight: .heavy, design: .monospaced))
                             .foregroundColor(.purple)
                     }
-                    Slider(value: $musicStream.bassAmount, in: 0...100, step: 5).tint(.purple)
+                    StudioSmoothSlider(value: $musicStream.bassAmount, range: 0.0...100.0, step: 5.0, tint: .purple)
                     HStack(spacing: 6) {
                         ForEach([0, 25, 50, 100], id: \.self) { b in
                             presetChip(
@@ -9323,7 +9311,7 @@ struct VoiceRoomTabView: View {
                 }
                 Spacer()
                 Button {
-                    showGuildPicker = true
+                    activeSheet = .guildPicker
                 } label: {
                     Text(voiceRoom.selectedGuild == nil ? "Chọn Kênh" : "Đổi Kênh")
                         .font(.caption.bold())
@@ -9567,7 +9555,7 @@ struct VoiceRoomTabView: View {
 
             HStack(spacing: 7) {
                 Button {
-                    showStreamPhotoPicker = true
+                    activeSheet = .streamPhoto
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "photo.on.rectangle.angled")
@@ -9582,7 +9570,7 @@ struct VoiceRoomTabView: View {
                 }
 
                 Button {
-                    showStreamMediaPicker = true
+                    activeSheet = .streamMedia
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "folder.badge.plus")
@@ -9696,7 +9684,7 @@ struct VoiceRoomTabView: View {
 
             HStack(spacing: 7) {
                 Button {
-                    showCamPhotoPicker = true
+                    activeSheet = .camPhoto
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "photo.on.rectangle.angled")
@@ -9711,7 +9699,7 @@ struct VoiceRoomTabView: View {
                 }
 
                 Button {
-                    showCamMediaPicker = true
+                    activeSheet = .camMedia
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "folder.badge.plus")

@@ -31,26 +31,29 @@ enum AudioDecibels {
     static func formatGainDb(_ db: Float) -> String {
         guard db.isFinite else { return "0 dB" }
         if abs(db) < 0.05 { return "0 dB" }
-        return String(format: "%+.0f dB", db)
+        let rounded = Int(db.rounded())
+        return rounded >= 0 ? "+\(rounded) dB" : "\(rounded) dB"
     }
 
     static func formatGainDbWithPercent(_ db: Float) -> String {
         guard db.isFinite else { return "0 dB" }
-        let safeDb = max(-120.0, db)
+        let safeDb = min(1000.0, max(-120.0, db))
         if abs(safeDb) < 0.05 { return "0 dB (100%)" }
+        let rounded = Int(safeDb.rounded())
+        let dbText = rounded >= 0 ? "+\(rounded) dB" : "\(rounded) dB"
         if safeDb <= 40.0 {
-            let pct = Int(round(pow(10.0, Double(safeDb) / 20.0) * 100.0))
+            let pct = Int((pow(10.0, Double(safeDb) / 20.0) * 100.0).rounded())
             if pct >= 10000 {
-                return String(format: "%+.0f dB (%dk%%)", safeDb, pct / 1000)
+                return "\(dbText) (\(pct / 1000)k%)"
             }
-            return String(format: "%+.0f dB (%d%%)", safeDb, pct)
+            return "\(dbText) (\(pct)%)"
         } else if safeDb <= 80.0 {
-            let mPct = pow(10.0, Double(safeDb) / 20.0) / 10000.0
-            return String(format: "%+.0f dB (%.0fM%%)", safeDb, mPct)
+            let mPct = Int((pow(10.0, Double(safeDb) / 20.0) / 10000.0).rounded())
+            return "\(dbText) (\(mPct)M%)"
         } else if safeDb < 500.0 {
-            return String(format: "%+.0f dB (SIÊU CẤP)", safeDb)
+            return "\(dbText) (SIÊU CẤP)"
         } else if safeDb < 999.5 {
-            return String(format: "%+.0f dB (CỰC ĐẠI)", safeDb)
+            return "\(dbText) (CỰC ĐẠI)"
         } else {
             return "+1000 dB (MAX ĐỈNH)"
         }
@@ -154,7 +157,7 @@ enum StereoEarMode: String, CaseIterable, Identifiable {
 final class LiveMicCaptureEngine {
     static let shared = LiveMicCaptureEngine()
 
-    private var lock = os_unfair_lock_s()
+    private let lock = NSLock()
     private let capacity = 48000 // 1.0s circular buffer @ 48kHz
     private var ringBuffer: [Float]
     private var writeIndex: Int = 0
@@ -172,9 +175,9 @@ final class LiveMicCaptureEngine {
     }
 
     var currentInputLevel: Float {
-        os_unfair_lock_lock(&lock)
+        lock.lock()
         let v = latestInputRMS
-        os_unfair_lock_unlock(&lock)
+        lock.unlock()
         return v
     }
 
@@ -238,13 +241,13 @@ final class LiveMicCaptureEngine {
         let conv = AVAudioConverter(from: hwFormat, to: targetFormat)
         self.converter = conv
 
-        os_unfair_lock_lock(&lock)
+        lock.lock()
         writeIndex = 0
         readIndex = 0
         availableCount = 0
         hasPrimedJitterBuffer = false
         latestInputRMS = 0
-        os_unfair_lock_unlock(&lock)
+        lock.unlock()
 
         let ratio = 48000.0 / hwFormat.sampleRate
         inputNode.removeTap(onBus: 0)
@@ -269,13 +272,13 @@ final class LiveMicCaptureEngine {
         audioEngine = nil
         converter = nil
 
-        os_unfair_lock_lock(&lock)
+        lock.lock()
         writeIndex = 0
         readIndex = 0
         availableCount = 0
         hasPrimedJitterBuffer = false
         latestInputRMS = 0
-        os_unfair_lock_unlock(&lock)
+        lock.unlock()
 
         if restorePlaybackSession {
             BackgroundManager.shared.releaseMicrophoneAndSyncSession()
@@ -325,7 +328,7 @@ final class LiveMicCaptureEngine {
         }
         let rms = sqrt(sumSq / Float(n))
 
-        os_unfair_lock_lock(&lock)
+        lock.lock()
         latestInputRMS = latestInputRMS * 0.65 + rms * 0.35
 
         // Giữ độ trễ cực thấp (~20-60ms): nếu buffer dồn quá 4800 mẫu (100ms), xả bớt phần cũ để giọng nói luôn tức thời!
@@ -346,17 +349,17 @@ final class LiveMicCaptureEngine {
         if availableCount >= 1440 { // Đệm tối thiểu 30ms trước khi xuất để chống khựng
             hasPrimedJitterBuffer = true
         }
-        os_unfair_lock_unlock(&lock)
+        lock.unlock()
     }
 
     /// Đọc đúng 960 mẫu (20ms @ 48kHz) vào mảng đích không cấp phát bộ nhớ mới
     func popFrame960(into out: inout [Float], noiseGateThreshold: Float) -> Bool {
-        os_unfair_lock_lock(&lock)
+        lock.lock()
         guard isCapturing, hasPrimedJitterBuffer, availableCount >= 960 else {
             if availableCount == 0 {
                 hasPrimedJitterBuffer = false
             }
-            os_unfair_lock_unlock(&lock)
+            lock.unlock()
             for i in 0..<960 { out[i] = 0 }
             return false
         }
@@ -369,7 +372,7 @@ final class LiveMicCaptureEngine {
             sumSq += v * v
         }
         availableCount -= 960
-        os_unfair_lock_unlock(&lock)
+        lock.unlock()
 
         let rms = sqrt(sumSq / 960.0)
         if noiseGateThreshold > 0 && rms < noiseGateThreshold {
@@ -933,25 +936,25 @@ final class RealtimeAudioDSPProcessor {
 // ==============================================================================
 
 final class ThreadSafeVoiceSessionBox {
-    private var lock = os_unfair_lock_s()
+    private let lock = NSLock()
     private var items: [VoiceGatewaySession] = []
 
     func set(_ list: [VoiceGatewaySession]) {
-        os_unfair_lock_lock(&lock)
+        lock.lock()
         items = list
-        os_unfair_lock_unlock(&lock)
+        lock.unlock()
     }
 
     func get() -> [VoiceGatewaySession] {
-        os_unfair_lock_lock(&lock)
+        lock.lock()
         let copy = items
-        os_unfair_lock_unlock(&lock)
+        lock.unlock()
         return copy
     }
 }
 
 final class RealtimeMusicEngineState {
-    private var lock = os_unfair_lock_s()
+    private let lock = NSLock()
 
     struct Config {
         var sourceMode: AudioSourceMode = .musicOnly
@@ -983,39 +986,39 @@ final class RealtimeMusicEngineState {
     private var stopRequested: Bool = false
 
     func resetForStart(_ block: (inout Config) -> Void) {
-        os_unfair_lock_lock(&lock)
+        lock.lock()
         stopRequested = false
         pendingSeekSample = 0
         block(&cfg)
-        os_unfair_lock_unlock(&lock)
+        lock.unlock()
     }
 
     func update(_ block: (inout Config) -> Void) {
-        os_unfair_lock_lock(&lock)
+        lock.lock()
         block(&cfg)
-        os_unfair_lock_unlock(&lock)
+        lock.unlock()
     }
 
     func requestSeek(sampleIndex: Double) {
-        os_unfair_lock_lock(&lock)
+        lock.lock()
         pendingSeekSample = max(0, sampleIndex)
-        os_unfair_lock_unlock(&lock)
+        lock.unlock()
     }
 
     func requestStop() {
-        os_unfair_lock_lock(&lock)
+        lock.lock()
         stopRequested = true
         cfg.sessions = []
-        os_unfair_lock_unlock(&lock)
+        lock.unlock()
     }
 
     func pollTick() -> (shouldStop: Bool, seekSample: Double?, config: Config) {
-        os_unfair_lock_lock(&lock)
+        lock.lock()
         let stop = stopRequested
         let seek = pendingSeekSample
         pendingSeekSample = nil
         let snap = cfg
-        os_unfair_lock_unlock(&lock)
+        lock.unlock()
         return (stop, seek, snap)
     }
 }
@@ -1053,7 +1056,7 @@ enum MachRealtimeClock {
 // ==============================================================================
 
 final class TreoRoomLiveMicParams {
-    private var lock = os_unfair_lock_s()
+    private let lock = NSLock()
     private var _micGainDb: Float = 24.0
     private var _boostDb: Float = 20.0
     private var _bass: Float = 20.0
@@ -1083,7 +1086,7 @@ final class TreoRoomLiveMicParams {
     }
 
     func update(_ block: (inout SnapshotMutable) -> Void) {
-        os_unfair_lock_lock(&lock)
+        lock.lock()
         var m = SnapshotMutable(
             micGainDb: _micGainDb, boostDb: _boostDb, bass: _bass, vocalClarity: _vocalClarity, noiseGate: _noiseGate,
             isMaxMode: _isMaxMode, isMuted: _isMuted, voicePreset: _voicePreset,
@@ -1093,7 +1096,7 @@ final class TreoRoomLiveMicParams {
         _micGainDb = m.micGainDb; _boostDb = m.boostDb; _bass = m.bass; _vocalClarity = m.vocalClarity; _noiseGate = m.noiseGate
         _isMaxMode = m.isMaxMode; _isMuted = m.isMuted; _voicePreset = m.voicePreset
         _pitchSemis = m.pitchSemis; _echoAmt = m.echoAmt; _earMode = m.earMode; _manualPan = m.manualPan
-        os_unfair_lock_unlock(&lock)
+        lock.unlock()
     }
 
     struct SnapshotMutable {
@@ -1112,13 +1115,13 @@ final class TreoRoomLiveMicParams {
     }
 
     func read() -> Snapshot {
-        os_unfair_lock_lock(&lock)
+        lock.lock()
         let s = Snapshot(
             micGainDb: _micGainDb, boostDb: _boostDb, bass: _bass, vocalClarity: _vocalClarity, noiseGate: _noiseGate,
             isMaxMode: _isMaxMode, isMuted: _isMuted, voicePreset: _voicePreset,
             pitchSemis: _pitchSemis, echoAmt: _echoAmt, earMode: _earMode, manualPan: _manualPan
         )
-        os_unfair_lock_unlock(&lock)
+        lock.unlock()
         return s
     }
 }
@@ -1595,13 +1598,7 @@ struct ParallelLiveMicDeckCard: View {
                                 .lineLimit(1)
                             Spacer()
                         }
-                        Slider(
-                            value: Binding(
-                                get: { min(1000.0, max(-6.0, liveMic.micGainDb)) },
-                                set: { liveMic.micGainDb = round($0) }
-                            ),
-                            in: -6.0...1000.0
-                        ).tint(.green)
+                        StudioSmoothSlider(value: $liveMic.micGainDb, range: -6.0...1000.0, step: 1.0, tint: .green)
                         HStack(spacing: 5) {
                             ForEach([Float(0), Float(50), Float(200), Float(500), Float(1000)], id: \.self) { db in
                                 let sel = abs(liveMic.micGainDb - db) < 1.5
@@ -1632,13 +1629,7 @@ struct ParallelLiveMicDeckCard: View {
                                 .fixedSize()
                                 .tint(.red)
                         }
-                        Slider(
-                            value: Binding(
-                                get: { min(1000.0, max(0.0, liveMic.boostDb)) },
-                                set: { liveMic.boostDb = round($0) }
-                            ),
-                            in: 0.0...1000.0
-                        ).tint(accent)
+                        StudioSmoothSlider(value: $liveMic.boostDb, range: 0.0...1000.0, step: 1.0, tint: accent)
 
                         HStack(spacing: 5) {
                             ForEach([Float(0), Float(60), Float(250), Float(500), Float(1000)], id: \.self) { b in
@@ -1663,7 +1654,7 @@ struct ParallelLiveMicDeckCard: View {
                                 .foregroundColor(.cyan)
                             Spacer()
                         }
-                        Slider(value: $liveMic.vocalClarity, in: 0.5...2.0, step: 0.05).tint(.cyan)
+                        StudioSmoothSlider(value: $liveMic.vocalClarity, range: 0.5...2.0, step: 0.05, tint: .cyan)
                     }
                 }
                 .padding(.top, 4)
