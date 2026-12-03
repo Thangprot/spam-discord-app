@@ -21,7 +21,7 @@ const SEC_HEADERS_HTML = {
   "X-Content-Type-Options": "nosniff",
   "Referrer-Policy": "no-referrer",
   "Cache-Control": "no-store, no-cache, must-revalidate",
-  "Content-Security-Policy": "default-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none';",
+  "Content-Security-Policy": "default-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none';",
 };
 
 // ============================================================================
@@ -1626,7 +1626,19 @@ function renderAdminDashboardPage(csrfToken) {
     .toast {
       position: fixed; bottom: 20px; right: 20px; padding: 12px 18px; border-radius: 12px;
       background: #10b981; color: #fff; font-size: 13px; font-weight: 700; display: none;
-      box-shadow: 0 10px 30px rgba(0,0,0,0.45); z-index: 99;
+      box-shadow: 0 10px 30px rgba(0,0,0,0.45); z-index: 120;
+    }
+    .qr-modal-backdrop {
+      position: fixed; inset: 0; background: rgba(2, 6, 23, 0.82); backdrop-filter: blur(8px);
+      display: none; align-items: center; justify-content: center; padding: 16px; z-index: 100;
+    }
+    .qr-modal-box {
+      width: 100%; max-width: 380px; background: #0f172a; border: 1px solid rgba(99,102,241,0.4);
+      border-radius: 22px; padding: 20px; text-align: center; box-shadow: 0 24px 60px rgba(0,0,0,0.65);
+    }
+    .qr-preview-img {
+      width: 100%; max-width: 280px; border-radius: 16px; margin: 12px auto; display: block;
+      background: #fff; box-shadow: 0 8px 25px rgba(0,0,0,0.35);
     }
   </style>
 </head>
@@ -1857,13 +1869,277 @@ function renderAdminDashboardPage(csrfToken) {
   </div>
 </div>
 
+<div id="qrModal" class="qr-modal-backdrop" onclick="if(event.target===this)closeQrModal()">
+  <div class="qr-modal-box">
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
+      <div style="font-size:15px;font-weight:800;color:#e2e8f0;">📱 Mã QR Kích Hoạt Key</div>
+      <button class="btn-sm btn-slate" onclick="closeQrModal()">✕ Đóng</button>
+    </div>
+    <div id="qrModalSub" style="font-size:12px;color:var(--muted);margin-bottom:6px;">Quét bằng Camera hoặc Chọn Ảnh QR trong App</div>
+    <img id="qrModalImg" class="qr-preview-img" alt="QR License Key">
+    <div id="qrModalKey" class="mono" style="font-size:14px;font-weight:800;color:#34d399;margin:8px 0 14px;"></div>
+    <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap;">
+      <button class="btn-sm btn-green" onclick="copyCurrentQrImage()">📋 Copy Ảnh QR</button>
+      <button class="btn-sm btn-blue" onclick="downloadCurrentQrImage()">⬇️ Tải Ảnh .PNG</button>
+      <button class="btn-sm btn-slate" onclick="copyOne(currentQrKey)">Copy Mã Key</button>
+    </div>
+  </div>
+</div>
+
 <div id="toast" class="toast"></div>
 
 <script>
   const CSRF = ${JSON.stringify(csrfToken)};
   let lastGenerated = [];
+  let lastGeneratedSub = '';
   let allKeys = [];
   let allTokenLogs = [];
+  let currentQrKey = '';
+  let currentQrDataUrl = '';
+
+  // Bộ tạo Ma trận QR chuẩn ISO/IEC 18004 (Byte Mode, V1-M..V4-L) chạy 100% nội bộ trên trình duyệt
+  const QR_SPECS = [
+    [1, 0, 16, 10],
+    [2, 0, 28, 16],
+    [3, 0, 44, 26],
+    [4, 1, 80, 20]
+  ];
+  function qrGfMul(x, y) {
+    let z = 0;
+    for (let i = 7; i >= 0; i--) {
+      z = (z << 1) ^ ((z >> 7) * 0x11D);
+      z ^= ((y >> i) & 1) * x;
+    }
+    return z;
+  }
+  function qrRsRem(data, deg) {
+    const div = new Array(deg).fill(0);
+    div[deg - 1] = 1;
+    let root = 1;
+    for (let i = 0; i < deg; i++) {
+      for (let j = 0; j < deg; j++) {
+        div[j] = qrGfMul(div[j], root);
+        if (j + 1 < deg) div[j] ^= div[j + 1];
+      }
+      root = qrGfMul(root, 0x02);
+    }
+    const rem = new Array(deg).fill(0);
+    for (let i = 0; i < data.length; i++) {
+      const factor = data[i] ^ rem.shift();
+      rem.push(0);
+      for (let j = 0; j < deg; j++) rem[j] ^= qrGfMul(div[j], factor);
+    }
+    return rem;
+  }
+  function encodeQrMatrix(text) {
+    let bytes = Array.from(new TextEncoder().encode(String(text || '').trim()));
+    let spec = QR_SPECS.find(s => bytes.length + 2 <= s[2]);
+    if (!spec) { bytes = bytes.slice(0, 76); spec = QR_SPECS[QR_SPECS.length - 1]; }
+    const ver = spec[0], eclBits = spec[1], dataCw = spec[2], ecCw = spec[3];
+    const size = ver * 4 + 17;
+
+    const bits = [0, 1, 0, 0];
+    for (let i = 7; i >= 0; i--) bits.push((bytes.length >> i) & 1);
+    for (let b of bytes) for (let i = 7; i >= 0; i--) bits.push((b >> i) & 1);
+    const capBits = dataCw * 8;
+    for (let i = 0, lim = Math.min(4, capBits - bits.length); i < lim; i++) bits.push(0);
+    while (bits.length % 8 !== 0) bits.push(0);
+
+    const dataBytes = [];
+    for (let i = 0; i < bits.length; i += 8) {
+      let v = 0;
+      for (let b = 0; b < 8; b++) v = (v << 1) | bits[i + b];
+      dataBytes.push(v);
+    }
+    const padSeq = [0xEC, 0x11];
+    while (dataBytes.length < dataCw) dataBytes.push(padSeq[dataBytes.length % 2]);
+
+    const allCw = dataBytes.concat(qrRsRem(dataBytes, ecCw));
+    const codeBits = [];
+    for (let cw of allCw) for (let i = 7; i >= 0; i--) codeBits.push((cw >> i) & 1);
+
+    const mod = Array.from({ length: size }, () => new Array(size).fill(false));
+    const fn = Array.from({ length: size }, () => new Array(size).fill(false));
+    function setFn(x, y, dark) {
+      if (x >= 0 && x < size && y >= 0 && y < size) { mod[y][x] = dark; fn[y][x] = true; }
+    }
+    [[3, 3], [size - 4, 3], [3, size - 4]].forEach(([fx, fy]) => {
+      for (let dy = -4; dy <= 4; dy++) {
+        for (let dx = -4; dx <= 4; dx++) {
+          const xx = fx + dx, yy = fy + dy;
+          if (xx >= 0 && xx < size && yy >= 0 && yy < size) {
+            const d = Math.max(Math.abs(dx), Math.abs(dy));
+            setFn(xx, yy, d !== 2 && d !== 4);
+          }
+        }
+      }
+    });
+    for (let i = 0; i < size; i++) {
+      if (!fn[6][i]) setFn(i, 6, i % 2 === 0);
+      if (!fn[i][6]) setFn(6, i, i % 2 === 0);
+    }
+    if (ver >= 2) {
+      const ac = size - 7;
+      for (let dy = -2; dy <= 2; dy++) {
+        for (let dx = -2; dx <= 2; dx++) setFn(ac + dx, ac + dy, Math.max(Math.abs(dx), Math.abs(dy)) !== 1);
+      }
+    }
+    function drawFmt(mask) {
+      const fd = (eclBits << 3) | mask;
+      let rem = fd;
+      for (let i = 0; i < 10; i++) rem = (rem << 1) ^ ((rem >> 9) * 0x537);
+      const fb = ((fd << 10) | rem) ^ 0x5412;
+      const gb = idx => ((fb >> idx) & 1) !== 0;
+      for (let i = 0; i < 6; i++) setFn(8, i, gb(i));
+      setFn(8, 7, gb(6)); setFn(8, 8, gb(7)); setFn(7, 8, gb(8));
+      for (let i = 9; i < 15; i++) setFn(14 - i, 8, gb(i));
+      for (let i = 0; i < 8; i++) setFn(size - 1 - i, 8, gb(i));
+      for (let i = 8; i < 15; i++) setFn(8, size - 15 + i, gb(i));
+      setFn(8, size - 8, true);
+    }
+    drawFmt(0);
+
+    let bi = 0, up = true;
+    for (let right = size - 1; right >= 1; right -= 2) {
+      if (right === 6) right = 5;
+      for (let step = 0; step < size; step++) {
+        const y = up ? (size - 1 - step) : step;
+        for (let dx = 0; dx < 2; dx++) {
+          const x = right - dx;
+          if (!fn[y][x]) { mod[y][x] = bi < codeBits.length ? (codeBits[bi] === 1) : false; bi++; }
+        }
+      }
+      up = !up;
+    }
+
+    const base = mod.map(r => r.slice());
+    function maskCond(m, x, y) {
+      if (m === 0) return (x + y) % 2 === 0;
+      if (m === 1) return y % 2 === 0;
+      if (m === 2) return x % 3 === 0;
+      if (m === 3) return (x + y) % 3 === 0;
+      if (m === 4) return (Math.floor(y / 2) + Math.floor(x / 3)) % 2 === 0;
+      if (m === 5) return ((x * y) % 2 + (x * y) % 3) === 0;
+      if (m === 6) return (((x * y) % 2 + (x * y) % 3) % 2) === 0;
+      return (((x + y) % 2 + (x * y) % 3) % 2) === 0;
+    }
+    let bestM = 0, bestPen = 1e9;
+    for (let m = 0; m < 8; m++) {
+      for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) mod[y][x] = base[y][x] !== (!fn[y][x] && maskCond(m, x, y));
+      drawFmt(m);
+      let pen = 0;
+      for (let y = 0; y < size; y++) {
+        let rc = 1;
+        for (let x = 1; x < size; x++) {
+          if (mod[y][x] === mod[y][x - 1]) { rc++; if (rc === 5) pen += 3; else if (rc > 5) pen++; } else rc = 1;
+        }
+      }
+      for (let x = 0; x < size; x++) {
+        let rc = 1;
+        for (let y = 1; y < size; y++) {
+          if (mod[y][x] === mod[y - 1][x]) { rc++; if (rc === 5) pen += 3; else if (rc > 5) pen++; } else rc = 1;
+        }
+      }
+      for (let y = 0; y < size - 1; y++) {
+        for (let x = 0; x < size - 1; x++) {
+          const c = mod[y][x];
+          if (c === mod[y][x + 1] && c === mod[y + 1][x] && c === mod[y + 1][x + 1]) pen += 3;
+        }
+      }
+      if (pen < bestPen) { bestPen = pen; bestM = m; }
+    }
+    for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) mod[y][x] = base[y][x] !== (!fn[y][x] && maskCond(bestM, x, y));
+    drawFmt(bestM);
+    return mod;
+  }
+
+  function buildKeyQrCardCanvas(keyStr, subLabel) {
+    const mat = encodeQrMatrix(keyStr);
+    const mSize = mat.length;
+    const qz = 4;
+    const scale = 14;
+    const qrPx = (mSize + qz * 2) * scale;
+    const cardW = qrPx + 48;
+    const cardH = qrPx + 132;
+    const cv = document.createElement('canvas');
+    cv.width = cardW;
+    cv.height = cardH;
+    const ctx = cv.getContext('2d');
+
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, cardW, cardH);
+
+    ctx.fillStyle = '#4f46e5';
+    ctx.fillRect(0, 0, cardW, 8);
+
+    ctx.fillStyle = '#0f172a';
+    ctx.font = 'bold 18px -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('QUOC THANG STUDIO — LICENSE KEY', cardW / 2, 38);
+
+    const ox = 24 + qz * scale;
+    const oy = 52 + qz * scale;
+    ctx.fillStyle = '#000000';
+    for (let y = 0; y < mSize; y++) {
+      for (let x = 0; x < mSize; x++) {
+        if (mat[y][x]) ctx.fillRect(ox + x * scale, oy + y * scale, scale, scale);
+      }
+    }
+
+    ctx.fillStyle = '#1e1b4b';
+    ctx.font = 'bold 20px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.fillText(keyStr, cardW / 2, 52 + qrPx + 26);
+
+    ctx.fillStyle = '#64748b';
+    ctx.font = '600 13px -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif';
+    ctx.fillText(subLabel || 'Mở App -> Quét Cam QR hoặc Chọn Ảnh QR để kích hoạt', cardW / 2, 52 + qrPx + 52);
+    return cv;
+  }
+
+  function showKeyQr(keyStr, subLabel) {
+    currentQrKey = keyStr;
+    const cv = buildKeyQrCardCanvas(keyStr, subLabel);
+    currentQrDataUrl = cv.toDataURL('image/png');
+    document.getElementById('qrModalImg').src = currentQrDataUrl;
+    document.getElementById('qrModalKey').textContent = keyStr;
+    document.getElementById('qrModalSub').textContent = subLabel || 'Gửi ảnh QR này cho khách để quét Camera hoặc Chọn Ảnh QR trong App';
+    document.getElementById('qrModal').style.display = 'flex';
+  }
+
+  function closeQrModal() {
+    document.getElementById('qrModal').style.display = 'none';
+  }
+
+  function downloadKeyQrDirect(keyStr, subLabel) {
+    const cv = buildKeyQrCardCanvas(keyStr, subLabel);
+    const a = document.createElement('a');
+    a.href = cv.toDataURL('image/png');
+    a.download = 'QR_' + keyStr + '.png';
+    a.click();
+    toast('Đã tải ảnh QR cho ' + keyStr);
+  }
+
+  function downloadCurrentQrImage() {
+    if (!currentQrDataUrl || !currentQrKey) return;
+    const a = document.createElement('a');
+    a.href = currentQrDataUrl;
+    a.download = 'QR_' + currentQrKey + '.png';
+    a.click();
+    toast('Đã tải ảnh QR_' + currentQrKey + '.png!');
+  }
+
+  async function copyCurrentQrImage() {
+    try {
+      const cv = buildKeyQrCardCanvas(currentQrKey, document.getElementById('qrModalSub').textContent);
+      const blob = await new Promise(r => cv.toBlob(r, 'image/png'));
+      if (blob && navigator.clipboard && window.ClipboardItem) {
+        await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+        toast('Đã copy Ảnh QR! Có thể Ctrl+V gửi thẳng cho khách.');
+        return;
+      }
+    } catch {}
+    copyOne(currentQrKey);
+  }
 
   function escHtml(s) {
     return String(s == null ? '' : s)
@@ -1963,12 +2239,27 @@ function renderAdminDashboardPage(csrfToken) {
         batchIndex++;
       }
       lastGenerated = allCreated;
+      lastGeneratedSub = durationLabel + ' • ' + max_devices + ' máy' + (start_on_activate ? ' • Đếm khi kích hoạt' : '');
       document.getElementById('batchTitle').textContent = '🎉 Đã tạo ' + allCreated.length + ' key (' + durationLabel + ' • ' + max_devices + ' máy/key' + (start_on_activate ? ' • Đếm khi kích hoạt' : '') + ')';
-      document.getElementById('batchList').innerHTML = allCreated.map(k =>
-        '<div class="key-item"><span>' + k + '</span><button class="btn-sm btn-slate" onclick="copyOne(\\'' + k + '\\')">Copy</button></div>'
+      let singlePreviewHtml = '';
+      if (allCreated.length === 1) {
+        const singleUrl = buildKeyQrCardCanvas(allCreated[0], lastGeneratedSub).toDataURL('image/png');
+        singlePreviewHtml = '<div style="text-align:center;margin:10px 0 14px;padding:14px;border-radius:14px;background:rgba(2,6,23,0.55);">'
+          + '<img src="' + singleUrl + '" alt="QR Key" style="max-width:230px;width:100%;border-radius:12px;background:#fff;margin-bottom:10px;">'
+          + '<div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap;">'
+          + '<button class="btn-sm btn-green" onclick="showKeyQr(\\'' + allCreated[0] + '\\', lastGeneratedSub)">🔍 Phóng To / Copy Ảnh QR</button>'
+          + '<button class="btn-sm btn-blue" onclick="downloadKeyQrDirect(\\'' + allCreated[0] + '\\', lastGeneratedSub)">⬇️ Tải Ảnh QR (.PNG)</button>'
+          + '</div></div>';
+      }
+      document.getElementById('batchList').innerHTML = singlePreviewHtml + allCreated.map(k =>
+        '<div class="key-item"><span>' + k + '</span><div style="display:flex;gap:6px;">'
+        + '<button class="btn-sm btn-green" onclick="showKeyQr(\\'' + k + '\\', lastGeneratedSub)">📱 Mã QR</button>'
+        + '<button class="btn-sm btn-blue" onclick="downloadKeyQrDirect(\\'' + k + '\\', lastGeneratedSub)">⬇️ Tải QR</button>'
+        + '<button class="btn-sm btn-slate" onclick="copyOne(\\'' + k + '\\')">Copy</button>'
+        + '</div></div>'
       ).join('');
       document.getElementById('batchOut').style.display = 'block';
-      toast('Đã tạo ' + allCreated.length + ' key thành công!');
+      toast('Đã tạo ' + allCreated.length + ' key kèm Mã QR thành công!');
     } catch (e) {
       if (e.message !== 'Unauthorized') toast(e.message || 'Lỗi kết nối server', true);
     } finally {
@@ -2087,6 +2378,7 @@ function renderAdminDashboardPage(csrfToken) {
         + '<span>📱 Thiết bị: ' + usedDev + '/' + maxDev + '</span>'
         + '</div>'
         + '<div class="actions">'
+        + '<button class="btn-sm btn-green" onclick="showKeyQr(\\'' + it.key + '\\', \\'Hạn: ' + escHtml(expText) + '\\')">📱 Mã QR</button>'
         + '<button class="btn-sm btn-slate" onclick="copyOne(\\'' + it.key + '\\')">Copy</button>'
         + '<button class="btn-sm btn-blue" onclick="extendKey(\\'' + it.key + '\\')">+ Gia Hạn</button>'
         + '<button class="btn-sm btn-amber" onclick="resetHwid(\\'' + it.key + '\\')">Reset Máy</button>'

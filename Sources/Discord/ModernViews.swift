@@ -2,6 +2,9 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 import MediaPlayer
+import AVFoundation
+import CoreImage
+import Vision
 
 // ==============================================================================
 // MARK: - MAIN TAB VIEW (MODERN STUDIO SHELL + FLOATING iPHONE NOW PLAYING BAR)
@@ -81,14 +84,421 @@ struct MainTabView: View {
 }
 
 // ==============================================================================
+// MARK: - QR LICENSE KEY SCANNER (QUÉT CAMERA TRỰC TIẾP + ĐỌC ẢNH QR TỪ THƯ VIỆN)
+// ==============================================================================
+
+enum LicenseQRKeyHelper {
+    /// Trích xuất chuỗi License Key chuẩn từ nội dung mã QR (hỗ trợ cả mã key thuần, link ?key=..., hoặc văn bản kèm key)
+    static func extractKey(from raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        if let comps = URLComponents(string: trimmed),
+           let qKey = comps.queryItems?.first(where: { $0.name.lowercased() == "key" })?.value {
+            let cleanQ = qKey.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            if cleanQ.count >= 6 { return cleanQ }
+        }
+
+        // Ưu tiên bắt định dạng chuẩn kiểu QT-XXXX-XXXX-XXXX / VIP-XXXX-XXXX
+        if let regex = try? NSRegularExpression(pattern: "\\b[A-Za-z0-9]{2,8}(?:-[A-Za-z0-9]{3,10}){2,6}\\b") {
+            let ns = trimmed as NSString
+            let matches = regex.matches(in: trimmed, range: NSRange(location: 0, length: ns.length))
+            if let first = matches.first {
+                return ns.substring(with: first.range).uppercased()
+            }
+        }
+
+        // Hỗ trợ mã key liền mạch không khoảng trắng
+        if let plainRegex = try? NSRegularExpression(pattern: "^[A-Za-z0-9_-]{6,64}$") {
+            let ns = trimmed as NSString
+            if plainRegex.firstMatch(in: trimmed, range: NSRange(location: 0, length: ns.length)) != nil {
+                return trimmed.uppercased()
+            }
+        }
+        return nil
+    }
+
+    static func decodeKey(from imageURL: URL) -> String? {
+        if let data = try? Data(contentsOf: imageURL), let img = UIImage(data: data) {
+            return decodeKey(from: img)
+        }
+        if let img = UIImage(contentsOfFile: imageURL.path) {
+            return decodeKey(from: img)
+        }
+        return nil
+    }
+
+    static func decodeKey(from image: UIImage) -> String? {
+        let normalized = normalizeOrientation(image)
+        guard let cg = normalized.cgImage else { return nil }
+
+        // Lớp 1: CoreImage CIDetector độ chính xác cao
+        let ciImage = CIImage(cgImage: cg)
+        if let detector = CIDetector(
+            ofType: CIDetectorTypeQRCode,
+            context: nil,
+            options: [CIDetectorAccuracy: CIDetectorAccuracyHigh]
+        ) {
+            let features = detector.features(in: ciImage)
+            for case let qr as CIQRCodeFeature in features {
+                if let msg = qr.messageString, let key = extractKey(from: msg) {
+                    return key
+                }
+            }
+        }
+
+        // Lớp 2: Apple Vision VNDetectBarcodesRequest (đọc cực nhạy cả ảnh chụp màn hình Discord chứa QR nhỏ)
+        var detectedPayloads: [String] = []
+        let request = VNDetectBarcodesRequest { req, _ in
+            guard let results = req.results as? [VNBarcodeObservation] else { return }
+            for item in results {
+                if let payload = item.payloadStringValue {
+                    detectedPayloads.append(payload)
+                }
+            }
+        }
+        request.symbologies = [.qr]
+        let handler = VNImageRequestHandler(cgImage: cg, options: [:])
+        try? handler.perform([request])
+        for payload in detectedPayloads {
+            if let key = extractKey(from: payload) {
+                return key
+            }
+        }
+        return nil
+    }
+
+    private static func normalizeOrientation(_ img: UIImage) -> UIImage {
+        if img.imageOrientation == .up { return img }
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = 1.0
+        let size = CGSize(width: max(2, img.size.width), height: max(2, img.size.height))
+        return UIGraphicsImageRenderer(size: size, format: fmt).image { _ in
+            img.draw(in: CGRect(origin: .zero, size: size))
+        }
+    }
+}
+
+final class QRCameraPreviewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
+    var onFoundKey: ((String) -> Void)?
+    var onStatusChange: ((String?) -> Void)?
+
+    private let captureSession = AVCaptureSession()
+    private let sessionQueue = DispatchQueue(label: "QT.LicenseQRScannerQueue")
+    private var previewLayer: AVCaptureVideoPreviewLayer?
+    private var isConfigured = false
+    private var hasDelivered = false
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .black
+        checkPermissionAndStart()
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        previewLayer?.frame = view.bounds
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        setTorch(false)
+        sessionQueue.async { [weak self] in
+            guard let self = self, self.captureSession.isRunning else { return }
+            self.captureSession.stopRunning()
+        }
+    }
+
+    func toggleTorch() -> Bool {
+        guard let dev = AVCaptureDevice.default(for: .video), dev.hasTorch else { return false }
+        var newState = false
+        do {
+            try dev.lockForConfiguration()
+            if dev.torchMode == .on {
+                dev.torchMode = .off
+                newState = false
+            } else {
+                try dev.setTorchModeOn(level: 0.8)
+                newState = true
+            }
+            dev.unlockForConfiguration()
+        } catch {}
+        return newState
+    }
+
+    private func setTorch(_ on: Bool) {
+        guard let dev = AVCaptureDevice.default(for: .video), dev.hasTorch else { return }
+        if let _ = try? dev.lockForConfiguration() {
+            dev.torchMode = on ? .on : .off
+            dev.unlockForConfiguration()
+        }
+    }
+
+    private func checkPermissionAndStart() {
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized:
+            configureAndRunSession()
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
+                DispatchQueue.main.async {
+                    if granted {
+                        self?.configureAndRunSession()
+                    } else {
+                        self?.onStatusChange?("Chưa cấp quyền Camera. Hãy bật Camera trong Cài đặt hoặc chọn Ảnh QR từ Thư viện.")
+                    }
+                }
+            }
+        case .denied, .restricted:
+            onStatusChange?("Quyền Camera đang tắt. Hãy mở Cài đặt iPhone hoặc bấm nút Chọn Ảnh QR bên dưới.")
+        @unknown default:
+            onStatusChange?("Không thể truy cập Camera trên thiết bị này.")
+        }
+    }
+
+    private func configureAndRunSession() {
+        sessionQueue.async { [weak self] in
+            guard let self = self else { return }
+            if !self.isConfigured {
+                self.captureSession.beginConfiguration()
+                guard let videoDevice = AVCaptureDevice.default(for: .video),
+                      let videoInput = try? AVCaptureDeviceInput(device: videoDevice),
+                      self.captureSession.canAddInput(videoInput) else {
+                    self.captureSession.commitConfiguration()
+                    DispatchQueue.main.async {
+                        self.onStatusChange?("Thiết bị không có Camera khả dụng. Bạn có thể chọn Ảnh QR từ Thư viện.")
+                    }
+                    return
+                }
+                self.captureSession.addInput(videoInput)
+
+                let metadataOutput = AVCaptureMetadataOutput()
+                guard self.captureSession.canAddOutput(metadataOutput) else {
+                    self.captureSession.commitConfiguration()
+                    DispatchQueue.main.async {
+                        self.onStatusChange?("Không thể khởi tạo bộ đọc mã QR.")
+                    }
+                    return
+                }
+                self.captureSession.addOutput(metadataOutput)
+                metadataOutput.setMetadataObjectsDelegate(self, queue: DispatchQueue.main)
+                if metadataOutput.availableMetadataObjectTypes.contains(.qr) {
+                    metadataOutput.metadataObjectTypes = [.qr]
+                }
+                self.captureSession.commitConfiguration()
+                self.isConfigured = true
+
+                DispatchQueue.main.async {
+                    let layer = AVCaptureVideoPreviewLayer(session: self.captureSession)
+                    layer.videoGravity = .resizeAspectFill
+                    layer.frame = self.view.bounds
+                    self.view.layer.insertSublayer(layer, at: 0)
+                    self.previewLayer = layer
+                }
+            }
+
+            if !self.captureSession.isRunning {
+                self.captureSession.startRunning()
+            }
+        }
+    }
+
+    func metadataOutput(
+        _ output: AVCaptureMetadataOutput,
+        didOutput metadataObjects: [AVMetadataObject],
+        from connection: AVCaptureConnection
+    ) {
+        guard !hasDelivered else { return }
+        for obj in metadataObjects {
+            guard let readable = obj as? AVMetadataMachineReadableCodeObject,
+                  readable.type == .qr,
+                  let str = readable.stringValue,
+                  let key = LicenseQRKeyHelper.extractKey(from: str) else { continue }
+
+            hasDelivered = true
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            setTorch(false)
+            sessionQueue.async { [weak self] in
+                self?.captureSession.stopRunning()
+            }
+            onFoundKey?(key)
+            break
+        }
+    }
+}
+
+struct QRCameraRepresentable: UIViewControllerRepresentable {
+    @Binding var torchOn: Bool
+    let onFoundKey: (String) -> Void
+    let onStatusChange: (String?) -> Void
+
+    final class Coordinator {
+        weak var controller: QRCameraPreviewController?
+        var lastTorch = false
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIViewController(context: Context) -> QRCameraPreviewController {
+        let vc = QRCameraPreviewController()
+        vc.onFoundKey = onFoundKey
+        vc.onStatusChange = onStatusChange
+        context.coordinator.controller = vc
+        return vc
+    }
+
+    func updateUIViewController(_ uiViewController: QRCameraPreviewController, context: Context) {
+        if context.coordinator.lastTorch != torchOn {
+            let actual = uiViewController.toggleTorch()
+            context.coordinator.lastTorch = actual
+        }
+    }
+}
+
+struct QRKeyCameraScannerSheet: View {
+    let onDetectedKey: (String) -> Void
+    let onPickFromLibrary: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var torchOn = false
+    @State private var cameraWarning: String? = nil
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+
+            QRCameraRepresentable(
+                torchOn: $torchOn,
+                onFoundKey: { key in
+                    onDetectedKey(key)
+                },
+                onStatusChange: { msg in
+                    cameraWarning = msg
+                }
+            )
+            .ignoresSafeArea()
+
+            Color.black.opacity(0.35).ignoresSafeArea()
+
+            VStack(spacing: 20) {
+                HStack {
+                    Button {
+                        dismiss()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "xmark")
+                            Text("Đóng")
+                        }
+                        .font(.subheadline.bold())
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
+                        .background(.ultraThinMaterial, in: Capsule())
+                    }
+
+                    Spacer()
+
+                    Button {
+                        torchOn.toggle()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: torchOn ? "flashlight.on.fill" : "flashlight.off.fill")
+                            Text(torchOn ? "Tắt Đèn" : "Bật Đèn")
+                        }
+                        .font(.subheadline.bold())
+                        .foregroundColor(torchOn ? .yellow : .white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
+                        .background(.ultraThinMaterial, in: Capsule())
+                    }
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, 16)
+
+                Spacer()
+
+                ZStack {
+                    RoundedRectangle(cornerRadius: 28, style: .continuous)
+                        .strokeBorder(
+                            LinearGradient(colors: [.indigo, .purple, .cyan], startPoint: .topLeading, endPoint: .bottomTrailing),
+                            lineWidth: 3.5
+                        )
+                        .frame(width: 248, height: 248)
+                        .shadow(color: Color.indigo.opacity(0.55), radius: 18)
+
+                    if let warn = cameraWarning {
+                        VStack(spacing: 12) {
+                            Image(systemName: "camera.metering.unknown")
+                                .font(.system(size: 36, weight: .bold))
+                                .foregroundColor(.orange)
+                            Text(warn)
+                                .font(.caption.bold())
+                                .foregroundColor(.white)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 18)
+                            Button {
+                                if let url = URL(string: UIApplication.openSettingsURLString) {
+                                    UIApplication.shared.open(url)
+                                }
+                            } label: {
+                                Text("Mở Cài Đặt Quyền")
+                                    .font(.caption.bold())
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 8)
+                                    .background(Color.indigo, in: Capsule())
+                            }
+                        }
+                        .frame(width: 230, height: 230)
+                        .background(Color.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+                    }
+                }
+
+                VStack(spacing: 6) {
+                    Text("Đưa mã QR License Key vào khung hình")
+                        .font(.system(size: 15, weight: .bold, design: .rounded))
+                        .foregroundColor(.white)
+                    Text("Tự động nhận diện & kích hoạt ngay khi thấy mã QR")
+                        .font(.caption)
+                        .foregroundColor(.white.opacity(0.72))
+                }
+
+                Button {
+                    onPickFromLibrary()
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "photo.on.rectangle.angled")
+                        Text("Chọn Ảnh Mã QR Từ Thư Viện")
+                    }
+                    .font(.system(size: 14, weight: .bold, design: .rounded))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 13)
+                    .background(StudioPalette.infoGradient, in: Capsule())
+                    .shadow(color: Color.indigo.opacity(0.45), radius: 12, y: 4)
+                }
+                .padding(.bottom, 34)
+
+                Spacer(minLength: 10)
+            }
+        }
+    }
+}
+
+// ==============================================================================
 // MARK: - CRACKED / LOADING / LOCK / ADMIN VIEWS (MODERN OBSIDIAN STUDIO)
 // ==============================================================================
 struct CrackedView: View {
+    enum ActiveSheet: String, Identifiable {
+        case cameraQR
+        case photoQR
+        var id: String { rawValue }
+    }
+
     @EnvironmentObject var license: LicenseManager
     let message: String
     @State private var showInput = false
     @State private var input = ""
     @State private var error: String?
+    @State private var activeSheet: ActiveSheet? = nil
     @FocusState private var isKeyFocused: Bool
 
     var body: some View {
@@ -143,6 +553,38 @@ struct CrackedView: View {
                                         .stroke(Color.white.opacity(0.16), lineWidth: 1)
                                 )
 
+                            HStack(spacing: 10) {
+                                Button {
+                                    isKeyFocused = false
+                                    activeSheet = .cameraQR
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "qrcode.viewfinder")
+                                        Text("Quét Cam QR")
+                                    }
+                                    .font(.caption.bold())
+                                    .foregroundColor(.white)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 10)
+                                    .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                                }
+
+                                Button {
+                                    isKeyFocused = false
+                                    activeSheet = .photoQR
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "photo.on.rectangle.angled")
+                                        Text("Chọn Ảnh QR")
+                                    }
+                                    .font(.caption.bold())
+                                    .foregroundColor(.white)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 10)
+                                    .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                                }
+                            }
+
                             if let e = error {
                                 Text(e)
                                     .font(.caption.bold())
@@ -151,20 +593,7 @@ struct CrackedView: View {
                             }
 
                             Button {
-                                isKeyFocused = false
-                                UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-                                let submittedKey = input
-                                Task { @MainActor in
-                                    error = nil
-                                    let st = await license.activate(key: submittedKey)
-                                    switch st {
-                                    case .valid: break
-                                    case .cracked(let r): error = r
-                                    case .invalid(let r): error = r
-                                    case .expired(let d): error = "Key hết hạn lúc \(license.formatDate(d))"
-                                    default: error = "Không thể kích hoạt"
-                                    }
-                                }
+                                activateKeyString(input)
                             } label: {
                                 HStack(spacing: 8) {
                                     if license.isChecking { ProgressView().tint(.white) }
@@ -212,6 +641,53 @@ struct CrackedView: View {
                         .font(.caption2)
                         .foregroundStyle(.white.opacity(0.32))
                 }
+            }
+        }
+        .sheet(item: $activeSheet) { sheet in
+            switch sheet {
+            case .cameraQR:
+                QRKeyCameraScannerSheet(
+                    onDetectedKey: { scannedKey in
+                        input = scannedKey
+                        activeSheet = nil
+                        activateKeyString(scannedKey, delayAfterSheetDismiss: true)
+                    },
+                    onPickFromLibrary: {
+                        activeSheet = .photoQR
+                    }
+                )
+            case .photoQR:
+                PhotoLibraryPicker(filterMode: .imagesOnly) { url, _ in
+                    activeSheet = nil
+                    if let decoded = LicenseQRKeyHelper.decodeKey(from: url) {
+                        UINotificationFeedbackGenerator().notificationOccurred(.success)
+                        input = decoded
+                        activateKeyString(decoded, delayAfterSheetDismiss: true)
+                    } else {
+                        error = "Không tìm thấy mã QR hợp lệ trong ảnh đã chọn."
+                    }
+                }
+            }
+        }
+    }
+
+    private func activateKeyString(_ rawKey: String, delayAfterSheetDismiss: Bool = false) {
+        isKeyFocused = false
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        let submittedKey = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !submittedKey.isEmpty else { return }
+        Task { @MainActor in
+            error = nil
+            if delayAfterSheetDismiss {
+                try? await Task.sleep(nanoseconds: 350_000_000)
+            }
+            let st = await license.activate(key: submittedKey)
+            switch st {
+            case .valid: break
+            case .cracked(let r): error = r
+            case .invalid(let r): error = r
+            case .expired(let d): error = "Key hết hạn lúc \(license.formatDate(d))"
+            default: error = "Không thể kích hoạt"
             }
         }
     }
@@ -295,10 +771,17 @@ struct LoadingView: View {
 }
 
 struct LockView: View {
+    enum ActiveSheet: String, Identifiable {
+        case cameraQR
+        case photoQR
+        case adminInfo
+        var id: String { rawValue }
+    }
+
     @EnvironmentObject var license: LicenseManager
     @State private var input = ""
     @State private var error: String? = nil
-    @State private var showAdminInfo = false
+    @State private var activeSheet: ActiveSheet? = nil
     @State private var logoTapCount = 0
     @FocusState private var isKeyFocused: Bool
 
@@ -326,7 +809,7 @@ struct LockView: View {
                         }
                         .onTapGesture {
                             logoTapCount += 1
-                            if logoTapCount >= 7 { logoTapCount = 0; showAdminInfo = true }
+                            if logoTapCount >= 7 { logoTapCount = 0; activeSheet = .adminInfo }
                         }
 
                         Text("QUOC THANG STUDIO")
@@ -381,6 +864,49 @@ struct LockView: View {
                                 .stroke(Color.white.opacity(0.14), lineWidth: 1)
                         )
 
+                        HStack(spacing: 10) {
+                            Button {
+                                isKeyFocused = false
+                                UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                                activeSheet = .cameraQR
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "qrcode.viewfinder")
+                                    Text("Quét Cam QR")
+                                }
+                                .font(.system(size: 13, weight: .bold, design: .rounded))
+                                .foregroundColor(.white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 11)
+                                .background(Color.indigo.opacity(0.26), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .stroke(Color.indigo.opacity(0.45), lineWidth: 1)
+                                )
+                            }
+
+                            Button {
+                                isKeyFocused = false
+                                UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                                activeSheet = .photoQR
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "photo.on.rectangle.angled")
+                                    Text("Chọn Ảnh QR")
+                                }
+                                .font(.system(size: 13, weight: .bold, design: .rounded))
+                                .foregroundColor(.white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 11)
+                                .background(Color.purple.opacity(0.24), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .stroke(Color.purple.opacity(0.45), lineWidth: 1)
+                                )
+                            }
+                        }
+                        .disabled(license.isChecking)
+
                         if let e = error {
                             HStack(spacing: 6) {
                                 Image(systemName: "exclamationmark.circle.fill")
@@ -393,20 +919,7 @@ struct LockView: View {
 
                         let canActivate = !input.trimmingCharacters(in: .whitespaces).isEmpty && !license.isChecking
                         Button {
-                            isKeyFocused = false
-                            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-                            let submittedKey = input
-                            Task { @MainActor in
-                                error = nil
-                                let st = await license.activate(key: submittedKey)
-                                switch st {
-                                case .valid: error = nil
-                                case .invalid(let r): error = r
-                                case .cracked(let r): error = r
-                                case .expired(let d): error = "Key đã hết hạn lúc \(fmt(d))"
-                                default: error = "Không thể kích hoạt"
-                                }
-                            }
+                            activateKeyString(input)
                         } label: {
                             HStack(spacing: 8) {
                                 if license.isChecking { ProgressView().tint(.white) }
@@ -479,8 +992,54 @@ struct LockView: View {
                 .padding(.vertical, 20)
             }
         }
-        .sheet(isPresented: $showAdminInfo) {
-            LicenseAdminInfoView().environmentObject(license)
+        .sheet(item: $activeSheet) { sheet in
+            switch sheet {
+            case .cameraQR:
+                QRKeyCameraScannerSheet(
+                    onDetectedKey: { scannedKey in
+                        input = scannedKey
+                        activeSheet = nil
+                        activateKeyString(scannedKey, delayAfterSheetDismiss: true)
+                    },
+                    onPickFromLibrary: {
+                        activeSheet = .photoQR
+                    }
+                )
+            case .photoQR:
+                PhotoLibraryPicker(filterMode: .imagesOnly) { url, _ in
+                    activeSheet = nil
+                    if let decoded = LicenseQRKeyHelper.decodeKey(from: url) {
+                        UINotificationFeedbackGenerator().notificationOccurred(.success)
+                        input = decoded
+                        activateKeyString(decoded, delayAfterSheetDismiss: true)
+                    } else {
+                        error = "Không tìm thấy mã QR hợp lệ trong ảnh đã chọn."
+                    }
+                }
+            case .adminInfo:
+                LicenseAdminInfoView().environmentObject(license)
+            }
+        }
+    }
+
+    private func activateKeyString(_ rawKey: String, delayAfterSheetDismiss: Bool = false) {
+        isKeyFocused = false
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        let submittedKey = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !submittedKey.isEmpty else { return }
+        Task { @MainActor in
+            error = nil
+            if delayAfterSheetDismiss {
+                try? await Task.sleep(nanoseconds: 350_000_000)
+            }
+            let st = await license.activate(key: submittedKey)
+            switch st {
+            case .valid: error = nil
+            case .invalid(let r): error = r
+            case .cracked(let r): error = r
+            case .expired(let d): error = "Key đã hết hạn lúc \(fmt(d))"
+            default: error = "Không thể kích hoạt"
+            }
         }
     }
 

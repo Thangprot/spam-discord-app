@@ -22,9 +22,11 @@ import os
 import random
 import re
 import string
+import struct
 import sys
 import time
 import urllib.parse
+import zlib
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -291,6 +293,281 @@ def extract_discord_user_id(raw: str) -> Optional[str]:
     """Trích xuất Discord User ID từ mention <@123456> hoặc chuỗi số."""
     m = re.search(r"(\d{15,22})", raw or "")
     return m.group(1) if m else None
+
+
+# ==============================================================================
+# BỘ TẠO ẢNH MÃ QR LICENSE KEY THUẦN PYTHON (ISO/IEC 18004 + PNG ZLIB — 0 PHỤ THUỘC)
+# ==============================================================================
+
+class LicenseKeyQRGenerator:
+    """
+    Tạo ảnh PNG mã QR chuẩn ISO/IEC 18004 trực tiếp trong RAM bằng thư viện chuẩn Python
+    (không cần cài thêm Pillow/qrcode, không gửi Key ra API bên thứ ba, quét cực nhạy trên iOS!).
+    Hỗ trợ Byte Mode cho chuỗi tới 78 byte (Version 1-M, 2-M, 3-M, 4-L — 1 khối Reed-Solomon duy nhất).
+    """
+
+    # (version, ecl_format_bits [M=0, L=1], data_codewords, ec_codewords)
+    _SPECS: List[Tuple[int, int, int, int]] = [
+        (1, 0, 16, 10),  # V1-M (21x21): tối đa 14 byte
+        (2, 0, 28, 16),  # V2-M (25x25): tối đa 26 byte (chuẩn cho QT-XXXX-XXXX-XXXX)
+        (3, 0, 44, 26),  # V3-M (29x29): tối đa 42 byte
+        (4, 1, 80, 20),  # V4-L (33x33): tối đa 78 byte
+    ]
+
+    @staticmethod
+    def _gf_mul(x: int, y: int) -> int:
+        z = 0
+        for i in range(7, -1, -1):
+            z = (z << 1) ^ ((z >> 7) * 0x11D)
+            z ^= ((y >> i) & 1) * x
+        return z
+
+    @classmethod
+    def _rs_remainder(cls, data: List[int], degree: int) -> List[int]:
+        div = [0] * (degree - 1) + [1]
+        root = 1
+        for _ in range(degree):
+            for j in range(degree):
+                div[j] = cls._gf_mul(div[j], root)
+                if j + 1 < degree:
+                    div[j] ^= div[j + 1]
+            root = cls._gf_mul(root, 0x02)
+
+        rem = [0] * degree
+        for b in data:
+            factor = b ^ rem.pop(0)
+            rem.append(0)
+            for j in range(degree):
+                rem[j] ^= cls._gf_mul(div[j], factor)
+        return rem
+
+    @classmethod
+    def encode_matrix(cls, text: str) -> List[List[bool]]:
+        payload = text.strip().encode("utf-8")
+        spec = None
+        for v, ecl_bits, dcw, ecw in cls._SPECS:
+            if len(payload) + 2 <= dcw:
+                spec = (v, ecl_bits, dcw, ecw)
+                break
+        if spec is None:
+            payload = payload[:76]
+            spec = cls._SPECS[-1]
+
+        version, ecl_bits, data_cw, ec_cw = spec
+        size = version * 4 + 17
+
+        # 1. Đóng gói bit Byte Mode (0100) + độ dài 8-bit + dữ liệu + padding 0xEC/0x11
+        bits: List[int] = [0, 1, 0, 0]
+        n = len(payload)
+        for i in range(7, -1, -1):
+            bits.append((n >> i) & 1)
+        for byte_val in payload:
+            for i in range(7, -1, -1):
+                bits.append((byte_val >> i) & 1)
+
+        cap_bits = data_cw * 8
+        for _ in range(min(4, cap_bits - len(bits))):
+            bits.append(0)
+        while len(bits) % 8 != 0:
+            bits.append(0)
+
+        data_bytes = [
+            sum(bits[idx + b] << (7 - b) for b in range(8))
+            for idx in range(0, len(bits), 8)
+        ]
+        pad_seq = [0xEC, 0x11]
+        while len(data_bytes) < data_cw:
+            data_bytes.append(pad_seq[len(data_bytes) % 2])
+
+        all_codewords = data_bytes + cls._rs_remainder(data_bytes, ec_cw)
+        code_bits: List[int] = []
+        for cw in all_codewords:
+            for i in range(7, -1, -1):
+                code_bits.append((cw >> i) & 1)
+
+        # 2. Khởi tạo lưới & đặt các mẫu chức năng cố định (Finder, Separator, Alignment, Timing, Format)
+        modules = [[False] * size for _ in range(size)]
+        is_func = [[False] * size for _ in range(size)]
+
+        def set_func(x: int, y: int, dark: bool) -> None:
+            if 0 <= x < size and 0 <= y < size:
+                modules[y][x] = dark
+                is_func[y][x] = True
+
+        for fx, fy in ((3, 3), (size - 4, 3), (3, size - 4)):
+            for dy in range(-4, 5):
+                for dx in range(-4, 5):
+                    xx, yy = fx + dx, fy + dy
+                    if 0 <= xx < size and 0 <= yy < size:
+                        dist = max(abs(dx), abs(dy))
+                        set_func(xx, yy, dist != 2 and dist != 4)
+
+        for i in range(size):
+            if not is_func[6][i]:
+                set_func(i, 6, i % 2 == 0)
+            if not is_func[i][6]:
+                set_func(6, i, i % 2 == 0)
+
+        if version >= 2:
+            ac = size - 7
+            for dy in range(-2, 3):
+                for dx in range(-2, 3):
+                    set_func(ac + dx, ac + dy, max(abs(dx), abs(dy)) != 1)
+
+        # Đánh dấu vùng Format Bits trước khi rải dữ liệu
+        def draw_format(fmt_mask: int) -> None:
+            fmt_data = (ecl_bits << 3) | fmt_mask
+            rem = fmt_data
+            for _ in range(10):
+                rem = (rem << 1) ^ ((rem >> 9) * 0x537)
+            fbits = ((fmt_data << 10) | rem) ^ 0x5412
+
+            def gbit(idx: int) -> bool:
+                return ((fbits >> idx) & 1) != 0
+
+            for i in range(6):
+                set_func(8, i, gbit(i))
+            set_func(8, 7, gbit(6))
+            set_func(8, 8, gbit(7))
+            set_func(7, 8, gbit(8))
+            for i in range(9, 15):
+                set_func(14 - i, 8, gbit(i))
+
+            for i in range(8):
+                set_func(size - 1 - i, 8, gbit(i))
+            for i in range(8, 15):
+                set_func(8, size - 15 + i, gbit(i))
+            set_func(8, size - 8, True)  # Dark module bắt buộc
+
+        draw_format(0)
+
+        # 3. Rải dữ liệu Zigzag 2 cột từ phải sang trái (bỏ qua cột timing x = 6)
+        bit_idx = 0
+        right = size - 1
+        upward = True
+        while right >= 1:
+            if right == 6:
+                right -= 1
+            ys = range(size - 1, -1, -1) if upward else range(size)
+            for y in ys:
+                for x in (right, right - 1):
+                    if not is_func[y][x]:
+                        dark_val = (code_bits[bit_idx] == 1) if bit_idx < len(code_bits) else False
+                        modules[y][x] = dark_val
+                        bit_idx += 1
+            upward = not upward
+            right -= 2
+
+        # 4. Chọn Mask tốt nhất (ít vùng đồng màu nhất) trong 8 Mask chuẩn
+        base_modules = [row[:] for row in modules]
+
+        def mask_cond(m: int, x: int, y: int) -> bool:
+            if m == 0:
+                return (x + y) % 2 == 0
+            if m == 1:
+                return y % 2 == 0
+            if m == 2:
+                return x % 3 == 0
+            if m == 3:
+                return (x + y) % 3 == 0
+            if m == 4:
+                return ((y // 2) + (x // 3)) % 2 == 0
+            if m == 5:
+                return ((x * y) % 2 + (x * y) % 3) == 0
+            if m == 6:
+                return (((x * y) % 2 + (x * y) % 3) % 2) == 0
+            return (((x + y) % 2 + (x * y) % 3) % 2) == 0
+
+        best_mask = 0
+        best_penalty = 10**9
+        for m in range(8):
+            for y in range(size):
+                for x in range(size):
+                    modules[y][x] = base_modules[y][x] ^ (not is_func[y][x] and mask_cond(m, x, y))
+            draw_format(m)
+
+            # Tính điểm phạt đơn giản hóa chuẩn hàng/cột + khối 2x2
+            pen = 0
+            for y in range(size):
+                run_c = 1
+                for x in range(1, size):
+                    if modules[y][x] == modules[y][x - 1]:
+                        run_c += 1
+                        if run_c == 5:
+                            pen += 3
+                        elif run_c > 5:
+                            pen += 1
+                    else:
+                        run_c = 1
+            for x in range(size):
+                run_c = 1
+                for y in range(1, size):
+                    if modules[y][x] == modules[y - 1][x]:
+                        run_c += 1
+                        if run_c == 5:
+                            pen += 3
+                        elif run_c > 5:
+                            pen += 1
+                    else:
+                        run_c = 1
+            for y in range(size - 1):
+                for x in range(size - 1):
+                    c = modules[y][x]
+                    if c == modules[y][x + 1] == modules[y + 1][x] == modules[y + 1][x + 1]:
+                        pen += 3
+            if pen < best_penalty:
+                best_penalty = pen
+                best_mask = m
+
+        for y in range(size):
+            for x in range(size):
+                modules[y][x] = base_modules[y][x] ^ (not is_func[y][x] and mask_cond(best_mask, x, y))
+        draw_format(best_mask)
+        return modules
+
+    @classmethod
+    def make_png(cls, key_text: str, scale: int = 16, quiet_zone: int = 4) -> bytes:
+        """Xuất ảnh PNG đen-trắng sắc nét (Grayscale 8-bit) cho chuỗi License Key."""
+        matrix = cls.encode_matrix(key_text)
+        m_size = len(matrix)
+        total_modules = m_size + quiet_zone * 2
+        img_px = total_modules * scale
+
+        white_row = b"\x00" + (b"\xff" * img_px)
+        raw_rows: List[bytes] = [white_row] * (quiet_zone * scale)
+
+        for y in range(m_size):
+            row_buf = bytearray(1 + img_px)
+            row_buf[0] = 0  # PNG filter type 0 (None)
+            # Quiet zone trái
+            left_pad = quiet_zone * scale
+            row_buf[1 : 1 + left_pad] = b"\xff" * left_pad
+            pos = 1 + left_pad
+            for x in range(m_size):
+                val = b"\x00" if matrix[y][x] else b"\xff"
+                row_buf[pos : pos + scale] = val * scale
+                pos += scale
+            # Quiet zone phải
+            row_buf[pos : pos + left_pad] = b"\xff" * left_pad
+            built = bytes(row_buf)
+            for _ in range(scale):
+                raw_rows.append(built)
+
+        raw_rows.extend([white_row] * (quiet_zone * scale))
+        raw_stream = b"".join(raw_rows)
+
+        def png_chunk(chunk_type: bytes, data: bytes) -> bytes:
+            crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+            return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+        ihdr = struct.pack(">IIBBBBB", img_px, img_px, 8, 0, 0, 0, 0)  # 8-bit Grayscale
+        idat = zlib.compress(raw_stream, level=6)
+        return (
+            b"\x89PNG\r\n\x1a\n"
+            + png_chunk(b"IHDR", ihdr)
+            + png_chunk(b"IDAT", idat)
+            + png_chunk(b"IEND", b"")
+        )
 
 
 # ==============================================================================
@@ -978,11 +1255,18 @@ class AutoSellUserBot:
             f"💰 **Số tiền đã nhận:** `{format_vnd(order.get('paid_amount', order['final_amount']))}`\n"
             f"🔑 **LICENSE KEY CỦA BẠN:**\n"
             f"```\n{license_key}\n```\n"
-            f"📱 **Lưu ý:** Thời gian của Key chỉ bắt đầu đếm ngược từ lúc bạn nhập vào App lần đầu!\n"
+            f"📲 **Kích hoạt bằng Mã QR:** Mở App chọn **Quét Cam QR** hoặc **Chọn Ảnh QR** từ hình QR đính kèm bên dưới để vào App ngay không cần gõ!\n"
+            f"📱 **Lưu ý:** Thời gian của Key chỉ bắt đầu đếm ngược từ lúc bạn kích hoạt vào App lần đầu!\n"
             f"Cảm ơn bạn đã ủng hộ **Quoc Thang Studio** ❤️"
         )
 
-        dm_ok = await self.send_dm(buyer_id, dm_text)
+        key_qr_png = LicenseKeyQRGenerator.make_png(license_key)
+        dm_ok = await self.send_dm(
+            buyer_id,
+            dm_text,
+            file_bytes=key_qr_png,
+            filename=f"qr_key_{order_code}.png",
+        )
         order["dm_delivered"] = dm_ok
         await self.db.save()
 
@@ -1489,14 +1773,21 @@ class AutoSellUserBot:
             o["dm_delivered"] = True
         await self.db.save()
 
+        lines.append("\n📲 *Đính kèm mã QR của Key mới nhất bên dưới để quét/chọn ảnh vào App ngay!*")
         secret_msg = "\n".join(lines)
+        latest_key_qr = LicenseKeyQRGenerator.make_png(str(paid_list[0]["license_key"]))
         if is_server:
             # Luôn gửi riêng qua DM để bảo vệ Key của khách!
-            ok_dm = await self.send_dm(author_id, secret_msg)
+            ok_dm = await self.send_dm(
+                author_id,
+                secret_msg,
+                file_bytes=latest_key_qr,
+                filename=f"qr_key_{paid_list[0]['order_code']}.png",
+            )
             if ok_dm:
                 await self.send_message(
                     channel_id,
-                    f"📬 <@{author_id}> Bot đã gửi danh sách Key vào **tin nhắn riêng (DM)** của bạn!",
+                    f"📬 <@{author_id}> Bot đã gửi danh sách Key + Mã QR Key vào **tin nhắn riêng (DM)** của bạn!",
                     reply_to_message_id=message_id,
                     reply_guild_id=guild_id,
                 )
@@ -1508,7 +1799,12 @@ class AutoSellUserBot:
                     reply_guild_id=guild_id,
                 )
         else:
-            await self.send_message(channel_id, secret_msg)
+            await self.send_message(
+                channel_id,
+                secret_msg,
+                file_bytes=latest_key_qr,
+                filename=f"qr_key_{paid_list[0]['order_code']}.png",
+            )
 
     # --------------------------------------------------------------------------
     # CÁC LỆNH QUẢN TRỊ VIÊN (ADMIN ID: 1242677443366748224)
@@ -1862,28 +2158,35 @@ class AutoSellUserBot:
         dm_msg = (
             f"🎁 **BẠN NHẬN ĐƯỢC LICENSE KEY APP ({spec['label']})**\n"
             f"```\n{key_or_err}\n```\n"
+            f"📲 *Mở App chọn **Quét Cam QR** hoặc **Chọn Ảnh QR** từ hình QR đính kèm bên dưới để kích hoạt nhanh!*\n"
             f"*(Thời gian bắt đầu tính khi kích hoạt lần đầu trong App)*"
         )
+        key_qr_png = LicenseKeyQRGenerator.make_png(key_or_err)
         if is_server or recipient_id != author_id:
-            sent = await self.send_dm(recipient_id, dm_msg)
+            sent = await self.send_dm(recipient_id, dm_msg, file_bytes=key_qr_png, filename="qr_license_key.png")
             if sent:
                 await self.send_message(
                     channel_id,
-                    f"✅ Đã tạo Key `{spec['label']}` và gửi riêng vào DM của <@{recipient_id}>!",
+                    f"✅ Đã tạo Key `{spec['label']}` + Mã QR Key và gửi riêng vào DM của <@{recipient_id}>!",
                     reply_to_message_id=message_id,
                     reply_guild_id=guild_id,
                 )
             else:
                 # Nếu người nhận khóa DM thì gửi về DM của Admin để Admin đưa tay
-                await self.send_dm(author_id, f"⚠️ <@{recipient_id}> khóa DM. Key vừa tạo (`{spec['label']}`):\n```\n{key_or_err}\n```")
+                await self.send_dm(
+                    author_id,
+                    f"⚠️ <@{recipient_id}> khóa DM. Key + QR vừa tạo (`{spec['label']}`):\n```\n{key_or_err}\n```",
+                    file_bytes=key_qr_png,
+                    filename="qr_license_key.png",
+                )
                 await self.send_message(
                     channel_id,
-                    f"⚠️ <@{recipient_id}> đang khóa DM nên Bot đã gửi Key về hộp thư riêng của Admin!",
+                    f"⚠️ <@{recipient_id}> đang khóa DM nên Bot đã gửi Key + Mã QR về hộp thư riêng của Admin!",
                     reply_to_message_id=message_id,
                     reply_guild_id=guild_id,
                 )
         else:
-            await self.send_message(channel_id, dm_msg)
+            await self.send_message(channel_id, dm_msg, file_bytes=key_qr_png, filename="qr_license_key.png")
 
     async def _cmd_admin_duyetdon(
         self,

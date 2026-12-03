@@ -47,8 +47,10 @@
 	<array>
 		<string>audio</string>
 	</array>
+	<key>NSCameraUsageDescription</key>
+	<string>Cho phép sử dụng Camera để quét mã QR kích hoạt nhanh License Key.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>Cho phép chọn ảnh và video từ Thư viện Ảnh để phát Stream, Fake Cam và ảnh đại diện Fake Game.</string>
+	<string>Cho phép chọn ảnh mã QR kích hoạt Key, ảnh đại diện Fake Game và video từ Thư viện Ảnh.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Cho phép thu giọng nói trực tiếp từ Mic iPhone để phát qua dàn Token vào phòng Voice và đổi giọng thời gian thực.</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
