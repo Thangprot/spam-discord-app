@@ -4,3 +4,7 @@ make super vip/
 *.xcuserstate
 DaveFFI/target/
 DaveFFI/lib/
+bot_sell_key/bot_sell_config.json
+bot_sell_key/bot_sell_data.json
+bot_sell_key/__pycache__/
+__pycache__/
