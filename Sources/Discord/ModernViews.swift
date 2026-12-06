@@ -991,6 +991,7 @@ struct LockView: View {
                 }
                 .padding(.vertical, 20)
             }
+            .scrollDismissesKeyboard(.interactively)
         }
         .sheet(item: $activeSheet) { sheet in
             switch sheet {
@@ -1683,6 +1684,7 @@ struct TokenListView: View {
                             .padding(.top, 4)
                             .padding(.bottom, 96)
                         }
+                        .scrollDismissesKeyboard(.interactively)
                     }
                 }
             }
@@ -1779,6 +1781,7 @@ struct AddTokenSheet: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Huỷ") { dismiss() } }
             }
         }
+        .universalKeyboardDismiss()
     }
 }
 
@@ -2243,6 +2246,7 @@ struct SendView: View {
                 .padding(.top, 10)
                 .padding(.bottom, 96)
             }
+            .scrollDismissesKeyboard(.interactively)
         }
         .navigationTitle("Gửi Tin")
         .navigationBarTitleDisplayMode(.inline)
@@ -2546,6 +2550,7 @@ struct BotNukeView: View {
                     ToolbarItem(placement: .cancellationAction) { Button("Huỷ") { showTokenSheet = false } }
                 }
             }
+            .universalKeyboardDismiss()
         }
         .sheet(isPresented: $showConfigSheet) {
             if let g = selectedGuild {
@@ -2766,6 +2771,7 @@ struct UserNukeView: View {
                     ToolbarItem(placement: .cancellationAction) { Button("Huỷ") { showAddManual = false } }
                 }
             }
+            .universalKeyboardDismiss()
         }
         .sheet(isPresented: $showConfigSheet) {
             if let g = selectedGuild {
@@ -2940,6 +2946,8 @@ struct NukeConfigSheet: View {
                     .disabled(config.enabledSteps.isEmpty)
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
         }
+        .universalKeyboardDismiss()
     }
 }

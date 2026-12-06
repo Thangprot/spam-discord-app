@@ -353,10 +353,19 @@ final class FakeGameGatewaySession: NSObject, Identifiable, ObservableObject, UR
     }
 
     private func connect() {
-        guard !isStopped,
-              SecurityGuard.shared.verifyExecutionPermit(),
+        guard !isStopped else { return }
+        guard SecurityGuard.shared.verifyExecutionPermit(),
               let url = RemoteFeatureVault.shared.gatewayURL(scope: .fakeGame) else {
-            log("Chưa xác thực Gateway cho Fake Game")
+            log("Đang làm mới xác thực Gateway Fake Game...")
+            Task { [weak self] in
+                guard let self = self, !self.isStopped else { return }
+                let ok = await LicenseManager.shared.authorizeFeature(.fakeGame)
+                try? await Task.sleep(nanoseconds: 2_500_000_000)
+                guard !self.isStopped else { return }
+                if ok {
+                    self.connect()
+                }
+            }
             return
         }
 
@@ -1321,6 +1330,7 @@ struct FakeGameTabView: View {
                         .padding(.top, 4)
                         .padding(.bottom, 110)
                     }
+                    .scrollDismissesKeyboard(.interactively)
                 }
             }
             .toolbar(.hidden, for: .navigationBar)

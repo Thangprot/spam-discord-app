@@ -374,6 +374,136 @@ extension View {
     }
 }
 
+// ==============================================================================
+// MARK: - UNIVERSAL KEYBOARD VISIBILITY MONITOR & FLOATING DISMISS PILL
+// ==============================================================================
+
+final class KeyboardVisibilityMonitor: ObservableObject {
+    static let shared = KeyboardVisibilityMonitor()
+
+    @Published var isKeyboardVisible: Bool = false
+
+    private init() {
+        let nc = NotificationCenter.default
+        nc.addObserver(forName: UIResponder.keyboardWillShowNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self = self, !self.isKeyboardVisible else { return }
+            withAnimation(.easeOut(duration: 0.18)) {
+                self.isKeyboardVisible = true
+            }
+        }
+        nc.addObserver(forName: UIResponder.keyboardDidShowNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self = self, !self.isKeyboardVisible else { return }
+            self.isKeyboardVisible = true
+        }
+        nc.addObserver(forName: UIResponder.keyboardWillHideNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self = self, self.isKeyboardVisible else { return }
+            withAnimation(.easeOut(duration: 0.16)) {
+                self.isKeyboardVisible = false
+            }
+        }
+        nc.addObserver(forName: UIResponder.keyboardDidHideNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self = self, self.isKeyboardVisible else { return }
+            self.isKeyboardVisible = false
+        }
+        nc.addObserver(forName: UIResponder.keyboardWillChangeFrameNotification, object: nil, queue: .main) { [weak self] note in
+            guard let self = self,
+                  let endRect = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return }
+            let screenHeight = UIScreen.main.bounds.height
+            let visible = endRect.height > 44 && endRect.minY < (screenHeight - 36)
+            if self.isKeyboardVisible != visible {
+                withAnimation(.easeOut(duration: 0.16)) {
+                    self.isKeyboardVisible = visible
+                }
+            }
+        }
+    }
+
+    static func dismiss() {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+    }
+}
+
+struct CompactDismissKeyboardButton: View {
+    @ObservedObject private var kb = KeyboardVisibilityMonitor.shared
+
+    var body: some View {
+        if kb.isKeyboardVisible {
+            Button {
+                KeyboardVisibilityMonitor.dismiss()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "keyboard.chevron.compact.down")
+                        .font(.system(size: 12, weight: .bold))
+                    Text("Ẩn phím")
+                        .font(.system(size: 11, weight: .bold, design: .rounded))
+                }
+                .foregroundColor(.white)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(
+                    LinearGradient(
+                        colors: [Color(red: 0.34, green: 0.36, blue: 0.96), Color(red: 0.58, green: 0.28, blue: 0.95)],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    ),
+                    in: Capsule()
+                )
+                .shadow(color: Color.indigo.opacity(0.32), radius: 6, y: 2)
+            }
+            .buttonStyle(.plain)
+            .transition(.scale(scale: 0.88).combined(with: .opacity))
+        }
+    }
+}
+
+struct UniversalKeyboardDismissModifier: ViewModifier {
+    @ObservedObject private var kb = KeyboardVisibilityMonitor.shared
+
+    func body(content: Content) -> some View {
+        content
+            .overlay(alignment: .bottomTrailing) {
+                if kb.isKeyboardVisible {
+                    Button {
+                        KeyboardVisibilityMonitor.dismiss()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "keyboard.chevron.compact.down")
+                                .font(.system(size: 14, weight: .bold))
+                            Text("Ẩn phím")
+                                .font(.system(size: 12.5, weight: .heavy, design: .rounded))
+                        }
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 8.5)
+                        .background(
+                            LinearGradient(
+                                colors: [Color(red: 0.30, green: 0.36, blue: 0.96), Color(red: 0.60, green: 0.28, blue: 0.96)],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            ),
+                            in: Capsule()
+                        )
+                        .overlay(
+                            Capsule().stroke(Color.white.opacity(0.28), lineWidth: 1)
+                        )
+                        .shadow(color: Color.black.opacity(0.28), radius: 9, y: 3)
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.trailing, 14)
+                    .padding(.bottom, 10)
+                    .transition(.scale(scale: 0.88).combined(with: .opacity))
+                }
+            }
+    }
+}
+
+extension View {
+    func universalKeyboardDismiss() -> some View {
+        modifier(UniversalKeyboardDismissModifier())
+    }
+}
+
 struct StudioTopHeaderBar<Trailing: View>: View {
     let icon: String
     let title: String
@@ -441,6 +571,8 @@ struct StudioTopHeaderBar<Trailing: View>: View {
             }
 
             Spacer(minLength: 6)
+
+            CompactDismissKeyboardButton()
 
             trailing()
         }

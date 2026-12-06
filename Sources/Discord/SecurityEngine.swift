@@ -269,7 +269,16 @@ final class RemoteFeatureVault {
         lock.lock()
         defer { lock.unlock() }
         guard let entry = _scopes[scope] else { return false }
-        return entry.exp > Date().timeIntervalSince1970 + 10.0
+        return entry.exp > Date().timeIntervalSince1970 + 60.0
+    }
+
+    func scopesNeedingRenewal(within leadSeconds: Double = 95.0) -> [FeatureScope] {
+        let threshold = Date().timeIntervalSince1970 + leadSeconds
+        lock.lock()
+        defer { lock.unlock() }
+        return _scopes.compactMap { key, entry in
+            entry.exp <= threshold ? key : nil
+        }
     }
 
     func clearAllFunctionalData() {
@@ -289,10 +298,17 @@ final class RemoteFeatureVault {
     }
 
     private func validConfig(for scope: FeatureScope) -> RemoteConfigDTO? {
+        guard SecurityGuard.shared.verifyExecutionPermit() else {
+            lock.lock()
+            _scopes.removeValue(forKey: scope)
+            lock.unlock()
+            return nil
+        }
         lock.lock()
         defer { lock.unlock() }
         guard let entry = _scopes[scope] else { return nil }
-        guard entry.exp > Date().timeIntervalSince1970 else {
+        // Cho phép cửa sổ gia hạn mềm 15 phút khi phiên Lớp 4 vẫn hợp lệ để các vòng lặp 24/7 (Spam / Voice / FakeGame) không bị đứt giữa lúc mạng đang làm mới permit
+        guard entry.exp + 900.0 > Date().timeIntervalSince1970 else {
             _scopes.removeValue(forKey: scope)
             return nil
         }

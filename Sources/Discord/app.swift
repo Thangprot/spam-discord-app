@@ -1192,9 +1192,9 @@ final class BackgroundManager {
     }
 
     func applyAudioSessionCategory() {
-        do {
-            let session = AVAudioSession.sharedInstance()
-            if LiveMicCaptureEngine.shared.isCapturing {
+        let session = AVAudioSession.sharedInstance()
+        if LiveMicCaptureEngine.shared.isCapturing {
+            do {
                 try session.setCategory(
                     .playAndRecord,
                     mode: .default,
@@ -1204,12 +1204,20 @@ final class BackgroundManager {
                 if session.isInputGainSettable {
                     try? session.setInputGain(1.0)
                 }
-            } else {
+            } catch {
+                // Dự phòng khi iOS vừa kết thúc cuộc gọi / Siri chưa nhả mic ngay
+                try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers, .allowAirPlay, .allowBluetoothA2DP])
+                try? session.setActive(true, options: [])
+            }
+        } else {
+            do {
                 try session.setCategory(.playback, mode: .default, options: audioSessionOptions())
                 try session.setActive(true, options: [])
+            } catch {
+                // Dự phòng bắt buộc khi chạy ngầm gặp lỗi CannotInterruptOthers (560557684): chuyển sang mixWithOthers ngay để iOS KHÔNG BAO GIỜ đóng băng tiến trình!
+                try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers, .allowAirPlay, .allowBluetoothA2DP])
+                try? session.setActive(true, options: [])
             }
-        } catch {
-            print("[BG] AVAudioSession WARN: \(error)")
         }
     }
 
@@ -1391,15 +1399,24 @@ class DiscordClient {
     init(token: String, scope: FeatureScope = .spam) {
         self.token = token
         self.scope = scope
-        let cfg = URLSessionConfiguration.default
+        // Dùng cấu hình ephemeral (0 MB URLCache) để treo Spam hàng chục nghìn tin 24/7 không tốn RAM và không kẹt kết nối cũ
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.urlCache = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.timeoutIntervalForRequest = 20
-        cfg.timeoutIntervalForResource = 30
+        cfg.timeoutIntervalForResource = 35
+        cfg.httpMaximumConnectionsPerHost = 6
         cfg.httpAdditionalHeaders = RemoteFeatureVault.shared.desktopHeaders(scope: scope, token: token)
         session = URLSession(configuration: cfg)
     }
+
+    func invalidate() {
+        session.finishTasksAndInvalidate()
+    }
+
     private func check(_ res: URLResponse, _ data: Data) throws {
         guard let h = res as? HTTPURLResponse, (200...299).contains(h.statusCode) else {
-            throw NSError(domain: "Remote", code: (res as? HTTPURLResponse)?.statusCode ?? 0,
+            throw NSError(domain: "Remote", code: (res as? HTTPURLResponse)?.statusCode ?? -1,
                           userInfo: [NSLocalizedDescriptionKey: String(data: data, encoding: .utf8) ?? ""])
         }
     }
@@ -1432,13 +1449,19 @@ class DiscordClient {
         req.timeoutInterval = 20
         req.httpBody = try JSONSerialization.data(withJSONObject: ["content": content])
         var attempts = 0
-        while attempts < 6 {
+        while attempts < 8 {
             attempts += 1
             let (d, r) = try await session.data(for: req)
-            if let h = r as? HTTPURLResponse, h.statusCode == 429,
-               let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
-               let retry = j["retry_after"] as? Double {
-                let wait = min(max(retry, 0.2), 10.0) + 0.3
+            if let h = r as? HTTPURLResponse, h.statusCode == 429 {
+                var retrySec: Double = 1.6
+                if let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+                    if let dbl = j["retry_after"] as? Double {
+                        retrySec = dbl
+                    } else if let num = j["retry_after"] as? NSNumber {
+                        retrySec = num.doubleValue
+                    }
+                }
+                let wait = min(max(retrySec, 0.25), 45.0) + 0.35
                 try await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
                 continue
             }
@@ -1482,6 +1505,18 @@ class AppState: ObservableObject {
     private var lastNPUpdate = Date.distantPast
     private var activeSpamChannelName = ""
     private var hasSyncedStartupTokens = false
+    private var isRenewingSpamPermit = false
+
+    private func ensureSpamPermitAlive() async {
+        if RemoteFeatureVault.shared.hasValidPermit(for: .spam) { return }
+        if isRenewingSpamPermit {
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            return
+        }
+        isRenewingSpamPermit = true
+        defer { isRenewingSpamPermit = false }
+        _ = await LicenseManager.shared.authorizeFeature(.spam)
+    }
 
     init() { loadTokens() }
     private func saveTokens() {
@@ -2016,6 +2051,7 @@ class AppState: ObservableObject {
 
     private func spamLoop(token: TokenInfo, channelId: String, startIndex: Int, step: Int) async {
         var client = DiscordClient(token: token.token, scope: .spam)
+        defer { client.invalidate() }
         var i = startIndex
         var consecutiveErrors = 0
         var perTokenTotal = 0
@@ -2025,12 +2061,28 @@ class AppState: ObservableObject {
                 try? await Task.sleep(nanoseconds: 200_000_000)
                 continue
             }
+            guard !messages.isEmpty else { break }
+
+            // Gia hạn chủ động permit .spam trước khi hết TTL 5 phút để treo hàng nghìn tin 24/7 không bao giờ bị chặn 403!
+            if !RemoteFeatureVault.shared.hasValidPermit(for: .spam) {
+                await ensureSpamPermitAlive()
+                client.invalidate()
+                client = DiscordClient(token: token.token, scope: .spam)
+            } else if perTokenTotal > 0 && perTokenTotal % 160 == 0 {
+                client.invalidate()
+                client = DiscordClient(token: token.token, scope: .spam)
+            }
+
+            if perTokenTotal % 20 == 0 {
+                BackgroundManager.shared.ensureRunning()
+            }
+
             let m = messages[i % messages.count]
             var p = ""
             if addPrefix { p += "> " }
             if addSuffix { p += "# " }
             var fc = p + m.body
-            if useTag { fc += " <@\(targetUserId)>" }
+            if useTag && !targetUserId.isEmpty { fc += " <@\(targetUserId)>" }
 
             do {
                 try await client.sendMessage(channelId: channelId, content: fc)
@@ -2041,24 +2093,52 @@ class AppState: ObservableObject {
                 currentMessageStr = fc
                 updateNowPlaying()
             } catch {
+                if isCancelled || Task.isCancelled { break }
                 consecutiveErrors += 1
-                if consecutiveErrors >= 2 {
-                    do {
-                        _ = try await DiscordClient(token: token.token, scope: .spam).validateToken()
-                        client = DiscordClient(token: token.token, scope: .spam)
-                        consecutiveErrors = 0
-                        try? await Task.sleep(nanoseconds: 800_000_000)
-                    } catch {
-                        return
-                    }
-                } else {
-                    try? await Task.sleep(nanoseconds: 1_200_000_000)
+                let nsErr = error as NSError
+
+                // Nếu phiên bản quyền tổng đã bị khóa/hết hạn thật sự thì dừng sạch
+                if !LicenseManager.shared.isUnlocked && !SecurityGuard.shared.verifyExecutionPermit() {
+                    break
                 }
+
+                // Lỗi 403 từ kho cấu hình hoặc hết hạn permit 5 phút -> gia hạn lại ngay và chạy tiếp!
+                if nsErr.domain == "Security" || !RemoteFeatureVault.shared.hasValidPermit(for: .spam) {
+                    await ensureSpamPermitAlive()
+                    client.invalidate()
+                    client = DiscordClient(token: token.token, scope: .spam)
+                    try? await Task.sleep(nanoseconds: 900_000_000)
+                    continue
+                }
+
+                // CHỈ dừng riêng token này khi Discord trả thẳng HTTP 401 (Token bị đổi mật khẩu / khóa thật)
+                if nsErr.code == 401 {
+                    let probe = DiscordClient(token: token.token, scope: .spam)
+                    defer { probe.invalidate() }
+                    do {
+                        _ = try await probe.validateToken()
+                    } catch let probeErr as NSError {
+                        if probeErr.code == 401 {
+                            lastError = "Token \(token.username) đã hết hạn (401) — đã ngắt riêng token này."
+                            return
+                        }
+                    }
+                }
+
+                // Với mọi lỗi mạng thoáng qua (chuyển Wi-Fi/4G, timeout, 429 slowmode, 500/502/503 Cloudflare):
+                // Tạo lại kết nối mới và nghỉ ngắn rồi TIẾP TỤC SPAM 24/7 (tuyệt đối không thoát vòng lặp!)
+                if consecutiveErrors >= 3 {
+                    await ensureSpamPermitAlive()
+                    client.invalidate()
+                    client = DiscordClient(token: token.token, scope: .spam)
+                }
+                let backoff = min(6.0, 1.0 + Double(min(consecutiveErrors, 6)) * 0.75)
+                try? await Task.sleep(nanoseconds: UInt64(backoff * 1_000_000_000))
                 continue
             }
 
-            i += step
-            let d = max(0.1, delaySeconds + Double.random(in: -0.3...0.3) * delaySeconds)
+            i = (i + step) % max(1, messages.count)
+            let d = max(0.1, delaySeconds + Double.random(in: -0.25...0.25) * delaySeconds)
             do { try await Task.sleep(nanoseconds: UInt64(d * 1_000_000_000)) } catch { break }
         }
     }
@@ -3349,7 +3429,29 @@ final class LicenseManager: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self = self, let k = self.licenseKey, !k.isEmpty else { return }
                 await self.refreshStatus()
+                guard self.isUnlocked else { return }
+                await self.renewActiveFeaturePermitsIfNeeded()
             }
+        }
+    }
+
+    private func renewActiveFeaturePermitsIfNeeded() async {
+        var needed = Set(RemoteFeatureVault.shared.scopesNeedingRenewal(within: 110.0))
+        if VoiceRoomManager.shared.isRunning && !RemoteFeatureVault.shared.hasValidPermit(for: .voice) {
+            needed.insert(.voice)
+        }
+        if MusicStreamManager.shared.isPlaying && !RemoteFeatureVault.shared.hasValidPermit(for: .music) {
+            needed.insert(.music)
+        }
+        if (TreoRoomLiveMicManager.shared.isEnabled || (MusicStreamManager.shared.isPlaying && MusicStreamManager.shared.sourceMode.usesMicrophone))
+            && !RemoteFeatureVault.shared.hasValidPermit(for: .liveMic) {
+            needed.insert(.liveMic)
+        }
+        if FakeGameManager.shared.isRunningStandalone && !RemoteFeatureVault.shared.hasValidPermit(for: .fakeGame) {
+            needed.insert(.fakeGame)
+        }
+        for scope in needed {
+            _ = await authorizeFeature(scope)
         }
     }
 
@@ -3568,9 +3670,8 @@ final class LicenseManager: ObservableObject {
     }
 
     func refreshStatus(force: Bool = false) async {
-        if force {
-            SecurityGuard.shared.clearSession()
-        }
+        // Giữ nguyên phiên Lớp 4 hiện hữu trong lúc chờ phản hồi mạng từ /config để các luồng âm thanh 20ms (Xả Nhạc / Nói Qua Mic / Treo Room / Spam) KHÔNG bị ngắt oan khi mở lại app!
+        // Khi khởi động lạnh (init), clearRuntimePermit() đã xóa sẵn phiên; còn nếu /config trả về hết hạn/khóa/crack thì fetchAndApplyConfig() sẽ thu hồi ngay lập tức.
         let report = AppIntegrityAuditor.shared.collectReport()
         if report.tampered {
             lockForTamper(reason: "Phát hiện can thiệp hoặc thay đổi trái phép ứng dụng.")
@@ -3591,6 +3692,9 @@ final class LicenseManager: ObservableObject {
             isChecking = false
         }
         await fetchAndApplyConfig(key: key)
+        if isUnlocked {
+            await renewActiveFeaturePermitsIfNeeded()
+        }
     }
 
     private func fetchAndApplyConfig(key: String) async {
@@ -3799,6 +3903,7 @@ struct SpamDiscordApp: App {
                     LockView().environmentObject(license)
                 }
             }
+            .universalKeyboardDismiss()
             .onChange(of: scenePhase) { phase in
                 switch phase {
                 case .active:
@@ -4667,6 +4772,9 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
     private var pendingStreamToken: String?
 
     private var isVoiceConnecting = false
+    private var isManuallyStopped = false
+    private var gatewayReconnectTask: Task<Void, Never>?
+    private var voiceReconnectTask: Task<Void, Never>?
     private var activeVoiceToken: String?
     private var activeVoiceSessionId: String?
 
@@ -4697,6 +4805,11 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
     }
 
     func start(guildId: String, channelId: String, mute: Bool, deaf: Bool, video: Bool, enableVideo: Bool = false) {
+        self.isManuallyStopped = false
+        self.gatewayReconnectTask?.cancel()
+        self.gatewayReconnectTask = nil
+        self.voiceReconnectTask?.cancel()
+        self.voiceReconnectTask = nil
         self.currentGuildId = guildId
         self.currentChannelId = channelId
         self.selfMute = mute
@@ -4729,10 +4842,56 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
         }
     }
 
+    private func scheduleMainGatewayReconnect(delaySec: Double = 2.5) {
+        guard !isManuallyStopped else { return }
+        gatewayReconnectTask?.cancel()
+        gatewayReconnectTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(max(1.0, delaySec) * 1_000_000_000))
+            guard let self = self, !Task.isCancelled, !self.isManuallyStopped else { return }
+            if !RemoteFeatureVault.shared.hasValidPermit(for: self.scope) {
+                _ = await LicenseManager.shared.authorizeFeature(self.scope)
+            }
+            guard !self.isManuallyStopped else { return }
+            self.voiceSessionId = nil
+            self.voiceToken = nil
+            self.voiceEndpoint = nil
+            self.activeVoiceToken = nil
+            self.activeVoiceSessionId = nil
+            self.isVoiceConnecting = false
+            self.hasSentVoiceIdentify = false
+            self.hasSentSelectProtocol = false
+            self.connectGateway()
+        }
+    }
+
+    private func scheduleVoiceChannelRejoin(delaySec: Double = 2.2) {
+        guard !isManuallyStopped else { return }
+        voiceReconnectTask?.cancel()
+        voiceReconnectTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(max(1.0, delaySec) * 1_000_000_000))
+            guard let self = self, !Task.isCancelled, !self.isManuallyStopped else { return }
+            if !RemoteFeatureVault.shared.hasValidPermit(for: self.scope) {
+                _ = await LicenseManager.shared.authorizeFeature(self.scope)
+            }
+            guard !self.isManuallyStopped else { return }
+            if self.wsTask != nil && self.isConnected {
+                self.activeVoiceToken = nil
+                self.activeVoiceSessionId = nil
+                self.hasSentVoiceIdentify = false
+                self.hasSentSelectProtocol = false
+                self.sendVoiceStateUpdate()
+            } else {
+                self.scheduleMainGatewayReconnect(delaySec: 1.2)
+            }
+        }
+    }
+
     private func connectGateway() {
+        guard !isManuallyStopped else { return }
         guard SecurityGuard.shared.verifyExecutionPermit(),
               let url = RemoteFeatureVault.shared.gatewayURL(scope: scope) else {
-            log("Chưa xác thực cấu hình Gateway từ máy chủ")
+            log("Đang làm mới cấu hình Gateway từ máy chủ...")
+            scheduleMainGatewayReconnect(delaySec: 2.0)
             return
         }
 
@@ -4756,7 +4915,7 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
         listenTask = Task { [weak self] in
             guard let self = self else { return }
             do {
-                while !Task.isCancelled {
+                while !Task.isCancelled && !self.isManuallyStopped {
                     let message = try await ws.receive()
                     switch message {
                     case .string(let text):
@@ -4770,13 +4929,14 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
                     }
                 }
             } catch {
-                if !Task.isCancelled && self.wsTask === ws {
-                    self.log("Gateway ngắt kết nối: \(error.localizedDescription)")
+                if !Task.isCancelled && !self.isManuallyStopped && self.wsTask === ws {
+                    self.log("Gateway ngắt kết nối (\(error.localizedDescription)) — tự nối lại sau 2.5s...")
                     DispatchQueue.main.async {
                         self.isConnected = false
                         self.isJoined = false
                         self.isVoiceUDPReady = false
                     }
+                    self.scheduleMainGatewayReconnect(delaySec: 2.5)
                 }
             }
         }
@@ -4894,6 +5054,11 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
                         tryConnectStreamMediaSession()
                     }
                 }
+            }
+        case 7, 9: // Reconnect / Invalid Session từ Discord (thường gửi định kỳ mỗi 1-2 giờ)
+            if !isManuallyStopped {
+                log("Gateway yêu cầu làm mới phiên (Op \(op)) — đang tự kết nối lại...")
+                scheduleMainGatewayReconnect(delaySec: 1.8)
             }
         default:
             break
@@ -5070,9 +5235,11 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
                     }
                 }
             } catch {
-                if !Task.isCancelled && self.voiceWsTask === vWs {
+                if !Task.isCancelled && !self.isManuallyStopped && self.voiceWsTask === vWs {
                     self.isVoiceConnecting = false
-                    self.log("Voice Gateway WS ngắt: \(error.localizedDescription)")
+                    DispatchQueue.main.async { self.isVoiceUDPReady = false }
+                    self.log("Voice Gateway WS ngắt (\(error.localizedDescription)) — đang tự vào lại phòng...")
+                    self.scheduleVoiceChannelRejoin(delaySec: 2.2)
                 }
             }
         }
@@ -5934,6 +6101,9 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
     }
 
     func stop() {
+        isManuallyStopped = true
+        gatewayReconnectTask?.cancel(); gatewayReconnectTask = nil
+        voiceReconnectTask?.cancel(); voiceReconnectTask = nil
         stopGoLive()
         isVoiceConnecting = false
         activeVoiceToken = nil
@@ -6645,7 +6815,7 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
             syncMicHardwareState()
         }
     }
-    @Published var micGainDb: Float = 24.0 { // Pre-Amp Thu Mic theo dB: -6 dB ... +48 dB (mặc định +24 dB siêu nhạy!)
+    @Published var micGainDb: Float = 30.0 { // Pre-Amp Thu Mic theo dB: -6 dB ... +1000 dB
         didSet { rtState.update { $0.micGainDb = micGainDb } }
     }
     @Published var micNoiseGate: Float = 0.0025 {
@@ -6674,20 +6844,20 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
     }
     @Published var isUserScrubbing: Bool = false
 
-    // Cấu hình âm thanh Studio Multiband Chống Rè theo Decibel (Volume tới 500%, Boost tới +60 dB = 100.000%!)
-    @Published var volume: Float = 1.0 {
+    // Cấu hình âm thanh Studio Multiband Chống Rè theo Decibel (Volume tới 500%, Boost tới +1000 dB, Bass tới +200, Vang tới 200%!)
+    @Published var volume: Float = 1.2 {
         didSet {
             localPlayer?.volume = min(1.0, volume)
             rtState.update { $0.volume = volume }
         }
     }
-    @Published var boostDb: Float = 0.0 { // Công suất khuếch đại Xả Mic / Nhạc: 0 dB -> +60 dB
+    @Published var boostDb: Float = 20.0 { // Công suất khuếch đại Xả Mic / Nhạc: 0 dB -> +1000 dB
         didSet { rtState.update { $0.boostDb = boostDb } }
     }
-    @Published var vocalClarity: Float = 1.35 { // Độ rõ lời & tách giọng hát: 0.5 -> 2.0 (mặc định 135% nét căng!)
+    @Published var vocalClarity: Float = 1.45 { // Độ rõ lời & tách giọng hát: 0.5 -> 2.4 (mặc định 145% nét căng!)
         didSet { rtState.update { $0.vocalClarity = vocalClarity } }
     }
-    @Published var bassAmount: Float = 0.0 {
+    @Published var bassAmount: Float = 30.0 {
         didSet { rtState.update { $0.bassAmount = bassAmount } }
     }
     @Published var isCleanMode: Bool = false {
@@ -7449,6 +7619,7 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
             }
 
             let voiceDSP = RealtimeAudioDSPProcessor(dspConfig: dspCfg)
+            let musicFXDSP = RealtimeAudioDSPProcessor(dspConfig: dspCfg)
             let masterDSP = RealtimeAudioDSPProcessor(dspConfig: dspCfg)
 
             var musicL = [Float](repeating: 0, count: 960)
@@ -7548,25 +7719,34 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
                     }
                 }
 
-                // 2. Nhánh Thu Giọng Trực Tiếp Từ Mic iPhone + Studio Conditioner (90Hz HPF + Speech AGC + De-Esser) + Đổi Giọng
+                // 2. Nhánh Thu Giọng Trực Tiếp Từ Mic iPhone + Studio Conditioner (90Hz HPF + Chest Bass + Ear Presence + De-Esser) + Vang Đại Sảnh
                 var hasMicVoice = false
+                var activelySpeaking = false
                 var micPeakRaw: Float = 0
+                let effEchoTail = max(cfg.echoAmount, cfg.voicePreset == .echoKaraoke ? 0.95 : (cfg.voicePreset == .demon ? 0.55 : 0.0))
                 if cfg.sourceMode == .liveMicOnly || cfg.sourceMode == .musicAndMic {
                     let voiced = !cfg.isMicMuted && LiveMicCaptureEngine.shared.popFrame960(into: &micMono, noiseGateThreshold: cfg.micNoiseGate)
+                    activelySpeaking = voiced
                     if voiced {
-                        micHoldoverFrames = 14 // giữ 280ms đuôi câu
+                        // Giữ mở kênh đủ lâu (tới 2.8 giây khi kéo 200% Vang) để đuôi Hall Reverb & Echo của giọng nói ngân trọn vẹn!
+                        micHoldoverFrames = max(20, Int(22.0 + min(2.0, effEchoTail) * 58.0))
                     } else if micHoldoverFrames > 0 {
                         micHoldoverFrames -= 1
                     }
                     if voiced || micHoldoverFrames > 0 {
                         hasMicVoice = true
-                        micPeakRaw = voiceDSP.applyLiveMicConditioner(
-                            mono: &micMono,
-                            micGainDb: cfg.micGainDb,
-                            leftOut: &micL,
-                            rightOut: &micR
-                        )
-                        if cfg.voicePreset != .normal || abs(cfg.pitchSemitones) > 0.08 || cfg.echoAmount > 0.01 {
+                        if voiced {
+                            micPeakRaw = voiceDSP.applyLiveMicConditioner(
+                                mono: &micMono,
+                                micGainDb: cfg.micGainDb,
+                                voiceBass: cfg.bassAmount,
+                                leftOut: &micL,
+                                rightOut: &micR
+                            )
+                        } else {
+                            for i in 0..<960 { micL[i] = 0; micR[i] = 0 }
+                        }
+                        if cfg.voicePreset != .normal || abs(cfg.pitchSemitones) > 0.08 || effEchoTail > 0.01 {
                             voiceDSP.applyVoiceChanger(
                                 left: &micL,
                                 right: &micR,
@@ -7580,14 +7760,14 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
                     }
                 }
 
-                // 3. Hòa Trộn (Mix) + Đổi Giọng Cho Nhạc (khi ở chế độ Xả Nhạc đơn) + Auto-Duck
+                // 3. Hòa Trộn (Mix) + Vang Đại Sảnh Cho Cả Nhạc & Giọng Nói + Auto-Duck Mượt
                 var shouldSendSilence = false
                 switch cfg.sourceMode {
                 case .musicOnly:
                     if hasMusicAudio {
                         for i in 0..<960 { mixL[i] = musicL[i]; mixR[i] = musicR[i] }
-                        if cfg.voicePreset != .normal || abs(cfg.pitchSemitones) > 0.08 || cfg.echoAmount > 0.01 {
-                            voiceDSP.applyVoiceChanger(
+                        if cfg.voicePreset != .normal || abs(cfg.pitchSemitones) > 0.08 || effEchoTail > 0.01 {
+                            musicFXDSP.applyVoiceChanger(
                                 left: &mixL,
                                 right: &mixR,
                                 preset: cfg.voicePreset,
@@ -7608,7 +7788,16 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
                     if !hasMusicAudio && !hasMicVoice {
                         shouldSendSilence = true
                     } else {
-                        let targetDuck: Float = (cfg.autoDuckMusic && hasMicVoice) ? 0.34 : 1.0
+                        if hasMusicAudio && cfg.echoAmount > 0.03 {
+                            musicFXDSP.applyVoiceChanger(
+                                left: &musicL,
+                                right: &musicR,
+                                preset: .normal,
+                                pitchOffsetSemitones: 0,
+                                echoAmount: cfg.echoAmount * 0.45
+                            )
+                        }
+                        let targetDuck: Float = (cfg.autoDuckMusic && activelySpeaking) ? 0.34 : 1.0
                         for i in 0..<960 {
                             duckGain += 0.008 * (targetDuck - duckGain)
                             mixL[i] = (hasMusicAudio ? musicL[i] * duckGain : 0) + (hasMicVoice ? micL[i] : 0)
@@ -7782,6 +7971,7 @@ struct VoiceRoomTabView: View {
                         .padding(.top, 4)
                         .padding(.bottom, 96)
                     }
+                    .scrollDismissesKeyboard(.interactively)
                 }
             }
             .toolbar(.hidden, for: .navigationBar)
@@ -7867,6 +8057,8 @@ struct VoiceRoomTabView: View {
             }
 
             Spacer(minLength: 6)
+
+            CompactDismissKeyboardButton()
 
             Text(mode == .xaMic ? "SUPER VIP" : "24/7 PRO")
                 .font(.system(size: 10, weight: .black, design: .rounded))
@@ -8866,27 +9058,49 @@ struct VoiceRoomTabView: View {
                     }
                 }
 
-                HStack {
-                    Text("Độ cao giọng (Pitch)")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Text(musicStream.pitchSemitones == 0 ? "0 (Mặc định)" : String(format: "%+.1f bán cung", musicStream.pitchSemitones))
-                        .font(.system(size: 12, weight: .bold, design: .monospaced))
-                        .foregroundColor(.purple)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("Tông giọng Trầm / Thanh (Pitch)")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text(musicStream.pitchSemitones == 0 ? "0 (Mặc định)" : String(format: "%+.1f bán cung", musicStream.pitchSemitones))
+                            .font(.system(size: 12, weight: .bold, design: .monospaced))
+                            .foregroundColor(.purple)
+                    }
+                    StudioSmoothSlider(value: $musicStream.pitchSemitones, range: -12.0...12.0, step: 0.5, tint: .purple)
+                    HStack(spacing: 5) {
+                        ForEach([Float(-6.0), Float(-3.0), Float(0.0), Float(4.0), Float(8.0)], id: \.self) { pv in
+                            presetChip(
+                                label: pv == 0 ? "0 Gốc" : (pv < 0 ? "\(Int(pv)) Trầm" : "+\(Int(pv)) Thanh"),
+                                isSelected: abs(musicStream.pitchSemitones - pv) < 0.25,
+                                color: .purple
+                            ) { musicStream.pitchSemitones = pv }
+                        }
+                    }
                 }
-                StudioSmoothSlider(value: $musicStream.pitchSemitones, range: -12.0...12.0, step: 0.5, tint: .purple)
 
-                HStack {
-                    Text("Độ vang phòng thu (Echo)")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Text("\(Int(musicStream.echoAmount * 100))%")
-                        .font(.system(size: 12, weight: .bold, design: .monospaced))
-                        .foregroundColor(.indigo)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("Độ vang Đại Sảnh (Hall Reverb & Echo)")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text("\(Int(musicStream.echoAmount * 100))%")
+                            .font(.system(size: 12, weight: .bold, design: .monospaced))
+                            .foregroundColor(.indigo)
+                    }
+                    StudioSmoothSlider(value: $musicStream.echoAmount, range: 0.0...2.0, step: 0.05, tint: .indigo)
+                    HStack(spacing: 5) {
+                        ForEach([Float(0.0), Float(0.5), Float(1.0), Float(1.5), Float(2.0)], id: \.self) { ev in
+                            presetChip(
+                                label: ev == 0 ? "0% Khô" : (ev == 2.0 ? "200% Đại Sảnh" : "\(Int(ev * 100))%"),
+                                isSelected: abs(musicStream.echoAmount - ev) < 0.04,
+                                color: .indigo
+                            ) { musicStream.echoAmount = ev }
+                        }
+                    }
                 }
-                StudioSmoothSlider(value: $musicStream.echoAmount, range: 0.0...1.0, step: 0.05, tint: .indigo)
             }
             .padding(12)
             .background(Color(UIColor.tertiarySystemGroupedBackground))
@@ -9051,12 +9265,12 @@ struct VoiceRoomTabView: View {
                             .font(.system(size: 14, weight: .heavy, design: .monospaced))
                             .foregroundColor(.cyan)
                     }
-                    StudioSmoothSlider(value: $musicStream.vocalClarity, range: 0.5...2.0, step: 0.05, tint: .cyan)
+                    StudioSmoothSlider(value: $musicStream.vocalClarity, range: 0.5...2.4, step: 0.05, tint: .cyan)
                     HStack(spacing: 6) {
-                        ForEach([1.0, 1.35, 1.65, 2.0], id: \.self) { c in
+                        ForEach([1.0, 1.45, 1.9, 2.4], id: \.self) { c in
                             presetChip(
-                                label: c == 1.0 ? "100% Gốc" : (c == 2.0 ? "200% Nét" : "\(Int(c * 100))% Rõ"),
-                                isSelected: abs(musicStream.vocalClarity - Float(c)) < 0.02,
+                                label: c == 1.0 ? "100% Gốc" : (c == 2.4 ? "240% Siêu Rõ" : "\(Int(c * 100))% Rõ"),
+                                isSelected: abs(musicStream.vocalClarity - Float(c)) < 0.03,
                                 color: .cyan
                             ) { musicStream.vocalClarity = Float(c) }
                         }
@@ -9067,19 +9281,19 @@ struct VoiceRoomTabView: View {
 
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        Label("Tăng cường âm trầm (Bass Độc Lập)", systemImage: "waveform")
+                        Label("Độ Trầm Giọng & Nhạc (Bass / Warmth)", systemImage: "waveform")
                             .font(.subheadline.weight(.semibold))
                         Spacer()
                         Text("+\(Int(musicStream.bassAmount))")
                             .font(.system(size: 14, weight: .heavy, design: .monospaced))
                             .foregroundColor(.purple)
                     }
-                    StudioSmoothSlider(value: $musicStream.bassAmount, range: 0.0...100.0, step: 5.0, tint: .purple)
-                    HStack(spacing: 6) {
-                        ForEach([0, 25, 50, 100], id: \.self) { b in
+                    StudioSmoothSlider(value: $musicStream.bassAmount, range: 0.0...200.0, step: 5.0, tint: .purple)
+                    HStack(spacing: 5) {
+                        ForEach([0, 50, 100, 150, 200], id: \.self) { b in
                             presetChip(
-                                label: b == 0 ? "Gốc" : "+\(b)",
-                                isSelected: musicStream.bassAmount == Float(b),
+                                label: b == 0 ? "Gốc" : (b == 200 ? "+200 Siêu Trầm" : "+\(b)"),
+                                isSelected: abs(musicStream.bassAmount - Float(b)) < 4.0,
                                 color: .purple
                             ) { musicStream.bassAmount = Float(b) }
                         }
@@ -10205,6 +10419,7 @@ struct VoiceGuildPickerSheet: View {
             }
             .navigationBarTitleDisplayMode(.inline)
         }
+        .universalKeyboardDismiss()
     }
 
     private func loadChannels(for g: Guild) {
