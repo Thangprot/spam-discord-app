@@ -149,6 +149,61 @@ VIETQR_BANK_MAP: Dict[str, str] = {
     "WVN": "WVN",
 }
 
+# Danh mục chức năng bán lẻ (khớp 100% với FEATURE_CATALOG trên Cloudflare Worker!)
+FEATURE_CATALOG_BOT: Dict[str, Dict[str, Any]] = {
+    "spam":      {"label": "💬 Spam Tin Nhắn",         "default_pct": 35, "aliases": ["spam", "sp"]},
+    "voice":     {"label": "🎙️ Treo Voice 24/7",       "default_pct": 30, "aliases": ["voice", "treo", "treovoice", "room"]},
+    "music":     {"label": "🎵 Xả Nhạc Voice",         "default_pct": 30, "aliases": ["music", "nhac", "xanhac"]},
+    "live_mic":  {"label": "🎤 Live Mic 1000dB & Vang", "default_pct": 35, "aliases": ["mic", "livemic", "live_mic", "noimic"]},
+    "fake_game": {"label": "🎮 Fake Game Presence",    "default_pct": 25, "aliases": ["game", "fakegame", "fake_game"]},
+    "bot_nuke":  {"label": "🤖 Bot Nuke Server",       "default_pct": 40, "aliases": ["botnuke", "bot_nuke", "bnuke"]},
+    "user_nuke": {"label": "🔥 User Nuke Server",      "default_pct": 40, "aliases": ["usernuke", "user_nuke", "unuke"]},
+}
+FEATURE_ALIAS_TO_ID: Dict[str, str] = {}
+for _fid, _fmeta in FEATURE_CATALOG_BOT.items():
+    FEATURE_ALIAS_TO_ID[_fid] = _fid
+    for _al in _fmeta["aliases"]:
+        FEATURE_ALIAS_TO_ID[_al] = _fid
+
+
+def parse_features_tokens(tokens: List[str]) -> Tuple[Optional[List[str]], List[str]]:
+    """
+    Phân tích danh sách chức năng từ các tham số lệnh (VD: ['spam'], ['voice,music'], ['mic', 'game']).
+    Trả về (allowed_features_or_none_if_invalid, unknown_tokens).
+    Nếu không truyền tham số hoặc truyền 'full'/'all' -> trả về (['all'], []).
+    """
+    if not tokens:
+        return (["all"], [])
+    raw_items: List[str] = []
+    for t in tokens:
+        for part in re.split(r"[,+/|]+", t.strip().lower()):
+            if part:
+                raw_items.append(part)
+    if not raw_items:
+        return (["all"], [])
+    if any(x in ("all", "full", "fullall", "tatca", "*") for x in raw_items):
+        return (["all"], [])
+    resolved: List[str] = []
+    unknown: List[str] = []
+    for item in raw_items:
+        fid = FEATURE_ALIAS_TO_ID.get(item)
+        if fid:
+            if fid not in resolved:
+                resolved.append(fid)
+        else:
+            unknown.append(item)
+    if unknown:
+        return (None, unknown)
+    if len(resolved) >= len(FEATURE_CATALOG_BOT):
+        return (["all"], [])
+    return (resolved, [])
+
+
+def format_features_label_bot(allowed_features: Optional[List[str]]) -> str:
+    if not allowed_features or "all" in allowed_features:
+        return "🌟 Full Tất Cả Chức Năng"
+    return ", ".join(FEATURE_CATALOG_BOT.get(f, {}).get("label", f) for f in allowed_features)
+
 
 # ==============================================================================
 # HÀM TIỆN ÍCH HIỂN THỊ & ĐỊNH DẠNG
@@ -582,9 +637,12 @@ class SellDatabase:
             "admins": [SUPER_ADMIN_ID],
             "sellers": {},  # user_id -> {"added_by": str, "added_at": float}
             "prices": {
-                "hour": 5000,     # Giá mặc định 1 Giờ (Admin chỉnh tùy ý bằng lệnh setgia)
-                "month": 100000,  # Giá mặc định 1 Tháng
-                "year": 500000,   # Giá mặc định 1 Năm
+                "hour": 5000,     # Giá mặc định 1 Giờ (Full chức năng — Admin chỉnh tùy ý bằng lệnh setgia)
+                "month": 100000,  # Giá mặc định 1 Tháng (Full chức năng)
+                "year": 500000,   # Giá mặc định 1 Năm (Full chức năng)
+            },
+            "feature_price_pct": {
+                k: v["default_pct"] for k, v in FEATURE_CATALOG_BOT.items()
             },
             "custom_packages": {},  # VD: {"3h": 12000, "6thang": 450000}
             "max_devices": 1,
@@ -608,7 +666,7 @@ class SellDatabase:
             loaded = json.loads(self.path.read_text(encoding="utf-8"))
             if isinstance(loaded, dict):
                 for k, v in loaded.items():
-                    if k in ("prices", "bank") and isinstance(v, dict):
+                    if k in ("prices", "bank", "feature_price_pct") and isinstance(v, dict):
                         self.data[k].update(v)
                     else:
                         self.data[k] = v
@@ -638,18 +696,35 @@ class SellDatabase:
     def is_seller(self, user_id: str) -> bool:
         return str(user_id) in self.data.get("sellers", {})
 
-    def calculate_price(self, spec: Dict[str, Any], user_id: str) -> Tuple[int, int, int]:
-        """Trả về (base_price, discount_percent, final_price)."""
+    def calculate_price(
+        self,
+        spec: Dict[str, Any],
+        user_id: str,
+        allowed_features: Optional[List[str]] = None,
+    ) -> Tuple[int, int, int]:
+        """Trả về (base_price, discount_percent, final_price), tự tính theo chức năng lẻ nếu thuê lẻ."""
         canonical = spec["canonical"]
         custom = self.data.get("custom_packages", {}).get(canonical)
         if custom is not None and int(custom) > 0:
-            base_price = int(custom)
+            full_price = int(custom)
         else:
             unit_price = int(self.data["prices"].get(spec["unit"], 0))
-            base_price = unit_price * int(spec["count"])
+            full_price = unit_price * int(spec["count"])
 
-        if base_price <= 0:
+        if full_price <= 0:
             return (0, 0, 0)
+
+        af = allowed_features or ["all"]
+        if "all" in af:
+            base_price = full_price
+        else:
+            pct_map = self.data.get("feature_price_pct", {})
+            total_pct = sum(
+                int(pct_map.get(fid, FEATURE_CATALOG_BOT.get(fid, {}).get("default_pct", 35)))
+                for fid in af
+            )
+            capped_pct = max(5, min(100, total_pct))
+            base_price = max(1000, int(round(full_price * capped_pct / 100.0)))
 
         if self.is_seller(user_id):
             disc = SELLER_DISCOUNT_PERCENT
@@ -799,8 +874,9 @@ class CloudflareKeyIssuer:
         note: str,
         max_devices: int = 1,
         prefix: str = "QT",
+        allowed_features: Optional[List[str]] = None,
     ) -> Tuple[bool, str]:
-        """Tạo License Key thực tế trên Cloudflare Worker (bắt đầu tính giờ khi kích hoạt lần đầu)."""
+        """Tạo License Key thực tế trên Cloudflare Worker (hỗ trợ cả Key Full & Key thuê lẻ theo chức năng)."""
         async with self._lock:
             for attempt in range(2):
                 if not self._cookie_sid or not self._csrf_token or time.time() >= (self._session_exp - 60):
@@ -817,6 +893,7 @@ class CloudflareKeyIssuer:
                     "prefix": (prefix or "QT")[:6],
                     "email": note[:110],
                     "start_on_activate": True,
+                    "allowed_features": allowed_features or ["all"],
                 }
                 try:
                     async with http.post(
@@ -1215,7 +1292,9 @@ class AutoSellUserBot:
         buyer_name = order.get("username", buyer_id)
         dur_label = order["duration_label"]
 
-        note = f"AutoSell #{order_code} | Discord {buyer_name} ({buyer_id})"
+        allowed_features = order.get("allowed_features") or ["all"]
+        feat_label = order.get("features_label") or format_features_label_bot(allowed_features)
+        note = f"AutoSell #{order_code} | {feat_label} | Discord {buyer_name} ({buyer_id})"
         ok, key_or_err = await self.issuer.create_license_key(
             self.http,
             days=int(order["days"]),
@@ -1223,6 +1302,7 @@ class AutoSellUserBot:
             note=note,
             max_devices=int(self.db.data.get("max_devices", 1)),
             prefix=str(self.db.data.get("key_prefix", "QT")),
+            allowed_features=allowed_features,
         )
 
         if not ok:
@@ -1252,11 +1332,12 @@ class AutoSellUserBot:
             f"🎉 **THANH TOÁN THÀNH CÔNG — ĐƠN HÀNG `#{order_code}`**\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
             f"📦 **Gói thời hạn:** `{dur_label}`\n"
+            f"🧩 **Chức năng mở khóa:** `{feat_label}`\n"
             f"💰 **Số tiền đã nhận:** `{format_vnd(order.get('paid_amount', order['final_amount']))}`\n"
             f"🔑 **LICENSE KEY CỦA BẠN:**\n"
             f"```\n{license_key}\n```\n"
             f"📲 **Kích hoạt bằng Mã QR:** Mở App chọn **Quét Cam QR** hoặc **Chọn Ảnh QR** từ hình QR đính kèm bên dưới để vào App ngay không cần gõ!\n"
-            f"📱 **Lưu ý:** Thời gian của Key chỉ bắt đầu đếm ngược từ lúc bạn kích hoạt vào App lần đầu!\n"
+            f"📱 **Lưu ý:** Thời gian của Key chỉ bắt đầu đếm ngược từ lúc bạn kích hoạt vào App lần đầu! Muốn mở khóa thêm chức năng lẻ sau này có thể nhắn ngay mục Support trong App!\n"
             f"Cảm ơn bạn đã ủng hộ **Quoc Thang Studio** ❤️"
         )
 
@@ -1352,6 +1433,8 @@ class AutoSellUserBot:
         # Nhóm lệnh Quản Trị Viên (ID 1242677443366748224)
         elif cmd in ("setgia", "chinhgia"):
             await self._cmd_admin_setgia(channel_id, message_id, guild_id, author_id, args)
+        elif cmd in ("setgiale", "giale", "setchucnang"):
+            await self._cmd_admin_setgiale(channel_id, message_id, guild_id, author_id, args)
         elif cmd in ("setgoi", "themgoi"):
             await self._cmd_admin_setgoi(channel_id, message_id, guild_id, author_id, args)
         elif cmd in ("xoagoi", "delgoi"):
@@ -1400,10 +1483,10 @@ class AutoSellUserBot:
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
             f"📌 **Lệnh mua & tra cứu** *(Ở Server tag Bot, ở IB riêng nhắn thẳng không cần tag)*:\n"
             f"• `{p}gia` — Xem bảng giá Key theo **Giờ / Tháng / Năm**\n"
-            f"• `{p}mua <thời_hạn>` — Tạo đơn mua Key kèm mã **QR chuyển khoản tự động**\n"
-            f"  ↳ Ví dụ theo **Giờ**: `{p}mua 1h`, `{p}mua 3h`, `{p}mua 12h`, `{p}mua 24h`\n"
-            f"  ↳ Ví dụ theo **Tháng**: `{p}mua 1thang`, `{p}mua 3thang`, `{p}mua 6thang`\n"
-            f"  ↳ Ví dụ theo **Năm**: `{p}mua 1nam`, `{p}mua 2nam`\n"
+            f"• `{p}mua <thời_hạn> [chức_năng]` — Tạo đơn mua Key Full hoặc **thuê lẻ từng chức năng** kèm **QR chuyển khoản tự động**\n"
+            f"  ↳ Mua **Full chức năng**: `{p}mua 3h`, `{p}mua 1thang`, `{p}mua 1nam`\n"
+            f"  ↳ Thuê **Chức năng lẻ** *(chỉ dùng đúng chức năng đã thuê)*: `{p}mua 1thang spam`, `{p}mua 3h voice,music`, `{p}mua 1thang mic,game`\n"
+            f"  ↳ Mã chức năng lẻ: `spam`, `voice`, `music`, `mic`, `game`, `botnuke`, `usernuke` (hoặc `full`)\n"
             f"• `{p}kiemtra` — Kiểm tra thanh toán & nhận Key ngay\n"
             f"• `{p}laykey` — Nhận lại danh sách Key đã mua qua hộp thư riêng (DM)\n"
             f"• `{p}huy <mã_đơn>` — Hủy đơn đang chờ\n"
@@ -1413,6 +1496,7 @@ class AutoSellUserBot:
             text += (
                 f"\n\n👑 **Lệnh Admin (`{SUPER_ADMIN_ID}`):**\n"
                 f"• `{p}setgia gio <tiền>` | `{p}setgia thang <tiền>` | `{p}setgia nam <tiền>`\n"
+                f"• `{p}setgiale <chức_năng> <phần_trăm>` *(VD: `setgiale spam 35`, `setgiale mic 30`)*\n"
                 f"• `{p}setgoi <gói> <tiền>` | `{p}xoagoi <gói>` *(VD: `setgoi 3h 12k`)*\n"
                 f"• `{p}setseller <@user/ID>` | `{p}unseller <@user/ID>` | `{p}listseller`\n"
                 f"• `{p}setbank <MÃ_NH> <SỐ_TK> <CHỦ_TK>` | `{p}setmaxdev <số_máy>`\n"
@@ -1455,13 +1539,23 @@ class AutoSellUserBot:
             for k, v in sorted(custom_pkgs.items()):
                 lines.append(fmt_line(f"Gói `{k}`", int(v)))
 
+        pct_map = self.db.data.get("feature_price_pct") or {}
+        lines.append("\n🧩 **Thuê Key Lẻ Theo Chức Năng** *(tính % theo giá gói Full, mua nhiều chức năng cộng dồn tối đa 100%)*:")
+        for fid, meta in FEATURE_CATALOG_BOT.items():
+            pct = int(pct_map.get(fid, meta["default_pct"]))
+            ex_m = max(1000, int(round(p_month * pct / 100.0))) if p_month > 0 else 0
+            if is_sel and ex_m > 0:
+                ex_m = max(1000, int(round(ex_m * (100 - SELLER_DISCOUNT_PERCENT) / 100.0)))
+            ex_txt = f" *(VD 1 tháng: `{format_vnd(ex_m)}`)*" if ex_m > 0 else ""
+            lines.append(f"• `{fid}` ({meta['label']}): **{pct}%** giá Full{ex_txt}")
+
         if is_sel:
-            lines.append("\n🌟 **Trạng thái của bạn:** `SELLER CHÍNH THỨC` *(Đã tự động giảm 30% mọi đơn!)*")
+            lines.append("\n🌟 **Trạng thái của bạn:** `SELLER CHÍNH THỨC` *(Đã tự động giảm 30% mọi đơn kể cả Key lẻ!)*")
         else:
             lines.append("\n💡 *Key chỉ bắt đầu tính thời gian khi bạn kích hoạt vào App lần đầu!*")
 
         prefix_ex = f"<@{self.bot_user_id}> mua 1thang" if guild_id else "mua 1thang"
-        lines.append(f"👉 Cú pháp mua ngay: `{prefix_ex}`")
+        lines.append(f"👉 Mua Full: `{prefix_ex}` | Thuê lẻ: `{prefix_ex} spam` hoặc `{prefix_ex} voice,music`")
 
         await self.send_message(
             channel_id,
@@ -1485,16 +1579,20 @@ class AutoSellUserBot:
             await self.send_message(
                 channel_id,
                 (
-                    f"⚠️ Vui lòng nhập thời hạn Key muốn mua (**Giờ / Tháng / Năm**).\n"
-                    f"Ví dụ: `{ex}mua 3h` | `{ex}mua 1thang` | `{ex}mua 1nam`"
+                    f"⚠️ Vui lòng nhập thời hạn Key muốn mua (**Giờ / Tháng / Năm**) và tùy chọn chức năng lẻ.\n"
+                    f"• Mua Full: `{ex}mua 3h` | `{ex}mua 1thang` | `{ex}mua 1nam`\n"
+                    f"• Thuê lẻ chức năng: `{ex}mua 1thang spam` | `{ex}mua 3h voice,music` | `{ex}mua 1thang mic,game`"
                 ),
                 reply_to_message_id=message_id,
                 reply_guild_id=guild_id,
             )
             return
 
-        joined_arg = "".join(args)
-        spec = parse_duration_spec(joined_arg)
+        spec = parse_duration_spec(args[0])
+        feat_tokens: List[str] = args[1:]
+        if not spec and len(args) >= 2:
+            spec = parse_duration_spec(args[0] + args[1])
+            feat_tokens = args[2:]
         if not spec:
             await self.send_message(
                 channel_id,
@@ -1503,6 +1601,22 @@ class AutoSellUserBot:
                 reply_guild_id=guild_id,
             )
             return
+
+        allowed_features, unknown_feats = parse_features_tokens(feat_tokens)
+        if allowed_features is None:
+            valid_codes = ", ".join(f"`{k}`" for k in FEATURE_CATALOG_BOT.keys())
+            await self.send_message(
+                channel_id,
+                (
+                    f"❌ Không nhận diện được chức năng: `{', '.join(unknown_feats)}`.\n"
+                    f"👉 Mã chức năng hợp lệ: {valid_codes}, hoặc `full` để mua tất cả."
+                ),
+                reply_to_message_id=message_id,
+                reply_guild_id=guild_id,
+            )
+            return
+
+        features_label = format_features_label_bot(allowed_features)
 
         bank = self.db.data.get("bank", {})
         bank_code = str(bank.get("bank_code") or "").strip()
@@ -1517,7 +1631,7 @@ class AutoSellUserBot:
             )
             return
 
-        base_price, disc_pct, final_price = self.db.calculate_price(spec, author_id)
+        base_price, disc_pct, final_price = self.db.calculate_price(spec, author_id, allowed_features=allowed_features)
         if final_price <= 0:
             await self.send_message(
                 channel_id,
@@ -1559,6 +1673,8 @@ class AutoSellUserBot:
             "days": spec["days"],
             "hours": spec["hours"],
             "duration_label": spec["label"],
+            "allowed_features": allowed_features,
+            "features_label": features_label,
             "base_amount": base_price,
             "discount_percent": disc_pct,
             "final_amount": final_price,
@@ -1602,6 +1718,7 @@ class AutoSellUserBot:
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
             f"👤 **Người mua:** <@{author_id}>\n"
             f"📦 **Gói Key:** `{spec['label']}`\n"
+            f"🧩 **Chức năng:** `{features_label}`\n"
             f"🏦 **Ngân hàng:** `{normalize_bank_code(bank_code)}`\n"
             f"💳 **Số tài khoản:** `{account_no}`\n"
             f"🏷️ **Chủ tài khoản:** `{account_name.upper()}`\n"
@@ -1891,6 +2008,56 @@ class AutoSellUserBot:
             reply_guild_id=guild_id,
         )
 
+    async def _cmd_admin_setgiale(
+        self,
+        channel_id: str,
+        message_id: str,
+        guild_id: Optional[str],
+        author_id: str,
+        args: List[str],
+    ) -> None:
+        if not await self._require_admin(channel_id, message_id, guild_id, author_id):
+            return
+        if len(args) < 2:
+            codes = ", ".join(f"`{k}`" for k in FEATURE_CATALOG_BOT.keys())
+            await self.send_message(
+                channel_id,
+                f"⚠️ Cú pháp: `setgiale <chức_năng> <phần_trăm 5..100>`\nVí dụ: `setgiale spam 35`, `setgiale mic 30`\nChức năng: {codes}",
+                reply_to_message_id=message_id,
+                reply_guild_id=guild_id,
+            )
+            return
+
+        fid = FEATURE_ALIAS_TO_ID.get(args[0].strip().lower())
+        if not fid:
+            await self.send_message(
+                channel_id,
+                f"❌ Không tìm thấy chức năng `{args[0]}`.",
+                reply_to_message_id=message_id,
+                reply_guild_id=guild_id,
+            )
+            return
+        raw_pct = args[1].strip().rstrip("%")
+        if not raw_pct.isdigit() or not (5 <= int(raw_pct) <= 100):
+            await self.send_message(
+                channel_id,
+                "❌ Phần trăm giá phải là số nguyên từ `5` đến `100` (VD: `35`).",
+                reply_to_message_id=message_id,
+                reply_guild_id=guild_id,
+            )
+            return
+
+        pct = int(raw_pct)
+        self.db.data.setdefault("feature_price_pct", {})[fid] = pct
+        await self.db.save()
+        lbl = FEATURE_CATALOG_BOT[fid]["label"]
+        await self.send_message(
+            channel_id,
+            f"✅ Đã đặt tỷ lệ giá thuê lẻ cho **{lbl}** (`{fid}`): **`{pct}%`** giá gói Full *(Seller vẫn được giảm thêm -30%)*!",
+            reply_to_message_id=message_id,
+            reply_guild_id=guild_id,
+        )
+
     async def _cmd_admin_setgoi(
         self,
         channel_id: str,
@@ -2125,26 +2292,47 @@ class AutoSellUserBot:
             return
 
         spec = parse_duration_spec(args[0])
+        rest_args = args[1:]
+        if not spec and len(args) >= 2:
+            spec = parse_duration_spec(args[0] + args[1])
+            rest_args = args[2:]
         if not spec:
             await self.send_message(
                 channel_id,
-                "❌ Thời hạn không hợp lệ (VD: `3h`, `1thang`, `1nam`).",
+                "❌ Thời hạn không hợp lệ (VD: `taokey 3h`, `taokey 1thang spam @khach`).",
                 reply_to_message_id=message_id,
                 reply_guild_id=guild_id,
             )
             return
 
-        recipient_id = extract_discord_user_id(" ".join(args[1:])) if len(args) > 1 else author_id
-        if not recipient_id:
-            recipient_id = author_id
+        recipient_id = author_id
+        feat_tokens_admin: List[str] = []
+        for tok in rest_args:
+            uid = extract_discord_user_id(tok)
+            if uid and recipient_id == author_id:
+                recipient_id = uid
+            else:
+                feat_tokens_admin.append(tok)
+
+        allowed_features, unknown_f = parse_features_tokens(feat_tokens_admin)
+        if allowed_features is None:
+            await self.send_message(
+                channel_id,
+                f"❌ Chức năng không hợp lệ: `{', '.join(unknown_f)}`.",
+                reply_to_message_id=message_id,
+                reply_guild_id=guild_id,
+            )
+            return
+        feat_lbl = format_features_label_bot(allowed_features)
 
         ok, key_or_err = await self.issuer.create_license_key(
             self.http,
             days=spec["days"],
             hours=spec["hours"],
-            note=f"AdminCreate by {author_id} -> {recipient_id}",
+            note=f"AdminCreate ({feat_lbl}) by {author_id} -> {recipient_id}",
             max_devices=int(self.db.data.get("max_devices", 1)),
             prefix=str(self.db.data.get("key_prefix", "QT")),
+            allowed_features=allowed_features,
         )
         if not ok:
             await self.send_message(
@@ -2157,6 +2345,7 @@ class AutoSellUserBot:
 
         dm_msg = (
             f"🎁 **BẠN NHẬN ĐƯỢC LICENSE KEY APP ({spec['label']})**\n"
+            f"🧩 **Chức năng mở khóa:** `{feat_lbl}`\n"
             f"```\n{key_or_err}\n```\n"
             f"📲 *Mở App chọn **Quét Cam QR** hoặc **Chọn Ảnh QR** từ hình QR đính kèm bên dưới để kích hoạt nhanh!*\n"
             f"*(Thời gian bắt đầu tính khi kích hoạt lần đầu trong App)*"

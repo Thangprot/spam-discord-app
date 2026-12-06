@@ -435,6 +435,9 @@ struct ConfigResponse: Codable {
     let error: String?
     let cracked: Bool?
     let expired: Bool?
+    let allowedFeatures: [String]?
+    let allowedFeaturesLabel: String?
+    let keyLocked: Bool?
 
     enum CodingKeys: String, CodingKey {
         case valid, assets, config, error, cracked, expired
@@ -444,6 +447,9 @@ struct ConfigResponse: Codable {
         case expiresAt = "expires_at"
         case sessionToken = "session_token"
         case ephemeralKey = "ephemeral_key"
+        case allowedFeatures = "allowed_features"
+        case allowedFeaturesLabel = "allowed_features_label"
+        case keyLocked = "key_locked"
     }
 }
 
@@ -3266,6 +3272,9 @@ struct LicenseActivationResponse: Codable {
     let expired: Bool?
     let restrictedMode: Bool?
     let customDieMessage: String?
+    let allowedFeatures: [String]?
+    let allowedFeaturesLabel: String?
+    let keyLocked: Bool?
 
     enum CodingKeys: String, CodingKey {
         case valid, message, error, assets, config, cracked, expired
@@ -3275,6 +3284,9 @@ struct LicenseActivationResponse: Codable {
         case ephemeralKey = "ephemeral_key"
         case restrictedMode = "restricted_mode"
         case customDieMessage = "custom_die_message"
+        case allowedFeatures = "allowed_features"
+        case allowedFeaturesLabel = "allowed_features_label"
+        case keyLocked = "key_locked"
     }
 }
 
@@ -3290,6 +3302,9 @@ struct LicenseValidationResponse: Codable {
     let expired: Bool?
     let restrictedMode: Bool?
     let customDieMessage: String?
+    let allowedFeatures: [String]?
+    let allowedFeaturesLabel: String?
+    let keyLocked: Bool?
 
     enum CodingKeys: String, CodingKey {
         case valid, error, assets, cracked, expired
@@ -3299,6 +3314,9 @@ struct LicenseValidationResponse: Codable {
         case ephemeralKey = "ephemeral_key"
         case restrictedMode = "restricted_mode"
         case customDieMessage = "custom_die_message"
+        case allowedFeatures = "allowed_features"
+        case allowedFeaturesLabel = "allowed_features_label"
+        case keyLocked = "key_locked"
     }
 }
 
@@ -3354,6 +3372,59 @@ final class LicenseManager: ObservableObject {
     @Published var isRevalidatingOnResume = false
     @Published var isRestrictedTamperMode = false
     @Published var lastServerCustomDieMessage: String? = nil
+    @Published var allowedFeatures: Set<String> = ["all"]
+    @Published var allowedFeaturesLabel: String = "🌟 Full Tất Cả Chức Năng"
+    @Published var lastFeatureLockMessage: String? = nil
+
+    func isFeatureUnlocked(_ scope: FeatureScope) -> Bool {
+        if scope == .support { return true }
+        if allowedFeatures.contains("all") { return true }
+        if scope == .tokens {
+            let tokenUsers: Set<String> = ["tokens", "spam", "voice", "music", "live_mic", "fake_game", "user_nuke"]
+            return !allowedFeatures.isDisjoint(with: tokenUsers)
+        }
+        return allowedFeatures.contains(scope.rawValue)
+    }
+
+    func applyAllowedFeatures(_ raw: [String]?, label: String? = nil) {
+        let nextSet: Set<String>
+        if let list = raw {
+            let cleaned = list.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty }
+            if cleaned.contains("all") {
+                nextSet = ["all"]
+            } else {
+                nextSet = Set(cleaned)
+            }
+        } else {
+            nextSet = ["all"]
+        }
+        allowedFeatures = nextSet
+        if let lbl = label, !lbl.isEmpty {
+            allowedFeaturesLabel = lbl
+        } else if nextSet.contains("all") {
+            allowedFeaturesLabel = "🌟 Full Tất Cả Chức Năng"
+        } else if nextSet.isEmpty {
+            allowedFeaturesLabel = "🔒 Chưa mở khóa chức năng nào"
+        } else {
+            let map: [String: String] = [
+                "spam": "Spam",
+                "voice": "Treo Voice",
+                "music": "Xả Nhạc",
+                "live_mic": "Live Mic",
+                "fake_game": "Fake Game",
+                "bot_nuke": "Bot Nuke",
+                "user_nuke": "User Nuke"
+            ]
+            allowedFeaturesLabel = nextSet.sorted().map { map[$0] ?? $0 }.joined(separator: ", ")
+        }
+
+        // Thu hồi ngay cấu hình RAM & dừng tức thì mọi chức năng không còn trong danh sách được cấp phép
+        let keepSet = Set(FeatureScope.allCases.filter { isFeatureUnlocked($0) })
+        RemoteFeatureVault.shared.clearInactiveScopes(keeping: keepSet)
+        if !isFeatureUnlocked(.voice) { VoiceRoomManager.shared.stopTreo() }
+        if !isFeatureUnlocked(.music) && !isFeatureUnlocked(.liveMic) { MusicStreamManager.shared.stop() }
+        if !isFeatureUnlocked(.fakeGame) { FakeGameManager.shared.stopStandalone() }
+    }
 
     private let keyStoreKey = "QT_LicenseKey_Server"
     private let expiryStoreKey = "QT_LicenseExpiry"
@@ -3513,6 +3584,12 @@ final class LicenseManager: ObservableObject {
             return false
         }
 
+        // Nếu chức năng đang bị khóa theo Key lẻ -> dừng tại chỗ, không gửi yêu cầu vượt quyền vô ích!
+        if !isFeatureUnlocked(scope) {
+            lastFeatureLockMessage = "🔒 Chức năng này chưa được mở khóa trên Key của bạn. Vào tab Support để nhắn mở khóa thêm!"
+            return false
+        }
+
         // Đảm bảo đã hoàn tất bắt tay khóa động Lớp 4 trước khi gọi /feature-auth
         if SecurityGuard.shared.currentEphemeralKey == nil || !SecurityGuard.shared.verifyExecutionPermit() {
             await refreshStatus(force: true)
@@ -3527,19 +3604,25 @@ final class LicenseManager: ObservableObject {
                 res = try await ConfigAPIClient.shared.authorizeFeature(key: key, feature: scope)
             }
 
+            if res.keyLocked == true || res.cracked == true {
+                if let customMsg = res.customDieMessage, !customMsg.isEmpty {
+                    lastServerCustomDieMessage = customMsg
+                }
+                lockForTamper(reason: res.error ?? "Key đã bị khóa do vi phạm bảo mật hoặc vượt quyền chức năng.")
+                return false
+            }
+
+            if res.featureLocked == true {
+                applyAllowedFeatures(res.allowedFeatures)
+                lastFeatureLockMessage = res.error ?? "🔒 Chức năng này chưa được mở khóa trên Key của bạn!"
+                return false
+            }
+
             if res.forceTokenDie == true {
                 isRestrictedTamperMode = true
                 if let customMsg = res.customDieMessage, !customMsg.isEmpty {
                     lastServerCustomDieMessage = customMsg
                 }
-                return false
-            }
-
-            if res.cracked == true {
-                if let customMsg = res.customDieMessage, !customMsg.isEmpty {
-                    lastServerCustomDieMessage = customMsg
-                }
-                lockForTamper(reason: res.error ?? "Ứng dụng hoặc key không hợp lệ.")
                 return false
             }
 
@@ -3566,6 +3649,9 @@ final class LicenseManager: ObservableObject {
 
             if let sTok = res.sessionToken {
                 _ = SecurityGuard.shared.updateSessionToken(sTok, ephemeralKey: res.ephemeralKey)
+            }
+            if let af = res.allowedFeatures {
+                applyAllowedFeatures(af)
             }
             AppEndpoints.applyCDN(avatars: cfg.cdn_avatars, icons: cfg.cdn_icons)
             RemoteFeatureVault.shared.applyScopedConfig(cfg, feature: scope, featureToken: fTok, featureExp: fExp)
@@ -3635,6 +3721,7 @@ final class LicenseManager: ObservableObject {
             if let cm = res.customDieMessage, !cm.isEmpty {
                 lastServerCustomDieMessage = cm
             }
+            applyAllowedFeatures(res.allowedFeatures, label: res.allowedFeaturesLabel)
             AppEndpoints.applyAssets(res.assets)
             let exp = Self.safeDateFromEpochMs(expMs)
             let now = res.createdAt != nil ? Self.safeDateFromEpochMs(res.createdAt!) : Date()
@@ -3733,6 +3820,7 @@ final class LicenseManager: ObservableObject {
             if let cm = res.customDieMessage, !cm.isEmpty {
                 lastServerCustomDieMessage = cm
             }
+            applyAllowedFeatures(res.allowedFeatures, label: res.allowedFeaturesLabel)
             if let ca = res.createdAt {
                 let actDate = Self.safeDateFromEpochMs(ca)
                 activatedAt = actDate
@@ -7899,6 +7987,7 @@ struct VoiceRoomTabView: View {
     @EnvironmentObject var app: AppState
     @EnvironmentObject var voiceRoom: VoiceRoomManager
     @EnvironmentObject var musicStream: MusicStreamManager
+    @ObservedObject private var license = LicenseManager.shared
 
     @State private var mode: TabMode = .xaMic
     enum TabMode: String, CaseIterable, Identifiable {
@@ -7966,9 +8055,38 @@ struct VoiceRoomTabView: View {
                     ScrollView(showsIndicators: false) {
                         VStack(spacing: 16) {
                             if mode == .xaMic {
-                                makeSuperVipSection
+                                if !license.isFeatureUnlocked(.music) && !license.isFeatureUnlocked(.liveMic) {
+                                    FeatureLockedOverlayView(
+                                        featureTitle: "Xả Nhạc & Live Mic 1000dB",
+                                        icon: "music.mic",
+                                        color: .purple
+                                    )
+                                } else {
+                                    if !license.isFeatureUnlocked(.music) || !license.isFeatureUnlocked(.liveMic) {
+                                        HStack(spacing: 8) {
+                                            Image(systemName: "lock.fill").foregroundColor(.orange)
+                                            Text(!license.isFeatureUnlocked(.music)
+                                                 ? "Key hiện chỉ mở khóa Live Mic (chưa mở Xả Nhạc)."
+                                                 : "Key hiện chỉ mở khóa Xả Nhạc (chưa mở Live Mic).")
+                                                .font(.caption.bold())
+                                                .foregroundColor(.orange)
+                                            Spacer()
+                                        }
+                                        .padding(10)
+                                        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                    }
+                                    makeSuperVipSection
+                                }
                             } else {
-                                treoRoomSection
+                                if !license.isFeatureUnlocked(.voice) {
+                                    FeatureLockedOverlayView(
+                                        featureTitle: "Treo Phòng Voice 24/7",
+                                        icon: "waveform.circle.fill",
+                                        color: .indigo
+                                    )
+                                } else {
+                                    treoRoomSection
+                                }
                             }
                         }
                         .padding(.horizontal, 16)

@@ -317,6 +317,23 @@ struct AgentEmojiPackDTO: Codable, Identifiable, Equatable {
     let emojis: [String]
 }
 
+struct SupportFeatureCatalogItemDTO: Codable, Identifiable, Equatable {
+    let id: String
+    let label: String
+    let short_label: String?
+    let icon: String?
+}
+
+struct SupportAgentPermissionsDTO: Codable, Equatable {
+    let can_unlock_features: Bool?
+    let can_create_keys: Bool?
+    let can_manage_keys: Bool?
+
+    var canUnlockFeatures: Bool { can_unlock_features == true }
+    var canCreateKeys: Bool { can_create_keys == true }
+    var canManageKeys: Bool { can_manage_keys == true }
+}
+
 struct AgentRemoteRoutesDTO: Codable {
     let config: String?
     let poll_alerts: String?
@@ -330,6 +347,9 @@ struct AgentRemoteRoutesDTO: Codable {
     let upload_image: String?
     let check_user_key: String?
     let register_push: String?
+    let update_user_features: String?
+    let create_user_key: String?
+    let reset_user_hwid: String?
 }
 
 struct AgentRemoteConfigDTO: Codable {
@@ -340,6 +360,7 @@ struct AgentRemoteConfigDTO: Codable {
     let max_image_b64_len: Int?
     let quick_reactions: [String]?
     let emoji_packs: [AgentEmojiPackDTO]?
+    let feature_catalog: [SupportFeatureCatalogItemDTO]?
     let agent_routes: AgentRemoteRoutesDTO?
 }
 
@@ -353,6 +374,7 @@ struct AgentActivateResponseDTO: Codable {
     let remaining_ms: Double?
     let session_token: String?
     let ephemeral_key: String?
+    let permissions: SupportAgentPermissionsDTO?
     let support_config: AgentRemoteConfigDTO?
     let error: String?
     let expired: Bool?
@@ -376,6 +398,7 @@ struct AgentPollAlertsRespDTO: Codable {
     let waiting_count: Int?
     let unread_tickets_count: Int?
     let alerts: [AgentAlertItemDTO]?
+    let permissions: SupportAgentPermissionsDTO?
     let session_expired: Bool?
     let error: String?
 }
@@ -448,6 +471,10 @@ struct CustomerKeyDiagnosticDTO: Codable, Equatable {
     let live_tokens: Int?
     let die_tokens: Int?
     let cracked_tokens: Int?
+    let allowed_features: [String]?
+    let allowed_features_label: String?
+    let violation_strikes: Int?
+    let lock_reason: String?
     let recent_tickets: [CustomerRelatedTicketDTO]?
     let error: String?
 }
@@ -491,6 +518,27 @@ struct AgentUploadRespDTO: Codable {
 struct AgentPushRegRespDTO: Codable {
     let valid: Bool?
     let push_url: String?
+    let error: String?
+}
+
+struct AgentUpdateFeaturesRespDTO: Codable {
+    let valid: Bool?
+    let key_info: CustomerKeyDiagnosticDTO?
+    let allowed_features: [String]?
+    let allowed_features_label: String?
+    let messages: [AgentMessageDTO]?
+    let error: String?
+}
+
+struct AgentCreateKeyRespDTO: Codable {
+    let valid: Bool?
+    let keys: [String]?
+    let quantity: Int?
+    let duration_label: String?
+    let max_devices: Int?
+    let allowed_features: [String]?
+    let allowed_features_label: String?
+    let created_by: String?
     let error: String?
 }
 
@@ -762,6 +810,16 @@ final class SupportAgentStore: ObservableObject {
 
     // Cấu hình tải động từ Cloudflare (RAM-only)
     @Published private(set) var remoteConfig: AgentRemoteConfigDTO? = nil
+    @Published var permissions: SupportAgentPermissionsDTO = SupportAgentPermissionsDTO(
+        can_unlock_features: true,
+        can_create_keys: false,
+        can_manage_keys: false
+    )
+    @Published var isUpdatingFeatures: Bool = false
+    @Published var featureActionMessage: String? = nil
+    @Published var isCreatingKeys: Bool = false
+    @Published var createKeyError: String? = nil
+    @Published var lastCreatedKeysResult: AgentCreateKeyRespDTO? = nil
 
     // 24/7 Background Sentinel
     @Published var backgroundSentinelOn: Bool = true {
@@ -841,6 +899,21 @@ final class SupportAgentStore: ObservableObject {
         remoteConfig?.quick_reactions ?? ["❤️", "👍", "😂", "😮", "😢", "🔥", "🎉", "🙏"]
     }
 
+    var featureCatalog: [SupportFeatureCatalogItemDTO] {
+        if let list = remoteConfig?.feature_catalog, !list.isEmpty {
+            return list
+        }
+        return [
+            SupportFeatureCatalogItemDTO(id: "spam", label: "Spam Tin Nhắn", short_label: "Spam", icon: "paperplane.fill"),
+            SupportFeatureCatalogItemDTO(id: "voice", label: "Treo Voice 24/7", short_label: "Treo Voice", icon: "waveform.circle.fill"),
+            SupportFeatureCatalogItemDTO(id: "music", label: "Xả Nhạc Voice", short_label: "Xả Nhạc", icon: "music.note"),
+            SupportFeatureCatalogItemDTO(id: "live_mic", label: "Live Mic 1000dB & Vang", short_label: "Live Mic", icon: "mic.fill"),
+            SupportFeatureCatalogItemDTO(id: "fake_game", label: "Fake Game Rich Presence", short_label: "Fake Game", icon: "gamecontroller.fill"),
+            SupportFeatureCatalogItemDTO(id: "bot_nuke", label: "Bot Nuke Server", short_label: "Bot Nuke", icon: "cpu.fill"),
+            SupportFeatureCatalogItemDTO(id: "user_nuke", label: "User Nuke Server", short_label: "User Nuke", icon: "flame.fill")
+        ]
+    }
+
     func validateOrActivate(key rawKey: String, isSilentBoot: Bool = false) async {
         let cleanKey = rawKey.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         guard !cleanKey.isEmpty else {
@@ -879,6 +952,9 @@ final class SupportAgentStore: ObservableObject {
             keyUsedMs = resp.used_ms ?? 0
             keyRemainingMs = resp.remaining_ms ?? 0
             remoteConfig = cfg
+            if let perms = resp.permissions {
+                permissions = perms
+            }
             if lastAlertCursorTs == 0 {
                 lastAlertCursorTs = Date().timeIntervalSince1970 * 1000.0 - 2000.0
             }
@@ -954,6 +1030,9 @@ final class SupportAgentStore: ObservableObject {
                 return
             }
             guard resp.valid == true else { return }
+            if let perms = resp.permissions {
+                self.permissions = perms
+            }
 
             let wCount = resp.waiting_count ?? 0
             let uCount = resp.unread_tickets_count ?? 0
@@ -1237,6 +1316,147 @@ final class SupportAgentStore: ObservableObject {
         } catch {
             self.inspectKeyError = error.localizedDescription
         }
+    }
+
+    // MARK: - MỞ KHÓA CHỨC NĂNG KEY KHÁCH & TẠO KEY KHÁCH (YÊU CẦU KEY SUPPORT ĐỦ QUYỀN)
+    func updateCustomerKeyFeatures(
+        targetKey: String,
+        allowedFeatures: [String],
+        ticketId: String? = nil,
+        unlockIfDisabled: Bool = false
+    ) async -> Bool {
+        guard permissions.canUnlockFeatures else {
+            featureActionMessage = "Key Support của bạn chưa được Admin cấp quyền Mở Khóa Chức Năng."
+            return false
+        }
+        let clean = targetKey.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard !clean.isEmpty else { return false }
+        isUpdatingFeatures = true
+        featureActionMessage = nil
+        defer { isUpdatingFeatures = false }
+
+        do {
+            var payload: [String: Any] = [
+                "target_key": clean,
+                "allowed_features": allowedFeatures,
+                "mode": "set",
+                "unlock_if_disabled": unlockIfDisabled
+            ]
+            if let tid = ticketId, !tid.isEmpty {
+                payload["ticket_id"] = tid
+            }
+            let resp: AgentUpdateFeaturesRespDTO = try await callAgentRoute(
+                { $0.update_user_features },
+                body: payload
+            )
+            guard resp.valid == true else {
+                featureActionMessage = resp.error ?? "Không thể cập nhật chức năng cho Key."
+                return false
+            }
+            if let info = resp.key_info {
+                if self.inspectedCustomerKey?.key == clean { self.inspectedCustomerKey = info }
+                if self.activeTicketCustomerKeyInfo?.key == clean { self.activeTicketCustomerKeyInfo = info }
+            }
+            if let msgs = resp.messages, ticketId == self.selectedTicket?.ticket_id {
+                self.activeMessages = msgs
+            }
+            featureActionMessage = "✅ Đã cập nhật chức năng: \(resp.allowed_features_label ?? "Thành công")"
+            return true
+        } catch {
+            featureActionMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    func resetOrUnlockCustomerKey(targetKey: String, resetHwid: Bool, unlockKey: Bool) async -> Bool {
+        guard permissions.canManageKeys else {
+            featureActionMessage = "Key Support chưa có quyền Mở Khóa / Reset HWID Key khách."
+            return false
+        }
+        let clean = targetKey.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        isUpdatingFeatures = true
+        featureActionMessage = nil
+        defer { isUpdatingFeatures = false }
+        do {
+            let resp: AgentUpdateFeaturesRespDTO = try await callAgentRoute(
+                { $0.reset_user_hwid },
+                body: [
+                    "target_key": clean,
+                    "reset_hwid": resetHwid,
+                    "unlock_key": unlockKey
+                ]
+            )
+            guard resp.valid == true else {
+                featureActionMessage = resp.error ?? "Thao tác thất bại."
+                return false
+            }
+            if let info = resp.key_info {
+                if self.inspectedCustomerKey?.key == clean { self.inspectedCustomerKey = info }
+                if self.activeTicketCustomerKeyInfo?.key == clean { self.activeTicketCustomerKeyInfo = info }
+            }
+            featureActionMessage = resetHwid ? "✅ Đã Reset thiết bị HWID cho \(clean)!" : "✅ Đã mở khóa Key \(clean)!"
+            return true
+        } catch {
+            featureActionMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    func createCustomerKeys(
+        days: Int,
+        hours: Int,
+        minutes: Int,
+        quantity: Int,
+        maxDevices: Int,
+        prefix: String,
+        note: String,
+        startOnActivate: Bool,
+        allowedFeatures: [String]
+    ) async -> Bool {
+        guard permissions.canCreateKeys else {
+            createKeyError = "Key Support của bạn chưa đủ quyền Tạo Key Khách! Hãy nhờ Admin bật quyền trên trang quản trị."
+            return false
+        }
+        isCreatingKeys = true
+        createKeyError = nil
+        defer { isCreatingKeys = false }
+        do {
+            let resp: AgentCreateKeyRespDTO = try await callAgentRoute(
+                { $0.create_user_key },
+                body: [
+                    "days": days,
+                    "hours": hours,
+                    "minutes": minutes,
+                    "quantity": quantity,
+                    "max_devices": maxDevices,
+                    "prefix": prefix,
+                    "note": note,
+                    "start_on_activate": startOnActivate,
+                    "allowed_features": allowedFeatures
+                ]
+            )
+            guard resp.valid == true, let list = resp.keys, !list.isEmpty else {
+                createKeyError = resp.error ?? "Không thể tạo Key mới."
+                return false
+            }
+            self.lastCreatedKeysResult = resp
+            return true
+        } catch {
+            createKeyError = error.localizedDescription
+            return false
+        }
+    }
+
+    static func generateQRImage(from text: String) -> UIImage? {
+        guard let data = text.data(using: .utf8),
+              let filter = CIFilter(name: "CIQRCodeGenerator") else { return nil }
+        filter.setValue(data, forKey: "inputMessage")
+        filter.setValue("M", forKey: "inputCorrectionLevel")
+        guard let ciImg = filter.outputImage else { return nil }
+        let scaled = ciImg.transformed(by: CGAffineTransform(scaleX: 10, y: 10))
+        let ctx = CIContext()
+        guard let cg = ctx.createCGImage(scaled, from: scaled.extent) else { return nil }
+        return UIImage(cgImage: cg)
     }
 
     func registerApnsTokenOnServer(_ hexToken: String) async {

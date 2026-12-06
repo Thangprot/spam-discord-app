@@ -227,8 +227,80 @@ const REMOTE_SUPPORT_CONFIG = {
     upload_image: "/support-agent/upload-image",
     check_user_key: "/support-agent/check-key",
     register_push: "/support-agent/register-push",
+    update_user_features: "/support-agent/update-user-features",
+    create_user_key: "/support-agent/create-user-key",
+    reset_user_hwid: "/support-agent/reset-user-hwid",
   },
 };
+
+const FEATURE_CATALOG = [
+  { id: "spam", label: "Spam Tin Nhắn", short_label: "Spam", icon: "paperplane.fill" },
+  { id: "voice", label: "Treo Voice 24/7", short_label: "Treo Voice", icon: "waveform.circle.fill" },
+  { id: "music", label: "Xả Nhạc Voice", short_label: "Xả Nhạc", icon: "music.note" },
+  { id: "live_mic", label: "Live Mic 1000dB & Vang", short_label: "Live Mic", icon: "mic.fill" },
+  { id: "fake_game", label: "Fake Game Rich Presence", short_label: "Fake Game", icon: "gamecontroller.fill" },
+  { id: "bot_nuke", label: "Bot Nuke Server", short_label: "Bot Nuke", icon: "cpu.fill" },
+  { id: "user_nuke", label: "User Nuke Server", short_label: "User Nuke", icon: "flame.fill" },
+];
+const SELLABLE_FEATURE_IDS = new Set(FEATURE_CATALOG.map(f => f.id));
+const TOKEN_DEPENDENT_FEATURES = new Set(["spam", "voice", "music", "live_mic", "fake_game", "user_nuke"]);
+
+function normalizeAllowedFeatures(raw) {
+  if (raw == null) return ["all"];
+  if (typeof raw === "string") {
+    const s = raw.trim().toLowerCase();
+    if (!s || s === "all" || s === "*") return ["all"];
+    const parts = s.split(",").map(x => x.trim().toLowerCase()).filter(x => SELLABLE_FEATURE_IDS.has(x));
+    return parts.length ? Array.from(new Set(parts)) : ["all"];
+  }
+  if (Array.isArray(raw)) {
+    const cleaned = raw.map(x => String(x || "").trim().toLowerCase()).filter(Boolean);
+    if (cleaned.length === 0 || cleaned.includes("all") || cleaned.includes("*")) return ["all"];
+    const validOnly = Array.from(new Set(cleaned.filter(x => SELLABLE_FEATURE_IDS.has(x))));
+    if (validOnly.length === FEATURE_CATALOG.length) return ["all"];
+    return validOnly;
+  }
+  return ["all"];
+}
+
+function getFeatureDisplayLabel(featureId) {
+  const f = FEATURE_CATALOG.find(x => x.id === featureId);
+  if (f) return f.label;
+  if (featureId === "all") return "Full Tất Cả Chức Năng";
+  if (featureId === "tokens") return "Quản Lý Token";
+  if (featureId === "support") return "Hỗ Trợ Khách Hàng";
+  return String(featureId || "");
+}
+
+function formatAllowedFeaturesSummary(raw) {
+  const af = normalizeAllowedFeatures(raw);
+  if (af.includes("all")) return "🌟 Full Tất Cả Chức Năng";
+  if (!af.length) return "🔒 Chưa cấp chức năng nào";
+  return af.map(id => {
+    const item = FEATURE_CATALOG.find(x => x.id === id);
+    return item ? item.short_label : id;
+  }).join(", ");
+}
+
+function isFeatureAllowedOnLicense(lic, feature) {
+  const f = String(feature || "").trim().toLowerCase();
+  if (f === "support") return true; // Mọi Key hợp lệ luôn vào được mục Support để nhắn mở khóa thêm chức năng
+  const af = normalizeAllowedFeatures(lic ? lic.allowed_features : null);
+  if (af.includes("all")) return true;
+  if (f === "tokens") {
+    return af.includes("tokens") || af.some(x => TOKEN_DEPENDENT_FEATURES.has(x));
+  }
+  return af.includes(f);
+}
+
+function normalizeSupportPermissions(raw) {
+  const obj = (raw && typeof raw === "object") ? raw : {};
+  return {
+    can_unlock_features: obj.can_unlock_features !== false, // mặc định cho phép Support mở khóa chức năng cho khách
+    can_create_keys: obj.can_create_keys === true,          // chỉ mở khi Admin cấp quyền Tạo Key
+    can_manage_keys: obj.can_manage_keys === true,          // mở khóa key bị khóa / reset HWID
+  };
+}
 
 const VALID_FEATURES = new Set(["tokens", "spam", "voice", "music", "live_mic", "fake_game", "bot_nuke", "user_nuke", "support"]);
 
@@ -949,7 +1021,11 @@ const DEFAULT_SEC_SETTINGS = {
   enforce_anti_proxy: false,
   custom_token_die_on_tamper: true,
   tamper_token_message: "Token Die — Phiên bản ứng dụng hoặc License không hợp lệ!",
+  auto_lock_on_feature_abuse: true,
+  max_feature_violation_strikes: 5,
 };
+
+const MEM_KEY_AUTH_FLOOD = new Map(); // licenseKey -> { count, windowStart }
 
 let MEM_SEC_SETTINGS = null;
 let MEM_SEC_SETTINGS_EXP = 0;
@@ -1794,6 +1870,27 @@ function renderAdminDashboardPage(csrfToken) {
 
       <div class="toggle-row">
         <div>
+          <div style="font-size:13px;font-weight:700;">🌟 Full Tất Cả Chức Năng (Hoặc tắt để bán Key lẻ theo chức năng)</div>
+          <div style="font-size:11px;color:var(--muted);">Khi tắt, khách chỉ dùng được đúng các chức năng bạn tick bên dưới — chức năng khác bị khóa cứng trên Cloudflare!</div>
+        </div>
+        <input type="checkbox" id="inFullFeatures" checked onchange="toggleGenFeaturesBox()">
+      </div>
+
+      <div id="genFeaturesPicker" style="display:none;padding:12px;border-radius:12px;background:rgba(15,23,42,0.55);border:1px solid var(--border);margin-bottom:12px;">
+        <label style="margin-bottom:8px;">CHỌN CÁC CHỨC NĂNG ĐƯỢC PHÉP DÙNG TRÊN KEY NÀY:</label>
+        <div class="grid-3" style="gap:8px;">
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="genFeatChk" value="spam" checked style="width:auto;"> 💬 Spam Tin Nhắn</label>
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="genFeatChk" value="voice" style="width:auto;"> 🎙️ Treo Voice 24/7</label>
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="genFeatChk" value="music" style="width:auto;"> 🎵 Xả Nhạc Voice</label>
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="genFeatChk" value="live_mic" style="width:auto;"> 🎤 Live Mic 1000dB</label>
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="genFeatChk" value="fake_game" style="width:auto;"> 🎮 Fake Game</label>
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="genFeatChk" value="bot_nuke" style="width:auto;"> 🤖 Bot Nuke</label>
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="genFeatChk" value="user_nuke" style="width:auto;"> 🔥 User Nuke</label>
+        </div>
+      </div>
+
+      <div class="toggle-row">
+        <div>
           <div style="font-size:13px;font-weight:700;">Bắt đầu đếm giờ khi khách kích hoạt lần đầu</div>
           <div style="font-size:11px;color:var(--muted);">Rất tiện khi tạo sẵn 1 lô key giờ (1h/3h/24h) để bán dần mà không bị trôi giờ trước!</div>
         </div>
@@ -1925,6 +2022,17 @@ function renderAdminDashboardPage(csrfToken) {
         <input type="checkbox" id="secEnforceProxy">
       </div>
 
+      <div class="toggle-row" style="margin-top:12px;">
+        <div>
+          <div style="font-size:13px;font-weight:700;color:#f87171;">🔒 Tự Động Khóa Key Khi Spam Vượt Quyền / Cố Crack Tính Năng Bị Khóa</div>
+          <div style="font-size:11px;color:var(--muted);">Nếu khách dùng Key lẻ cố tình crack/spam gọi chức năng chưa mua vượt quá số lần bên dưới, Cloudflare lập tức từ chối và KHÓA KEY!</div>
+        </div>
+        <input type="checkbox" id="secAutoLockAbuse" checked>
+      </div>
+
+      <label style="margin-top:8px;">SỐ LẦN CỐ VƯỢT QUYỀN TÍNH NĂNG TỐI ĐA TRƯỚC KHI KHÓA KEY (Mặc định: 5)</label>
+      <input type="number" id="secMaxStrikes" value="5" min="2" max="50" style="max-width:180px;">
+
       <button class="btn btn-primary" style="margin-top:14px;" onclick="saveSecSettings()">💾 Lưu Cấu Hình Chống Crack</button>
     </div>
 
@@ -1992,6 +2100,15 @@ function renderAdminDashboardPage(csrfToken) {
         </div>
       </div>
 
+      <div style="padding:12px;border-radius:12px;background:rgba(15,23,42,0.55);border:1px solid var(--border);margin-bottom:12px;">
+        <label style="margin-bottom:8px;">PHÂN QUYỀN TRONG APP SUPPORT (QT SUPPORT):</label>
+        <div class="grid-3" style="gap:8px;">
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" id="supPermUnlock" checked style="width:auto;"> 🔓 Mở Khóa Thêm Chức Năng Cho Key Khách</label>
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" id="supPermCreate" style="width:auto;"> ⚡ Tạo Key Khách Mới (Full / Lẻ)</label>
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" id="supPermManage" style="width:auto;"> 🛠️ Mở Khóa Key Bị Khóa / Reset HWID</label>
+        </div>
+      </div>
+
       <div class="toggle-row">
         <div>
           <div style="font-size:13px;font-weight:700;">Bắt đầu tính hạn từ lúc nhân viên Support đăng nhập lần đầu</div>
@@ -2056,6 +2173,30 @@ function renderAdminDashboardPage(csrfToken) {
       <button class="btn-sm btn-blue" onclick="downloadCurrentQrImage()">⬇️ Tải Ảnh .PNG</button>
       <button class="btn-sm btn-slate" onclick="copyOne(currentQrKey)">Copy Mã Key</button>
     </div>
+  </div>
+</div>
+
+<div id="featModal" class="qr-modal-backdrop" onclick="if(event.target===this)closeFeatModal()">
+  <div class="qr-modal-box" style="max-width:440px;text-align:left;">
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
+      <div style="font-size:15px;font-weight:800;color:#e2e8f0;">🔓 Sửa Quyền Chức Năng Key</div>
+      <button class="btn-sm btn-slate" onclick="closeFeatModal()">✕ Đóng</button>
+    </div>
+    <div id="featModalKey" class="mono" style="font-size:13px;font-weight:800;color:#38bdf8;margin-bottom:10px;"></div>
+    <div class="toggle-row" style="margin-bottom:10px;">
+      <div style="font-size:13px;font-weight:700;">🌟 Full Tất Cả Chức Năng</div>
+      <input type="checkbox" id="editFeatAll" onchange="toggleEditFeatList()">
+    </div>
+    <div id="editFeatList" style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:14px;">
+      <label style="display:flex;align-items:center;gap:6px;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="editFeatChk" value="spam" style="width:auto;"> 💬 Spam</label>
+      <label style="display:flex;align-items:center;gap:6px;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="editFeatChk" value="voice" style="width:auto;"> 🎙️ Treo Voice</label>
+      <label style="display:flex;align-items:center;gap:6px;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="editFeatChk" value="music" style="width:auto;"> 🎵 Xả Nhạc</label>
+      <label style="display:flex;align-items:center;gap:6px;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="editFeatChk" value="live_mic" style="width:auto;"> 🎤 Live Mic</label>
+      <label style="display:flex;align-items:center;gap:6px;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="editFeatChk" value="fake_game" style="width:auto;"> 🎮 Fake Game</label>
+      <label style="display:flex;align-items:center;gap:6px;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="editFeatChk" value="bot_nuke" style="width:auto;"> 🤖 Bot Nuke</label>
+      <label style="display:flex;align-items:center;gap:6px;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="editFeatChk" value="user_nuke" style="width:auto;"> 🔥 User Nuke</label>
+    </div>
+    <button class="btn btn-primary" onclick="saveKeyFeaturesModal()">💾 Lưu Chức Năng Cho Key</button>
   </div>
 </div>
 
@@ -2384,6 +2525,9 @@ function renderAdminDashboardPage(csrfToken) {
     const prefix = document.getElementById('supPrefix').value.trim() || 'SUP';
     const push_url = document.getElementById('supPushUrl').value.trim();
     const start_on_activate = document.getElementById('supStartOnAct').checked;
+    const can_unlock_features = document.getElementById('supPermUnlock').checked;
+    const can_create_keys = document.getElementById('supPermCreate').checked;
+    const can_manage_keys = document.getElementById('supPermManage').checked;
 
     if (days === 0 && hours === 0) {
       toast('Thời hạn Key Support phải lớn hơn 0!', true);
@@ -2394,7 +2538,10 @@ function renderAdminDashboardPage(csrfToken) {
     btn.disabled = true;
     btn.textContent = 'Đang tạo Key Support...';
     try {
-      const d = await api('/admin/support/generate', { agent_name, days, hours, minutes: 0, quantity, max_devices, prefix, push_url, start_on_activate });
+      const d = await api('/admin/support/generate', {
+        agent_name, days, hours, minutes: 0, quantity, max_devices, prefix, push_url, start_on_activate,
+        can_unlock_features, can_create_keys, can_manage_keys
+      });
       if (!d.valid || !Array.isArray(d.keys)) throw new Error(d.error || 'Lỗi tạo Key Support');
       const sub = 'KEY ĐỘI SUPPORT • ' + agent_name + ' (' + d.duration_label + ')';
       document.getElementById('supBatchTitle').textContent = '🎧 Đã tạo ' + d.keys.length + ' Key Support cho ' + agent_name + ' (' + d.duration_label + ')';
@@ -2455,16 +2602,24 @@ function renderAdminDashboardPage(csrfToken) {
           else if (exp) badge = '<span class="badge b-exp">🟠 HẾT HẠN</span>';
           const devs = Array.isArray(it.machine_ids) ? it.machine_ids.length : 0;
           const subLabel = 'KEY SUPPORT • ' + (it.agent_name || 'Support');
+          const p = it.permissions || { can_unlock_features: true, can_create_keys: false, can_manage_keys: false };
+          const permBadges = [
+            p.can_unlock_features ? '🔓 Mở chức năng' : null,
+            p.can_create_keys ? '⚡ Tạo Key Khách' : null,
+            p.can_manage_keys ? '🛠️ Mở/Reset Key' : null
+          ].filter(Boolean).join(' • ') || '💬 Chỉ chat Support';
           return '<div class="key-card">'
             + '<div class="key-head"><span class="key-code">🎧 ' + escHtml(it.agent_name || 'Support') + ' — ' + escHtml(it.key) + '</span>' + badge + '</div>'
             + '<div class="meta">'
             + '<span>📱 Thiết bị: ' + devs + '/' + (it.max_devices || 2) + '</span>'
             + '<span>⏱️ Hạn: ' + (it.expires_at ? new Date(it.expires_at).toLocaleString('vi-VN') : fmtDur(it.duration_ms)) + '</span>'
+            + '<span style="color:#38bdf8;font-weight:700;">🛡️ Quyền: ' + permBadges + '</span>'
             + (it.last_seen_at ? '<span>🟢 Online cuối: ' + new Date(it.last_seen_at).toLocaleString('vi-VN') + '</span>' : '')
             + '</div>'
             + '<div class="actions">'
             + '<button class="btn-sm btn-green" onclick="showKeyQr(\\'' + it.key + '\\', \\'' + escHtml(subLabel) + '\\')">📱 Mã QR</button>'
             + '<button class="btn-sm btn-slate" onclick="copyOne(\\'' + it.key + '\\')">Copy Key</button>'
+            + '<button class="btn-sm btn-blue" onclick="editSupportPerms(\\'' + it.key + '\\', ' + (p.can_unlock_features ? 'true' : 'false') + ', ' + (p.can_create_keys ? 'true' : 'false') + ', ' + (p.can_manage_keys ? 'true' : 'false') + ')">⚙️ Sửa Quyền</button>'
             + '<button class="btn-sm btn-blue" onclick="extendSupportKey(\\'' + it.key + '\\')">+ Gia Hạn</button>'
             + '<button class="btn-sm btn-amber" onclick="resetSupportHwid(\\'' + it.key + '\\')">Reset Máy</button>'
             + '<button class="btn-sm ' + (it.disabled ? 'btn-green' : 'btn-amber') + '" onclick="toggleSupportKey(\\'' + it.key + '\\')">' + (it.disabled ? 'Mở Khóa' : 'Khóa Key') + '</button>'
@@ -2527,6 +2682,56 @@ function renderAdminDashboardPage(csrfToken) {
     toast('Đã đóng phiên hỗ trợ!');
     loadSupportAdminData();
   }
+  async function editSupportPerms(k, curUnlock, curCreate, curManage) {
+    const can_unlock_features = confirm('Key Support ' + k + ':\\n\\nBấm OK để CHO PHÉP [🔓 Mở Khóa Chức Năng Cho Key Khách]\\n(Hiện tại: ' + (curUnlock ? 'ĐANG BẬT' : 'TẮT') + ')');
+    const can_create_keys = confirm('Key Support ' + k + ':\\n\\nBấm OK để CHO PHÉP [⚡ Tạo Key Khách Mới trong App Support]\\n(Hiện tại: ' + (curCreate ? 'ĐANG BẬT' : 'TẮT') + ')');
+    const can_manage_keys = confirm('Key Support ' + k + ':\\n\\nBấm OK để CHO PHÉP [🛠️ Mở Khóa Key Bị Khóa / Reset HWID]\\n(Hiện tại: ' + (curManage ? 'ĐANG BẬT' : 'TẮT') + ')');
+    const d = await api('/admin/support/update_perms', { key: k, can_unlock_features, can_create_keys, can_manage_keys });
+    if (d.success) { toast('Đã cập nhật phân quyền cho Key Support ' + k); loadSupportAdminData(); }
+  }
+
+  function toggleGenFeaturesBox() {
+    const isFull = document.getElementById('inFullFeatures').checked;
+    document.getElementById('genFeaturesPicker').style.display = isFull ? 'none' : 'block';
+  }
+  function getSelectedGenFeatures() {
+    if (document.getElementById('inFullFeatures').checked) return ['all'];
+    const chks = Array.from(document.querySelectorAll('.genFeatChk:checked')).map(c => c.value);
+    return chks;
+  }
+  let editingFeatKey = '';
+  function openFeatModal(k, currentArrJson) {
+    editingFeatKey = k;
+    let arr = ['all'];
+    try { arr = JSON.parse(decodeURIComponent(currentArrJson)); } catch {}
+    document.getElementById('featModalKey').textContent = 'Key: ' + k;
+    const isAll = !Array.isArray(arr) || arr.length === 0 || arr.includes('all');
+    document.getElementById('editFeatAll').checked = isAll;
+    document.querySelectorAll('.editFeatChk').forEach(c => {
+      c.checked = isAll || arr.includes(c.value);
+    });
+    toggleEditFeatList();
+    document.getElementById('featModal').style.display = 'flex';
+  }
+  function toggleEditFeatList() {
+    const isAll = document.getElementById('editFeatAll').checked;
+    document.getElementById('editFeatList').style.opacity = isAll ? '0.45' : '1';
+    document.querySelectorAll('.editFeatChk').forEach(c => { c.disabled = isAll; });
+  }
+  function closeFeatModal() {
+    document.getElementById('featModal').style.display = 'none';
+  }
+  async function saveKeyFeaturesModal() {
+    const isAll = document.getElementById('editFeatAll').checked;
+    const allowed_features = isAll ? ['all'] : Array.from(document.querySelectorAll('.editFeatChk:checked')).map(c => c.value);
+    if (!isAll && allowed_features.length === 0) { toast('Phải chọn ít nhất 1 chức năng!', true); return; }
+    const d = await api('/admin/update_features', { key: editingFeatKey, allowed_features });
+    if (d.success) {
+      toast('Đã cập nhật chức năng cho ' + editingFeatKey + '!');
+      closeFeatModal();
+      loadKeyList();
+    } else toast(d.error || 'Lỗi cập nhật chức năng', true);
+  }
 
   function setDur(d, h, m, el) {
     document.getElementById('inDays').value = d;
@@ -2560,10 +2765,17 @@ function renderAdminDashboardPage(csrfToken) {
       let durationLabel = '';
       let remaining = quantity;
       let batchIndex = 0;
+      const allowed_features = getSelectedGenFeatures();
+      if (!allowed_features.length) {
+        toast('Vui lòng tick chọn ít nhất 1 chức năng cho Key lẻ!', true);
+        btn.disabled = false;
+        btn.textContent = '⚡ Tạo License Key Ngay';
+        return;
+      }
       while (remaining > 0) {
         const chunk = Math.min(35, remaining);
         const subNote = (quantity > 35 && email) ? (email + ' (Lô ' + (batchIndex + 1) + ')') : email;
-        const data = await api('/admin/generate', { days, hours, minutes, quantity: chunk, max_devices, prefix, email: subNote, start_on_activate });
+        const data = await api('/admin/generate', { days, hours, minutes, quantity: chunk, max_devices, prefix, email: subNote, start_on_activate, allowed_features });
         if (!data.valid || !Array.isArray(data.keys)) {
           throw new Error(data.error || 'Lỗi tạo key');
         }
@@ -2702,18 +2914,29 @@ function renderAdminDashboardPage(csrfToken) {
       const createdText = it.created_at ? new Date(it.created_at).toLocaleString('vi-VN') : 'N/A';
       const usedDev = Array.isArray(it.machine_ids) ? it.machine_ids.length : (it.machine_id ? 1 : 0);
       const maxDev = it.max_devices || 1;
+      const afArr = Array.isArray(it.allowed_features) && it.allowed_features.length ? it.allowed_features : ['all'];
+      const afLabel = it.allowed_features_label || (afArr.includes('all') ? '🌟 Full Tất Cả Chức Năng' : afArr.join(', '));
+      const afEnc = encodeURIComponent(JSON.stringify(afArr));
+      const strikesHtml = (it.violation_strikes && it.violation_strikes > 0)
+        ? ('<span style="color:#f87171;font-weight:700;">🚨 Vi phạm vượt quyền: ' + it.violation_strikes + ' lần</span>') : '';
+      const lockReasonHtml = it.lock_reason
+        ? ('<div style="font-size:11.5px;color:#fca5a5;margin-bottom:8px;">🔒 Lý do khóa: ' + escHtml(it.lock_reason) + '</div>') : '';
 
       return '<div class="key-card">'
         + '<div class="key-head"><span class="key-code">' + it.key + '</span>' + badge + '</div>'
         + '<div class="meta">'
         + '<span>👤 ' + (it.email || '(Không ghi chú)') + '</span>'
+        + '<span style="color:#38bdf8;font-weight:700;">🧩 Gói: ' + escHtml(afLabel) + '</span>'
         + '<span>📅 Tạo: ' + createdText + '</span>'
         + '<span>⏱ Hạn: ' + expText + '</span>'
         + '<span>📱 Thiết bị: ' + usedDev + '/' + maxDev + '</span>'
+        + strikesHtml
         + '</div>'
+        + lockReasonHtml
         + '<div class="actions">'
         + '<button class="btn-sm btn-green" onclick="showKeyQr(\\'' + it.key + '\\', \\'Hạn: ' + escHtml(expText) + '\\')">📱 Mã QR</button>'
         + '<button class="btn-sm btn-slate" onclick="copyOne(\\'' + it.key + '\\')">Copy</button>'
+        + '<button class="btn-sm btn-blue" onclick="openFeatModal(\\'' + it.key + '\\', \\'' + afEnc + '\\')">🔓 Sửa Chức Năng</button>'
         + '<button class="btn-sm btn-blue" onclick="extendKey(\\'' + it.key + '\\')">+ Gia Hạn</button>'
         + '<button class="btn-sm btn-amber" onclick="resetHwid(\\'' + it.key + '\\')">Reset Máy</button>'
         + '<button class="btn-sm ' + (it.disabled ? 'btn-green' : 'btn-red') + '" onclick="toggleKey(\\'' + it.key + '\\')">' + (it.disabled ? 'Mở Khóa' : 'Khóa Key') + '</button>'
@@ -2840,6 +3063,8 @@ function renderAdminDashboardPage(csrfToken) {
     document.getElementById('secEnforceSeal').checked = !!s.enforce_code_seal;
     document.getElementById('secAllowedSeals').value = (s.allowed_code_seals || []).join('\\n');
     document.getElementById('secEnforceProxy').checked = !!s.enforce_anti_proxy;
+    document.getElementById('secAutoLockAbuse').checked = (s.auto_lock_on_feature_abuse !== false);
+    document.getElementById('secMaxStrikes').value = s.max_feature_violation_strikes || 5;
 
     const obs = d.observed || [];
     document.getElementById('observedBox').innerHTML = obs.length ? obs.map(o =>
@@ -2891,6 +3116,8 @@ function renderAdminDashboardPage(csrfToken) {
     const enforce_code_seal = document.getElementById('secEnforceSeal').checked;
     const allowed_code_seals = document.getElementById('secAllowedSeals').value.split(/\\r?\\n/).map(x => x.trim()).filter(Boolean);
     const enforce_anti_proxy = document.getElementById('secEnforceProxy').checked;
+    const auto_lock_on_feature_abuse = document.getElementById('secAutoLockAbuse').checked;
+    const max_feature_violation_strikes = Math.min(50, Math.max(2, parseInt(document.getElementById('secMaxStrikes').value, 10) || 5));
     const d = await api('/admin/security/save', {
       custom_token_die_on_tamper,
       tamper_token_message,
@@ -2900,7 +3127,9 @@ function renderAdminDashboardPage(csrfToken) {
       allowed_source_sigs,
       enforce_code_seal,
       allowed_code_seals,
-      enforce_anti_proxy
+      enforce_anti_proxy,
+      auto_lock_on_feature_abuse,
+      max_feature_violation_strikes
     });
     if (d.success) toast('Đã lưu cấu hình bảo mật & thông báo Token Die!');
     else toast(d.error || 'Lỗi lưu', true);
@@ -2959,6 +3188,10 @@ async function handleGenerateKey(req, env) {
   const prefix = String(body.prefix || "QT").trim();
   const email = String(body.email || "").trim();
   const startOnActivate = body.start_on_activate === true;
+  const allowedFeatures = normalizeAllowedFeatures(body.allowed_features);
+  if (Array.isArray(body.allowed_features) && body.allowed_features.length > 0 && allowedFeatures.length === 0) {
+    return json({ valid: false, error: "Danh sách chức năng được chọn không hợp lệ." }, 400);
+  }
 
   const durationMs = ((days * 24 + hours) * 60 + minutes) * 60 * 1000;
   if (durationMs <= 0) {
@@ -2986,6 +3219,9 @@ async function handleGenerateKey(req, env) {
       machine_ids: [],
       machine_id: null,
       disabled: false,
+      allowed_features: allowedFeatures,
+      violation_strikes: 0,
+      lock_reason: "",
     };
     await putLicense(env, key, licData);
     keys.push(key);
@@ -3000,12 +3236,15 @@ async function handleGenerateKey(req, env) {
     duration_ms: durationMs,
     duration_label: durationLabel,
     start_on_activate: startOnActivate,
+    allowed_features: allowedFeatures,
+    allowed_features_label: formatAllowedFeaturesSummary(allowedFeatures),
   });
 }
 
 function licenseObjToListItem(name, lic) {
   const waiting = !!(lic.start_on_activate && !lic.activated_at && !lic.expires_at);
   const mids = Array.isArray(lic.machine_ids) ? lic.machine_ids : (lic.machine_id ? [lic.machine_id] : []);
+  const af = normalizeAllowedFeatures(lic.allowed_features);
   return {
     key: name,
     email: lic.email || "",
@@ -3018,6 +3257,10 @@ function licenseObjToListItem(name, lic) {
     machine_ids: mids,
     machine_id: lic.machine_id || mids[0] || null,
     disabled: !!lic.disabled,
+    allowed_features: af,
+    allowed_features_label: formatAllowedFeaturesSummary(af),
+    violation_strikes: lic.violation_strikes || 0,
+    lock_reason: lic.lock_reason || "",
   };
 }
 
@@ -3205,8 +3448,38 @@ async function handleToggleKey(req, env) {
   if (!lic) return json({ error: "Key không tồn tại" }, 404);
 
   lic.disabled = !lic.disabled;
+  if (!lic.disabled) {
+    lic.violation_strikes = 0;
+    lic.lock_reason = "";
+    lic.auto_locked = false;
+  }
   await putLicense(env, key, lic);
   return json({ success: true, disabled: lic.disabled });
+}
+
+async function handleAdminUpdateFeatures(req, env) {
+  const guard = await requireAdmin(req, env);
+  if (guard.res) return guard.res;
+
+  const body = await req.json().catch(() => ({}));
+  const key = String(body.key || "").trim().toUpperCase();
+  const lic = await getLicense(env, key);
+  if (!lic) return json({ error: "Key không tồn tại" }, 404);
+
+  const normalized = normalizeAllowedFeatures(body.allowed_features);
+  if (Array.isArray(body.allowed_features) && body.allowed_features.length > 0 && normalized.length === 0) {
+    return json({ error: "Danh sách chức năng không hợp lệ." }, 400);
+  }
+  lic.allowed_features = normalized;
+  if (body.reset_strikes !== false) {
+    lic.violation_strikes = 0;
+  }
+  await putLicense(env, key, lic);
+  return json({
+    success: true,
+    allowed_features: normalized,
+    allowed_features_label: formatAllowedFeaturesSummary(normalized),
+  });
 }
 
 async function handleDeleteKey(req, env) {
@@ -3250,6 +3523,8 @@ async function handleSecSave(req, env) {
     enforce_code_seal: !!body.enforce_code_seal,
     allowed_code_seals: Array.isArray(body.allowed_code_seals) ? body.allowed_code_seals : [],
     enforce_anti_proxy: !!body.enforce_anti_proxy,
+    auto_lock_on_feature_abuse: body.auto_lock_on_feature_abuse !== false,
+    max_feature_violation_strikes: Math.min(50, Math.max(2, parseInt(body.max_feature_violation_strikes, 10) || 5)),
   };
   MEM_SEC_SETTINGS = next;
   MEM_SEC_SETTINGS_EXP = nowMs() + 60000;
@@ -3336,14 +3611,18 @@ async function evaluateLicenseForApp(req, env, body, allowBindHwid = true) {
     return { valid: false, custom_die_message: customDieMsg, error: "License key không tồn tại hoặc đã bị xóa." };
   }
   if (lic.disabled) {
+    const lockReason = lic.lock_reason || "License key đã bị khóa bởi quản trị viên.";
+    if (lic.auto_locked) {
+      return { valid: false, cracked: true, key_locked: true, custom_die_message: customDieMsg, error: lockReason };
+    }
     if (secSettings.custom_token_die_on_tamper !== false) {
       const fakeExp = nowMs() + 3600 * 1000;
-      const rTok = await generateSessionToken(key, machineId, fakeExp, SERVER_MASTER_SECRET, { v: CONFIG_VERSION, restricted: 1, reason: "Key bị khóa" });
+      const rTok = await generateSessionToken(key, machineId, fakeExp, SERVER_MASTER_SECRET, { v: CONFIG_VERSION, restricted: 1, reason: lockReason });
       const rEph = await deriveEphemeralKey(key, machineId, rTok, SERVER_MASTER_SECRET);
       return {
         valid: true,
         restricted_mode: true,
-        tamper_reason: "License key đã bị khóa",
+        tamper_reason: lockReason,
         custom_die_message: customDieMsg,
         key,
         machineId,
@@ -3351,9 +3630,10 @@ async function evaluateLicenseForApp(req, env, body, allowBindHwid = true) {
         expires_at: fakeExp,
         session_token: rTok,
         ephemeral_key: rEph,
+        allowed_features: [],
       };
     }
-    return { valid: false, cracked: true, custom_die_message: customDieMsg, error: "License key đã bị khóa bởi quản trị viên." };
+    return { valid: false, cracked: true, key_locked: true, custom_die_message: customDieMsg, error: lockReason };
   }
 
   // Hỗ trợ key tính giờ từ lúc kích hoạt lần đầu
@@ -3393,12 +3673,16 @@ async function evaluateLicenseForApp(req, env, body, allowBindHwid = true) {
     await putLicense(env, key, lic, { allowRamFallback: true });
   }
 
-  const sessionToken = await generateSessionToken(key, machineId, lic.expires_at, SERVER_MASTER_SECRET, { v: CONFIG_VERSION });
+  const allowedFeatures = normalizeAllowedFeatures(lic.allowed_features);
+  const sessionToken = await generateSessionToken(key, machineId, lic.expires_at, SERVER_MASTER_SECRET, { v: CONFIG_VERSION, af: allowedFeatures });
   const ephemeralKey = await deriveEphemeralKey(key, machineId, sessionToken, SERVER_MASTER_SECRET);
   return {
     valid: true,
     key,
     machineId,
+    lic,
+    allowed_features: allowedFeatures,
+    allowed_features_label: formatAllowedFeaturesSummary(allowedFeatures),
     created_at: lic.activated_at || lic.created_at || nowMs(),
     expires_at: lic.expires_at,
     session_token: sessionToken,
@@ -3424,7 +3708,7 @@ async function handleEncryptedAppEndpoint(req, env, processor) {
   return json(encResp);
 }
 
-// /activate: Kích hoạt key, cấp session_token + ephemeral_key Lớp 4 + asset CDN cơ bản
+// /activate: Kích hoạt key, cấp session_token + ephemeral_key Lớp 4 + asset CDN cơ bản + danh sách chức năng được phép
 async function handleActivate(req, env) {
   return handleEncryptedAppEndpoint(req, env, async (body) => {
     const ev = await evaluateLicenseForApp(req, env, body, true);
@@ -3437,13 +3721,16 @@ async function handleActivate(req, env) {
       expires_at: ev.expires_at,
       session_token: ev.session_token,
       ephemeral_key: ev.ephemeral_key,
+      allowed_features: ev.allowed_features || ["all"],
+      allowed_features_label: ev.allowed_features_label || formatAllowedFeaturesSummary(ev.allowed_features),
+      feature_catalog: FEATURE_CATALOG,
       assets: REMOTE_PUBLIC_ASSETS,
       message: "OK",
     };
   });
 }
 
-// /config & /validate: Check key mỗi khi mở app / thoát ra vào lại / kiểm tra định kỳ + cấp khóa phiên Lớp 4
+// /config & /validate: Check key mỗi khi mở app / thoát ra vào lại / kiểm tra định kỳ + đồng bộ chức năng vừa mở khóa
 async function handleConfig(req, env) {
   return handleEncryptedAppEndpoint(req, env, async (body) => {
     const ev = await evaluateLicenseForApp(req, env, body, true);
@@ -3456,12 +3743,15 @@ async function handleConfig(req, env) {
       expires_at: ev.expires_at,
       session_token: ev.session_token,
       ephemeral_key: ev.ephemeral_key,
+      allowed_features: ev.allowed_features || ["all"],
+      allowed_features_label: ev.allowed_features_label || formatAllowedFeaturesSummary(ev.allowed_features),
+      feature_catalog: FEATURE_CATALOG,
       assets: REMOTE_PUBLIC_ASSETS,
     };
   });
 }
 
-// /feature-auth: GỌI MỖI KHI DÙNG CHỨC NĂNG — Kiểm tra Lớp 4 X-QT-Proof + Key trực tiếp rồi chỉ trả đúng chức năng đó!
+// /feature-auth: GỌI MỖI KHI DÙNG CHỨC NĂNG — Xác thực Lớp 4 + Kiểm tra quyền chức năng của Key + Chống Crack/Spam tự động KHÓA KEY!
 async function handleFeatureAuth(req, env) {
   return handleEncryptedAppEndpoint(req, env, async (body, nonce, ts) => {
     const feature = String(body.feature || "").trim().toLowerCase();
@@ -3489,6 +3779,94 @@ async function handleFeatureAuth(req, env) {
       };
     }
 
+    const lic = ev.lic || (await getLicense(env, ev.key));
+    const maxStrikes = Math.min(50, Math.max(2, parseInt(secSettings.max_feature_violation_strikes, 10) || 5));
+    const autoLockEnabled = secSettings.auto_lock_on_feature_abuse !== false;
+
+    // 1. Chống spam flood /feature-auth bất thường theo Key (phát hiện script spam gọi API liên tục)
+    const now = nowMs();
+    let flood = MEM_KEY_AUTH_FLOOD.get(ev.key) || { count: 0, windowStart: now };
+    if (now - flood.windowStart > 60000) {
+      flood = { count: 0, windowStart: now };
+    }
+    flood.count += 1;
+    if (MEM_KEY_AUTH_FLOOD.size > 2000) MEM_KEY_AUTH_FLOOD.clear();
+    MEM_KEY_AUTH_FLOOD.set(ev.key, flood);
+
+    if (flood.count > 45 && lic) {
+      lic.violation_strikes = (lic.violation_strikes || 0) + 1;
+      await logSecurityAlert(env, req, `Phát hiện spam gọi /feature-auth bất thường (${flood.count} lần/phút)`, { key: ev.key, mid: ev.machineId });
+      if (autoLockEnabled && (flood.count >= 60 || lic.violation_strikes >= maxStrikes)) {
+        lic.disabled = true;
+        lic.auto_locked = true;
+        lic.lock_reason = `🔒 Tự động khóa Key do spam vượt giới hạn gọi API xác thực (${flood.count} yêu cầu/phút).`;
+        lic.locked_at = now;
+        await putLicense(env, ev.key, lic, { allowRamFallback: true });
+        return {
+          valid: false,
+          cracked: true,
+          key_locked: true,
+          force_token_die: true,
+          error: lic.lock_reason,
+        };
+      }
+      await putLicense(env, ev.key, lic, { allowRamFallback: true });
+      return { valid: false, error: "Gửi yêu cầu quá nhanh! Vui lòng thao tác chậm lại để tránh bị khóa Key tự động." };
+    }
+
+    // 2. XÁC THỰC NGHIÊM NGẶT QUYỀN CHỨC NĂNG TRÊN CLOUDFLARE (CHỐNG CRACK MỞ KHÓA CHỨC NĂNG LẺ!)
+    if (!isFeatureAllowedOnLicense(lic, feature)) {
+      const fLabel = getFeatureDisplayLabel(feature);
+      const allowedList = normalizeAllowedFeatures(lic ? lic.allowed_features : null);
+      let strikes = 1;
+      if (lic) {
+        strikes = (parseInt(lic.violation_strikes, 10) || 0) + 1;
+        lic.violation_strikes = strikes;
+        lic.last_violation_feature = feature;
+        lic.last_violation_at = now;
+      }
+
+      await logSecurityAlert(
+        env,
+        req,
+        `Cố truy cập / crack chức năng bị khóa '${fLabel}' (${feature}) — Lần vi phạm ${strikes}/${maxStrikes}`,
+        { key: ev.key, mid: ev.machineId }
+      );
+
+      if (lic && autoLockEnabled && strikes >= maxStrikes) {
+        lic.disabled = true;
+        lic.auto_locked = true;
+        lic.lock_reason = `🔒 Tự động khóa Key do cố tình crack / spam gọi chức năng chưa mở khóa (${fLabel} • ${strikes}/${maxStrikes} lần).`;
+        lic.locked_at = now;
+        await putLicense(env, ev.key, lic, { allowRamFallback: true });
+        await logSecurityAlert(env, req, `🔒 ĐÃ TỰ ĐỘNG KHÓA KEY ${ev.key} do vượt ngưỡng ${maxStrikes} lần crack/spam chức năng bị khóa!`, { key: ev.key, mid: ev.machineId });
+        return {
+          valid: false,
+          cracked: true,
+          key_locked: true,
+          feature_locked: true,
+          force_token_die: true,
+          strikes,
+          max_strikes: maxStrikes,
+          allowed_features: allowedList,
+          error: lic.lock_reason,
+        };
+      }
+
+      if (lic) {
+        await putLicense(env, ev.key, lic, { allowRamFallback: true });
+      }
+      return {
+        valid: false,
+        feature_locked: true,
+        cracked_feature_attempt: true,
+        strikes,
+        max_strikes: maxStrikes,
+        allowed_features: allowedList,
+        error: `🔒 Chức năng '${fLabel}' chưa được mở khóa trên Key của bạn! (Cảnh báo vi phạm ${strikes}/${maxStrikes} — cố spam/crack sẽ tự khóa Key)`,
+      };
+    }
+
     const scopedConfig = buildScopedFeatureConfig(feature);
     if (!scopedConfig) {
       return { valid: false, error: "Không tìm thấy cấu hình cho chức năng yêu cầu." };
@@ -3502,6 +3880,7 @@ async function handleFeatureAuth(req, env) {
       expires_at: ev.expires_at,
       session_token: ev.session_token,
       ephemeral_key: ev.ephemeral_key,
+      allowed_features: ev.allowed_features || ["all"],
       feature_token: ft.token,
       feature_exp: ft.exp,
       config: scopedConfig,
@@ -3782,6 +4161,7 @@ async function inspectCustomerKeyDetailed(env, rawKey, includeSupportHistory = f
     }
   }
 
+  const af = normalizeAllowedFeatures(lic.allowed_features);
   const out = {
     found: true,
     key,
@@ -3799,6 +4179,10 @@ async function inspectCustomerKeyDetailed(env, rawKey, includeSupportHistory = f
     max_devices: maxDevices,
     used_devices: mids.length,
     note: lic.email || "",
+    allowed_features: af,
+    allowed_features_label: formatAllowedFeaturesSummary(af),
+    violation_strikes: parseInt(lic.violation_strikes, 10) || 0,
+    lock_reason: lic.lock_reason || "",
   };
 
   if (includeSupportHistory) {
@@ -4177,6 +4561,7 @@ async function evaluateSupportKeyForAgentApp(req, env, body, allowBindHwid = tru
   const usedMs = Math.max(0, now - startRef);
   const remainingMs = sup.expires_at ? Math.max(0, sup.expires_at - now) : 0;
 
+  const perms = normalizeSupportPermissions(sup.permissions);
   return {
     valid: true,
     key,
@@ -4187,6 +4572,7 @@ async function evaluateSupportKeyForAgentApp(req, env, body, allowBindHwid = tru
     remaining_ms: remainingMs,
     session_token: sessionToken,
     ephemeral_key: ephemeralKey,
+    permissions: perms,
     sup_record: sup,
   };
 }
@@ -4278,12 +4664,14 @@ async function handleUserSupportState(req, env) {
 
     const messages = await getSupportMessages(env, activeTicket.ticket_id);
     const typing = getPeerTypingState(activeTicket.ticket_id, "user");
+    const keyInfo = await inspectCustomerKeyDetailed(env, auth.key, false);
     return {
       valid: true,
       ticket: activeTicket,
       messages,
       peer_typing: typing.peer_typing,
       peer_typing_name: typing.peer_typing_name,
+      key_info: keyInfo,
     };
   });
 }
@@ -4521,6 +4909,7 @@ async function handleSupportAgentActivate(req, env) {
       remaining_ms: ev.remaining_ms,
       session_token: ev.session_token,
       ephemeral_key: ev.ephemeral_key,
+      permissions: ev.permissions || normalizeSupportPermissions(ev.sup_record?.permissions),
       support_config: {
         poll_active_ms: REMOTE_SUPPORT_CONFIG.poll_active_ms,
         poll_idle_ms: REMOTE_SUPPORT_CONFIG.poll_idle_ms,
@@ -4529,6 +4918,7 @@ async function handleSupportAgentActivate(req, env) {
         max_image_b64_len: REMOTE_SUPPORT_CONFIG.max_image_b64_len,
         quick_reactions: REMOTE_SUPPORT_CONFIG.quick_reactions,
         emoji_packs: REMOTE_SUPPORT_CONFIG.emoji_packs,
+        feature_catalog: FEATURE_CATALOG,
         agent_routes: REMOTE_SUPPORT_CONFIG.agent_routes,
       },
     };
@@ -4556,6 +4946,7 @@ async function handleSupportAgentPollAlerts(req, env) {
       waiting_count: waitingCount,
       unread_tickets_count: unreadCount,
       alerts: fresh.slice(0, 20),
+      permissions: normalizeSupportPermissions(auth.sup_record?.permissions),
     };
   });
 }
@@ -4905,6 +5296,201 @@ async function handleSupportAgentRegisterPush(req, env) {
   });
 }
 
+// /support-agent/update-user-features: Nhân viên Support mở khóa / cập nhật chức năng cho Key khách!
+async function handleSupportAgentUpdateUserFeatures(req, env) {
+  return handleEncryptedAppEndpoint(req, env, async (body, nonce, ts) => {
+    const auth = await verifySupportAgentLayer4(req, env, body, nonce, ts);
+    if (!auth.ok) return { valid: false, ...auth };
+
+    const perms = normalizeSupportPermissions(auth.sup_record?.permissions);
+    if (!perms.can_unlock_features) {
+      return { valid: false, error: "Key Support của bạn chưa được Admin cấp quyền Mở Khóa Chức Năng cho khách!" };
+    }
+
+    const targetKey = String(body.target_key || "").trim().toUpperCase();
+    if (!targetKey) return { valid: false, error: "Vui lòng nhập mã Key của khách hàng." };
+
+    const lic = await getLicense(env, targetKey);
+    if (!lic) return { valid: false, error: "Không tìm thấy License Key này trên hệ thống." };
+
+    const mode = String(body.mode || "set").toLowerCase();
+    let nextFeatures;
+    if (mode === "add") {
+      const existing = normalizeAllowedFeatures(lic.allowed_features);
+      if (existing.includes("all")) {
+        nextFeatures = ["all"];
+      } else {
+        const toAdd = normalizeAllowedFeatures(body.allowed_features);
+        nextFeatures = toAdd.includes("all") ? ["all"] : normalizeAllowedFeatures([...existing, ...toAdd]);
+      }
+    } else {
+      nextFeatures = normalizeAllowedFeatures(body.allowed_features);
+      if (Array.isArray(body.allowed_features) && body.allowed_features.length > 0 && nextFeatures.length === 0) {
+        return { valid: false, error: "Danh sách chức năng muốn mở khóa không hợp lệ." };
+      }
+    }
+
+    lic.allowed_features = nextFeatures;
+    lic.violation_strikes = 0;
+    lic.last_updated_by_support = auth.agent_name;
+    lic.last_updated_at = nowMs();
+
+    if (body.unlock_if_disabled === true && perms.can_manage_keys) {
+      lic.disabled = false;
+      lic.auto_locked = false;
+      lic.lock_reason = "";
+    }
+
+    await putLicense(env, targetKey, lic);
+
+    // Nếu đang ở trong phòng chat hỗ trợ, tự gửi tin nhắn hệ thống thông báo mở khóa cho khách!
+    const ticketId = String(body.ticket_id || "").trim();
+    const labelSummary = formatAllowedFeaturesSummary(nextFeatures);
+    let updatedMessages = null;
+    if (ticketId) {
+      const ticket = await getSupportTicket(env, ticketId);
+      if (ticket && ticket.user_key === targetKey && ticket.status !== "closed") {
+        const now = nowMs();
+        const existingMsgs = await getSupportMessages(env, ticketId);
+        ticket.msg_seq = (ticket.msg_seq || existingMsgs.length) + 1;
+        await saveSupportMessage(env, ticketId, {
+          msg_id: `M-${now.toString(36)}-${randomChunk(5)}`,
+          ticket_id: ticketId,
+          seq: ticket.msg_seq,
+          sender_role: "system",
+          sender_name: auth.agent_name,
+          msg_type: "system_info",
+          content: `🔓 Nhân viên hỗ trợ ${auth.agent_name} đã cập nhật quyền chức năng cho Key của bạn: ${labelSummary}`,
+          image_url: "",
+          reply_to_id: "",
+          reply_sender: "",
+          reply_preview: "",
+          reactions: {},
+          created_at: now,
+        });
+        ticket.updated_at = now;
+        ticket.unread_user = (ticket.unread_user || 0) + 1;
+        await putSupportTicket(env, ticket);
+        updatedMessages = await getSupportMessages(env, ticketId);
+      }
+    }
+
+    const keyInfo = await inspectCustomerKeyDetailed(env, targetKey, true);
+    return {
+      valid: true,
+      key_info: keyInfo,
+      allowed_features: nextFeatures,
+      allowed_features_label: labelSummary,
+      messages: updatedMessages,
+    };
+  });
+}
+
+// /support-agent/create-user-key: Nhân viên Support tạo Key khách (Full hoặc Chức năng lẻ) nếu Key Support đủ quyền!
+async function handleSupportAgentCreateUserKey(req, env) {
+  return handleEncryptedAppEndpoint(req, env, async (body, nonce, ts) => {
+    const auth = await verifySupportAgentLayer4(req, env, body, nonce, ts);
+    if (!auth.ok) return { valid: false, ...auth };
+
+    const perms = normalizeSupportPermissions(auth.sup_record?.permissions);
+    if (!perms.can_create_keys) {
+      return { valid: false, error: "Key Support của bạn chưa đủ quyền Tạo Key Khách! Hãy liên hệ Admin để bật quyền này." };
+    }
+
+    const days = Math.max(0, Math.min(3650, parseInt(body.days, 10) || 0));
+    const hours = Math.max(0, Math.min(8760, parseInt(body.hours, 10) || 0));
+    const minutes = Math.max(0, Math.min(59, parseInt(body.minutes, 10) || 0));
+    const quantity = Math.min(20, Math.max(1, parseInt(body.quantity, 10) || 1));
+    const maxDevices = Math.min(20, Math.max(1, parseInt(body.max_devices, 10) || 1));
+    const prefix = String(body.prefix || "QT").trim().toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6) || "QT";
+    const startOnActivate = body.start_on_activate !== false;
+    const rawNote = String(body.note || "").trim().slice(0, 120);
+    const noteFinal = rawNote ? `${rawNote} (Support: ${auth.agent_name})` : `Tạo bởi Support: ${auth.agent_name}`;
+
+    const allowedFeatures = normalizeAllowedFeatures(body.allowed_features);
+    if (Array.isArray(body.allowed_features) && body.allowed_features.length > 0 && allowedFeatures.length === 0) {
+      return { valid: false, error: "Vui lòng chọn ít nhất 1 chức năng hợp lệ cho Key." };
+    }
+
+    const durationMs = ((days * 24 + hours) * 60 + minutes) * 60 * 1000;
+    if (durationMs <= 0) {
+      return { valid: false, error: "Thời hạn Key phải lớn hơn 0." };
+    }
+
+    const labelParts = [];
+    if (days > 0) labelParts.push(`${days} ngày`);
+    if (hours > 0) labelParts.push(`${hours} giờ`);
+    if (minutes > 0) labelParts.push(`${minutes} phút`);
+    const durationLabel = labelParts.join(" ");
+
+    const created = nowMs();
+    const keys = [];
+    for (let i = 0; i < quantity; i++) {
+      const k = makeKey(prefix);
+      await putLicense(env, k, {
+        email: quantity > 1 ? `${noteFinal} #${i + 1}` : noteFinal,
+        created_at: created,
+        duration_ms: durationMs,
+        start_on_activate: startOnActivate,
+        activated_at: startOnActivate ? null : created,
+        expires_at: startOnActivate ? null : created + durationMs,
+        max_devices: maxDevices,
+        machine_ids: [],
+        machine_id: null,
+        disabled: false,
+        allowed_features: allowedFeatures,
+        violation_strikes: 0,
+        lock_reason: "",
+        created_by_support: auth.agent_name,
+        created_by_support_key: auth.key,
+      });
+      keys.push(k);
+    }
+
+    return {
+      valid: true,
+      keys,
+      quantity: keys.length,
+      duration_label: durationLabel,
+      max_devices: maxDevices,
+      allowed_features: allowedFeatures,
+      allowed_features_label: formatAllowedFeaturesSummary(allowedFeatures),
+      created_by: auth.agent_name,
+    };
+  });
+}
+
+// /support-agent/reset-user-hwid: Reset thiết bị hoặc mở khóa Key khách nếu Key Support có quyền can_manage_keys
+async function handleSupportAgentResetUserHwid(req, env) {
+  return handleEncryptedAppEndpoint(req, env, async (body, nonce, ts) => {
+    const auth = await verifySupportAgentLayer4(req, env, body, nonce, ts);
+    if (!auth.ok) return { valid: false, ...auth };
+
+    const perms = normalizeSupportPermissions(auth.sup_record?.permissions);
+    if (!perms.can_manage_keys) {
+      return { valid: false, error: "Key Support của bạn chưa được Admin cấp quyền Mở Khóa / Reset HWID Key khách!" };
+    }
+
+    const targetKey = String(body.target_key || "").trim().toUpperCase();
+    const lic = await getLicense(env, targetKey);
+    if (!lic) return { valid: false, error: "Không tìm thấy License Key này." };
+
+    if (body.reset_hwid === true) {
+      lic.machine_id = null;
+      lic.machine_ids = [];
+    }
+    if (body.unlock_key === true) {
+      lic.disabled = false;
+      lic.auto_locked = false;
+      lic.lock_reason = "";
+      lic.violation_strikes = 0;
+    }
+    await putLicense(env, targetKey, lic);
+    const keyInfo = await inspectCustomerKeyDetailed(env, targetKey, true);
+    return { valid: true, key_info: keyInfo };
+  });
+}
+
 // ============================================================================
 // ADMIN SUPPORT MANAGEMENT ENDPOINTS (TRONG WEB ADMIN CLOUDFLARE)
 // ============================================================================
@@ -4923,6 +5509,11 @@ async function handleAdminSupportGenerateKey(req, env) {
   const prefix = String(body.prefix || "SUP").trim().toUpperCase() || "SUP";
   const pushUrl = String(body.push_url || "").trim().slice(0, 400);
   const startOnActivate = body.start_on_activate === true;
+  const permissions = normalizeSupportPermissions({
+    can_unlock_features: body.can_unlock_features !== false,
+    can_create_keys: body.can_create_keys === true,
+    can_manage_keys: body.can_manage_keys === true,
+  });
 
   const durationMs = ((days * 24 + hours) * 60 + minutes) * 60 * 1000;
   if (durationMs <= 0) {
@@ -4953,6 +5544,7 @@ async function handleAdminSupportGenerateKey(req, env) {
       machine_ids: [],
       disabled: false,
       last_seen_at: 0,
+      permissions,
     });
     keys.push(key);
   }
@@ -4963,7 +5555,24 @@ async function handleAdminSupportGenerateKey(req, env) {
     agent_name: agentName,
     duration_label: durationLabel,
     max_devices: maxDevices,
+    permissions,
   });
+}
+
+async function handleAdminSupportUpdatePerms(req, env) {
+  const guard = await requireAdmin(req, env);
+  if (guard.res) return guard.res;
+  const body = await req.json().catch(() => ({}));
+  const key = String(body.key || "").trim().toUpperCase();
+  const sup = await getSupportKey(env, key);
+  if (!sup) return json({ error: "Key Support không tồn tại" }, 404);
+  sup.permissions = normalizeSupportPermissions({
+    can_unlock_features: body.can_unlock_features === true,
+    can_create_keys: body.can_create_keys === true,
+    can_manage_keys: body.can_manage_keys === true,
+  });
+  await putSupportKey(env, key, sup);
+  return json({ success: true, permissions: sup.permissions });
 }
 
 async function handleAdminSupportList(req, env) {
@@ -5092,6 +5701,7 @@ export default {
         case "/admin/extend":               return await handleExtendKey(req, env);
         case "/admin/reset_hwid":           return await handleResetHwid(req, env);
         case "/admin/toggle":               return await handleToggleKey(req, env);
+        case "/admin/update_features":      return await handleAdminUpdateFeatures(req, env);
         case "/admin/delete":               return await handleDeleteKey(req, env);
         case "/admin/security/get":         return await handleSecGet(req, env);
         case "/admin/security/save":        return await handleSecSave(req, env);
@@ -5107,6 +5717,7 @@ export default {
         case "/admin/support/delete":       return await handleAdminSupportDelete(req, env);
         case "/admin/support/save_settings":return await handleAdminSupportSaveSettings(req, env);
         case "/admin/support/close_ticket": return await handleAdminSupportCloseTicket(req, env);
+        case "/admin/support/update_perms": return await handleAdminSupportUpdatePerms(req, env);
         // Main User App Endpoints
         case "/activate":                   return await handleActivate(req, env);
         case "/validate":                   return await handleConfig(req, env);
@@ -5136,6 +5747,9 @@ export default {
         case "/support-agent/upload-image": return await handleSupportAgentUploadImage(req, env);
         case "/support-agent/check-key":    return await handleSupportAgentCheckUserKey(req, env);
         case "/support-agent/register-push":return await handleSupportAgentRegisterPush(req, env);
+        case "/support-agent/update-user-features": return await handleSupportAgentUpdateUserFeatures(req, env);
+        case "/support-agent/create-user-key":      return await handleSupportAgentCreateUserKey(req, env);
+        case "/support-agent/reset-user-hwid":      return await handleSupportAgentResetUserHwid(req, env);
         default:                            return json({ error: "Not found" }, 404);
       }
     } catch (e) {

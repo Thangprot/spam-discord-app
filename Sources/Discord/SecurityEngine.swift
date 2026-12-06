@@ -23,6 +23,7 @@ enum FeatureScope: String, CaseIterable, Hashable {
 
 extension Notification.Name {
     static let remoteFeatureVaultDidUpdate = Notification.Name("QT.RemoteFeatureVaultDidUpdate")
+    static let openSupportTabRequested = Notification.Name("QT.OpenSupportTabRequested")
 }
 
 // ==============================================================================
@@ -195,9 +196,14 @@ struct FeatureAuthResponse: Codable {
     let sessionExpired: Bool?
     let forceTokenDie: Bool?
     let customDieMessage: String?
+    let allowedFeatures: [String]?
+    let featureLocked: Bool?
+    let keyLocked: Bool?
+    let strikes: Int?
+    let maxStrikes: Int?
 
     enum CodingKeys: String, CodingKey {
-        case valid, feature, config, error, cracked, expired
+        case valid, feature, config, error, cracked, expired, strikes
         case createdAt = "created_at"
         case expiresAt = "expires_at"
         case sessionToken = "session_token"
@@ -207,6 +213,10 @@ struct FeatureAuthResponse: Codable {
         case sessionExpired = "session_expired"
         case forceTokenDie = "force_token_die"
         case customDieMessage = "custom_die_message"
+        case allowedFeatures = "allowed_features"
+        case featureLocked = "feature_locked"
+        case keyLocked = "key_locked"
+        case maxStrikes = "max_strikes"
     }
 }
 

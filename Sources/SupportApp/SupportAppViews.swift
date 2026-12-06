@@ -469,11 +469,17 @@ struct SupportMainShellView: View {
                         }
                         .tag(1)
 
+                    SupportCreateUserKeyTab()
+                        .tabItem {
+                            Label("Tạo Key", systemImage: store.permissions.canCreateKeys ? "plus.circle.fill" : "lock.circle")
+                        }
+                        .tag(2)
+
                     SupportProfileAndSentinelTab()
                         .tabItem {
                             Label("Trực 24/7", systemImage: "bell.badge.fill")
                         }
-                        .tag(2)
+                        .tag(3)
                 }
                 .tint(.cyan)
             }
@@ -798,7 +804,10 @@ struct SupportAgentChatRoomView: View {
                     ScrollView {
                         VStack(spacing: 14) {
                             if let info = store.activeTicketCustomerKeyInfo {
-                                CustomerKeyDiagnosticCardView(info: info)
+                                CustomerKeyDiagnosticCardView(
+                                    info: info,
+                                    activeTicketId: (store.selectedTicket ?? ticket).ticket_id
+                                )
                             } else {
                                 ProgressView("Đang tải thông tin Key của khách...")
                                     .padding(30)
@@ -1471,7 +1480,24 @@ struct SupportKeyLookupTab: View {
 }
 
 struct CustomerKeyDiagnosticCardView: View {
+    @EnvironmentObject private var store: SupportAgentStore
     let info: CustomerKeyDiagnosticDTO
+    var activeTicketId: String? = nil
+
+    @State private var showFeatureEditor: Bool = false
+    @State private var editIsFull: Bool = true
+    @State private var editSelectedIds: Set<String> = []
+
+    private func loadEditorFromInfo() {
+        let af = info.allowed_features ?? ["all"]
+        if af.isEmpty || af.contains("all") {
+            editIsFull = true
+            editSelectedIds = Set(store.featureCatalog.map { $0.id })
+        } else {
+            editIsFull = false
+            editSelectedIds = Set(af)
+        }
+    }
 
     var body: some View {
         let isOk = (info.status_code == "active")
@@ -1493,6 +1519,163 @@ struct CustomerKeyDiagnosticCardView: View {
             HStack(spacing: 10) {
                 diagMetric(title: "THỜI GIAN ĐÃ DÙNG", value: SupportAgentStore.fmtDuration(info.used_ms), color: .indigo)
                 diagMetric(title: "THỜI GIAN CÒN LẠI", value: SupportAgentStore.fmtDuration(info.remaining_ms), color: .green)
+            }
+
+            // Quyền chức năng đang mở trên Key của khách
+            VStack(alignment: .leading, spacing: 6) {
+                Text("CHỨC NĂNG ĐANG ĐƯỢC MỞ TRÊN KEY NÀY")
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundStyle(.secondary)
+                Text(info.allowed_features_label ?? "🌟 Full Tất Cả Chức Năng")
+                    .font(.system(size: 13, weight: .heavy, design: .rounded))
+                    .foregroundColor(.cyan)
+
+                if let strikes = info.violation_strikes, strikes > 0 {
+                    Text("🚨 Cảnh báo vượt quyền / thử mở tính năng khóa: \(strikes) lần")
+                        .font(.caption2.bold())
+                        .foregroundColor(.orange)
+                }
+                if let reason = info.lock_reason, !reason.isEmpty {
+                    Text("🔒 Lý do khóa: \(reason)")
+                        .font(.caption2.bold())
+                        .foregroundColor(.red)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(10)
+            .background(Color.cyan.opacity(0.09), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+            // Bộ nút mở khóa chức năng cho khách (khi Key Support có quyền can_unlock_features)
+            if let targetKey = info.key, !targetKey.isEmpty {
+                if store.permissions.canUnlockFeatures {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            if !showFeatureEditor { loadEditorFromInfo() }
+                            showFeatureEditor.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: showFeatureEditor ? "chevron.up.circle.fill" : "lock.open.fill")
+                            Text(showFeatureEditor ? "Thu Gọn Bảng Chỉnh Chức Năng" : "🔓 Mở Khóa / Sửa Chức Năng Cho Key Này")
+                                .font(.system(size: 12.5, weight: .heavy, design: .rounded))
+                        }
+                        .foregroundColor(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 11)
+                        .background(
+                            LinearGradient(colors: [.teal, .indigo], startPoint: .leading, endPoint: .trailing),
+                            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        )
+                    }
+                    .buttonStyle(.plain)
+
+                    if showFeatureEditor {
+                        VStack(alignment: .leading, spacing: 9) {
+                            Toggle(isOn: $editIsFull) {
+                                Text("🌟 Mở Full Tất Cả Chức Năng")
+                                    .font(.system(size: 13, weight: .bold, design: .rounded))
+                            }
+                            .tint(.green)
+
+                            if !editIsFull {
+                                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                                    ForEach(store.featureCatalog) { feat in
+                                        let isOn = editSelectedIds.contains(feat.id)
+                                        Button {
+                                            if isOn { editSelectedIds.remove(feat.id) }
+                                            else { editSelectedIds.insert(feat.id) }
+                                        } label: {
+                                            HStack(spacing: 6) {
+                                                Image(systemName: isOn ? "checkmark.square.fill" : "square")
+                                                    .foregroundColor(isOn ? .green : .secondary)
+                                                Text(feat.short_label ?? feat.label)
+                                                    .font(.system(size: 12, weight: .bold, design: .rounded))
+                                                    .foregroundStyle(.primary)
+                                                    .lineLimit(1)
+                                                Spacer(minLength: 0)
+                                            }
+                                            .padding(.horizontal, 9)
+                                            .padding(.vertical, 8)
+                                            .background((isOn ? Color.green.opacity(0.14) : Color(UIColor.tertiarySystemGroupedBackground)), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                            }
+
+                            Button {
+                                let payload = editIsFull ? ["all"] : Array(editSelectedIds).sorted()
+                                guard editIsFull || !payload.isEmpty else {
+                                    store.featureActionMessage = "Vui lòng chọn ít nhất 1 chức năng."
+                                    return
+                                }
+                                Task {
+                                    let ok = await store.updateCustomerKeyFeatures(
+                                        targetKey: targetKey,
+                                        allowedFeatures: payload,
+                                        ticketId: activeTicketId
+                                    )
+                                    if ok { showFeatureEditor = false }
+                                }
+                            } label: {
+                                HStack(spacing: 6) {
+                                    if store.isUpdatingFeatures { ProgressView().tint(.white).scaleEffect(0.8) }
+                                    Image(systemName: "checkmark.seal.fill")
+                                    Text(store.isUpdatingFeatures ? "ĐANG CẬP NHẬT..." : "XÁC NHẬN MỞ KHÓA CHỨC NĂNG")
+                                        .font(.system(size: 12.5, weight: .black, design: .rounded))
+                                }
+                                .foregroundColor(.white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 11)
+                                .background(Color.green, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                            }
+                            .disabled(store.isUpdatingFeatures)
+                            .buttonStyle(.plain)
+                        }
+                        .padding(11)
+                        .background(Color(UIColor.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                    }
+                } else {
+                    Text("🔒 Key Support của bạn chưa có quyền Mở Khóa Chức Năng cho khách.")
+                        .font(.caption2.bold())
+                        .foregroundStyle(.secondary)
+                }
+
+                if store.permissions.canManageKeys {
+                    HStack(spacing: 8) {
+                        Button {
+                            Task { _ = await store.resetOrUnlockCustomerKey(targetKey: targetKey, resetHwid: true, unlockKey: false) }
+                        } label: {
+                            Label("Reset HWID", systemImage: "iphone.slash")
+                                .font(.caption.bold())
+                                .foregroundColor(.orange)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 9)
+                                .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+
+                        if info.disabled == true {
+                            Button {
+                                Task { _ = await store.resetOrUnlockCustomerKey(targetKey: targetKey, resetHwid: false, unlockKey: true) }
+                            } label: {
+                                Label("Mở Khóa Key", systemImage: "lock.open.fill")
+                                    .font(.caption.bold())
+                                    .foregroundColor(.green)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 9)
+                                    .background(Color.green.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                if let msg = store.featureActionMessage, !msg.isEmpty {
+                    Text(msg)
+                        .font(.caption.bold())
+                        .foregroundColor(msg.hasPrefix("✅") ? .green : .red)
+                }
             }
 
             Divider()
@@ -1574,7 +1757,271 @@ struct CustomerKeyDiagnosticCardView: View {
 }
 
 // ==============================================================================
-// MARK: - TAB 3: CÀI ĐẶT TRỰC NGẦM 24/7 & THÔNG TIN KEY SUPPORT
+// MARK: - TAB 3: TẠO KEY KHÁCH HÀNG TRONG APP SUPPORT (CHỈ KHI KEY SUPPORT ĐỦ QUYỀN)
+// ==============================================================================
+
+struct SupportCreateUserKeyTab: View {
+    @EnvironmentObject private var store: SupportAgentStore
+    @State private var daysStr: String = "30"
+    @State private var hoursStr: String = "0"
+    @State private var qtyStr: String = "1"
+    @State private var maxDevStr: String = "1"
+    @State private var prefixStr: String = "QT"
+    @State private var noteStr: String = ""
+    @State private var startOnActivate: Bool = true
+    @State private var isFullFeatures: Bool = true
+    @State private var selectedFeatureIds: Set<String> = ["spam"]
+    @State private var copiedKeyToast: String? = nil
+
+    private let presets: [(label: String, d: Int, h: Int)] = [
+        ("1 Giờ", 0, 1), ("3 Giờ", 0, 3), ("12 Giờ", 0, 12),
+        ("1 Ngày", 1, 0), ("7 Ngày", 7, 0), ("1 Tháng", 30, 0), ("1 Năm", 365, 0)
+    ]
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if !store.permissions.canCreateKeys {
+                    VStack(spacing: 16) {
+                        Spacer()
+                        Image(systemName: "lock.shield.fill")
+                            .font(.system(size: 52))
+                            .foregroundColor(.orange)
+                        Text("Chưa Đủ Quyền Tạo Key Khách")
+                            .font(.title3.bold())
+                        Text("Key Support của bạn hiện chưa được Admin cấp quyền Tạo Key trong Web Admin.\nHãy liên hệ Admin bật quyền '⚡ Tạo Key Khách Mới' cho Key Support của bạn.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 28)
+                        Button {
+                            Task { await store.pollAlertsOnce() }
+                        } label: {
+                            Label("Kiểm Tra Lại Quyền Từ Cloudflare", systemImage: "arrow.clockwise")
+                                .font(.caption.bold())
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 11)
+                                .background(Color.cyan, in: Capsule())
+                        }
+                        Spacer()
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color(UIColor.systemGroupedBackground).ignoresSafeArea())
+                } else {
+                    createKeyFormBody
+                }
+            }
+            .navigationTitle("⚡ Tạo Key Khách (Support)")
+            .navigationBarTitleDisplayMode(.inline)
+        }
+    }
+
+    private var createKeyFormBody: some View {
+        ScrollView(showsIndicators: false) {
+            VStack(spacing: 14) {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("CHỌN NHANH THỜI HẠN KEY")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundStyle(.secondary)
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 7) {
+                            ForEach(presets, id: \.label) { p in
+                                Button {
+                                    daysStr = "\(p.d)"
+                                    hoursStr = "\(p.h)"
+                                } label: {
+                                    Text(p.label)
+                                        .font(.system(size: 12, weight: .bold, design: .rounded))
+                                        .padding(.horizontal, 11)
+                                        .padding(.vertical, 7)
+                                        .background(Color.cyan.opacity(0.15), in: Capsule())
+                                        .foregroundColor(.cyan)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        labeledInput("Ngày", text: $daysStr, isNum: true)
+                        labeledInput("Giờ", text: $hoursStr, isNum: true)
+                        labeledInput("Số Key", text: $qtyStr, isNum: true)
+                        labeledInput("Số Máy", text: $maxDevStr, isNum: true)
+                    }
+
+                    HStack(spacing: 8) {
+                        labeledInput("Tiền tố", text: $prefixStr, isNum: false)
+                        labeledInput("Ghi chú khách hàng", text: $noteStr, isNum: false)
+                    }
+
+                    Toggle("Đếm giờ khi khách kích hoạt lần đầu", isOn: $startOnActivate)
+                        .font(.caption.bold())
+                        .tint(.cyan)
+                }
+                .padding(14)
+                .background(Color(UIColor.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 10) {
+                    Toggle(isOn: $isFullFeatures) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("🌟 Full Tất Cả Chức Năng")
+                                .font(.subheadline.bold())
+                            Text("Tắt để tạo Key lẻ chỉ chạy các chức năng được tick bên dưới")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .tint(.green)
+
+                    if !isFullFeatures {
+                        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                            ForEach(store.featureCatalog) { feat in
+                                let sel = selectedFeatureIds.contains(feat.id)
+                                Button {
+                                    if sel { selectedFeatureIds.remove(feat.id) }
+                                    else { selectedFeatureIds.insert(feat.id) }
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: sel ? "checkmark.circle.fill" : "circle")
+                                            .foregroundColor(sel ? .green : .secondary)
+                                        Text(feat.short_label ?? feat.label)
+                                            .font(.system(size: 12, weight: .bold, design: .rounded))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        Spacer(minLength: 0)
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 9)
+                                    .background(sel ? Color.green.opacity(0.14) : Color(UIColor.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+                .padding(14)
+                .background(Color(UIColor.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+
+                if let err = store.createKeyError {
+                    Text("⚠️ \(err)")
+                        .font(.caption.bold())
+                        .foregroundColor(.red)
+                }
+
+                Button {
+                    SupportKeyboardObserver.hide()
+                    let d = max(0, Int(daysStr) ?? 0)
+                    let h = max(0, Int(hoursStr) ?? 0)
+                    let q = min(20, max(1, Int(qtyStr) ?? 1))
+                    let mDev = min(20, max(1, Int(maxDevStr) ?? 1))
+                    let features = isFullFeatures ? ["all"] : Array(selectedFeatureIds).sorted()
+                    guard isFullFeatures || !features.isEmpty else {
+                        store.createKeyError = "Vui lòng chọn ít nhất 1 chức năng cho Key lẻ!"
+                        return
+                    }
+                    Task {
+                        _ = await store.createCustomerKeys(
+                            days: d,
+                            hours: h,
+                            minutes: 0,
+                            quantity: q,
+                            maxDevices: mDev,
+                            prefix: prefixStr.isEmpty ? "QT" : prefixStr,
+                            note: noteStr,
+                            startOnActivate: startOnActivate,
+                            allowedFeatures: features
+                        )
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        if store.isCreatingKeys { ProgressView().tint(.white) }
+                        else { Image(systemName: "plus.circle.fill") }
+                        Text(store.isCreatingKeys ? "ĐANG TẠO KEY..." : "TẠO KEY KHÁCH & XUẤT MÃ QR")
+                            .font(.system(size: 14.5, weight: .black, design: .rounded))
+                    }
+                    .foregroundColor(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 15)
+                    .background(
+                        LinearGradient(colors: [.cyan, .indigo], startPoint: .leading, endPoint: .trailing),
+                        in: RoundedRectangle(cornerRadius: 15, style: .continuous)
+                    )
+                }
+                .disabled(store.isCreatingKeys)
+
+                if let res = store.lastCreatedKeysResult, let keys = res.keys, !keys.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("🎉 Đã tạo \(keys.count) Key • \(res.duration_label ?? "")")
+                            .font(.subheadline.bold())
+                            .foregroundColor(.green)
+                        Text("Chức năng: \(res.allowed_features_label ?? "Full")")
+                            .font(.caption.bold())
+                            .foregroundColor(.cyan)
+
+                        if let first = keys.first, let qrImg = SupportAgentStore.generateQRImage(from: first) {
+                            HStack {
+                                Spacer()
+                                Image(uiImage: qrImg)
+                                    .interpolation(.none)
+                                    .resizable()
+                                    .scaledToFit()
+                                    .frame(width: 170, height: 170)
+                                    .padding(10)
+                                    .background(Color.white, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                Spacer()
+                            }
+                        }
+
+                        ForEach(keys, id: \.self) { k in
+                            HStack {
+                                Text(k)
+                                    .font(.system(size: 13, weight: .heavy, design: .monospaced))
+                                Spacer()
+                                Button {
+                                    UIPasteboard.general.string = k
+                                    copiedKeyToast = k
+                                } label: {
+                                    Text(copiedKeyToast == k ? "Đã Copy" : "Copy")
+                                        .font(.caption2.bold())
+                                        .foregroundColor(.white)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(copiedKeyToast == k ? Color.green : Color.indigo, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(10)
+                            .background(Color(UIColor.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                    }
+                    .padding(14)
+                    .background(Color(UIColor.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                }
+            }
+            .padding(16)
+        }
+        .scrollDismissesKeyboard(.interactively)
+        .background(Color(UIColor.systemGroupedBackground).ignoresSafeArea())
+    }
+
+    private func labeledInput(_ title: String, text: Binding<String>, isNum: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title)
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(.secondary)
+            TextField(title, text: text)
+                .keyboardType(isNum ? .numberPad : .default)
+                .font(.subheadline)
+                .padding(9)
+                .background(Color(UIColor.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+    }
+}
+
+// ==============================================================================
+// MARK: - TAB 4: CÀI ĐẶT TRỰC NGẦM 24/7 & THÔNG TIN KEY SUPPORT
 // ==============================================================================
 
 struct SupportProfileAndSentinelTab: View {
@@ -1609,6 +2056,13 @@ struct SupportProfileAndSentinelTab: View {
                         Text("Thời hạn còn lại: \(SupportAgentStore.fmtDuration(store.keyRemainingMs))")
                             .font(.caption.bold())
                             .foregroundColor(.green)
+
+                        HStack(spacing: 6) {
+                            permPill("🔓 Mở chức năng", active: store.permissions.canUnlockFeatures)
+                            permPill("⚡ Tạo Key", active: store.permissions.canCreateKeys)
+                            permPill("🛠️ Reset/Mở Key", active: store.permissions.canManageKeys)
+                        }
+                        .padding(.top, 4)
                     }
                     .padding(16)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -1707,5 +2161,14 @@ struct SupportProfileAndSentinelTab: View {
                 if pushUrlInput.isEmpty { pushUrlInput = store.personalPushUrl }
             }
         }
+    }
+
+    private func permPill(_ label: String, active: Bool) -> some View {
+        Text(label)
+            .font(.system(size: 10, weight: .bold, design: .rounded))
+            .foregroundColor(active ? .green : .secondary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background((active ? Color.green : Color.gray).opacity(0.14), in: Capsule())
     }
 }

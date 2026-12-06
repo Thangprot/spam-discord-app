@@ -15,6 +15,7 @@ extension ModuleSealShards {
 }
 struct MainTabView: View {
     @ObservedObject private var nowPlaying = NowPlayingHelper.shared
+    @ObservedObject private var license = LicenseManager.shared
     @State private var selectedTab: Int = 0
     @State private var loadedTabs: Set<Int> = [0]
 
@@ -31,33 +32,63 @@ struct MainTabView: View {
         ZStack(alignment: .bottom) {
             ZStack {
                 if loadedTabs.contains(0) {
-                    SpamView()
-                        .opacity(selectedTab == 0 ? 1 : 0)
-                        .allowsHitTesting(selectedTab == 0)
+                    Group {
+                        if license.isFeatureUnlocked(.spam) {
+                            SpamView()
+                        } else {
+                            FeatureLockedOverlayView(featureTitle: "Spam Tin Nhắn", icon: "paperplane.fill", color: .blue)
+                        }
+                    }
+                    .opacity(selectedTab == 0 ? 1 : 0)
+                    .allowsHitTesting(selectedTab == 0)
                 }
 
                 if loadedTabs.contains(1) {
-                    TokenListView()
-                        .opacity(selectedTab == 1 ? 1 : 0)
-                        .allowsHitTesting(selectedTab == 1)
+                    Group {
+                        if license.isFeatureUnlocked(.tokens) {
+                            TokenListView()
+                        } else {
+                            FeatureLockedOverlayView(featureTitle: "Quản Lý Token", icon: "person.2.fill", color: .teal)
+                        }
+                    }
+                    .opacity(selectedTab == 1 ? 1 : 0)
+                    .allowsHitTesting(selectedTab == 1)
                 }
 
                 if loadedTabs.contains(2) {
-                    VoiceRoomTabView()
-                        .opacity(selectedTab == 2 ? 1 : 0)
-                        .allowsHitTesting(selectedTab == 2)
+                    Group {
+                        if license.isFeatureUnlocked(.voice) || license.isFeatureUnlocked(.music) || license.isFeatureUnlocked(.liveMic) {
+                            VoiceRoomTabView()
+                        } else {
+                            FeatureLockedOverlayView(featureTitle: "Voice • Xả Nhạc • Live Mic", icon: "waveform.circle.fill", color: .purple)
+                        }
+                    }
+                    .opacity(selectedTab == 2 ? 1 : 0)
+                    .allowsHitTesting(selectedTab == 2)
                 }
 
                 if loadedTabs.contains(3) {
-                    FakeGameTabView()
-                        .opacity(selectedTab == 3 ? 1 : 0)
-                        .allowsHitTesting(selectedTab == 3)
+                    Group {
+                        if license.isFeatureUnlocked(.fakeGame) {
+                            FakeGameTabView()
+                        } else {
+                            FeatureLockedOverlayView(featureTitle: "Fake Game Rich Presence", icon: "gamecontroller.fill", color: .green)
+                        }
+                    }
+                    .opacity(selectedTab == 3 ? 1 : 0)
+                    .allowsHitTesting(selectedTab == 3)
                 }
 
                 if loadedTabs.contains(4) {
-                    NukeTabView()
-                        .opacity(selectedTab == 4 ? 1 : 0)
-                        .allowsHitTesting(selectedTab == 4)
+                    Group {
+                        if license.isFeatureUnlocked(.botNuke) || license.isFeatureUnlocked(.userNuke) {
+                            NukeTabView()
+                        } else {
+                            FeatureLockedOverlayView(featureTitle: "Bot Nuke & User Nuke", icon: "flame.fill", color: .red)
+                        }
+                    }
+                    .opacity(selectedTab == 4 ? 1 : 0)
+                    .allowsHitTesting(selectedTab == 4)
                 }
 
                 if loadedTabs.contains(5) {
@@ -85,6 +116,9 @@ struct MainTabView: View {
                 }
             }
             .ignoresSafeArea(.keyboard, edges: .bottom)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .openSupportTabRequested)) { _ in
+            selectTabSynchronously(5)
         }
     }
 }
@@ -2289,6 +2323,7 @@ struct SendView: View {
 struct NukeTabView: View {
     @EnvironmentObject var bot: BotManager
     @EnvironmentObject var userNuke: UserNukeManager
+    @ObservedObject private var license = LicenseManager.shared
     @State private var mode: Mode = .bot
     enum Mode { case bot, user }
 
@@ -2335,9 +2370,17 @@ struct NukeTabView: View {
                     .padding(.bottom, 10)
 
                     if mode == .bot {
-                        BotNukeView()
+                        if license.isFeatureUnlocked(.botNuke) {
+                            BotNukeView()
+                        } else {
+                            FeatureLockedOverlayView(featureTitle: "Bot Nuke Server", icon: "cpu.fill", color: .red)
+                        }
                     } else {
-                        UserNukeView()
+                        if license.isFeatureUnlocked(.userNuke) {
+                            UserNukeView()
+                        } else {
+                            FeatureLockedOverlayView(featureTitle: "User Nuke Server", icon: "flame.fill", color: .pink)
+                        }
                     }
                 }
             }

@@ -23,6 +23,10 @@ struct SupportKeyInspectionDTO: Codable, Equatable {
     let max_devices: Int?
     let used_devices: Int?
     let note: String?
+    let allowed_features: [String]?
+    let allowed_features_label: String?
+    let violation_strikes: Int?
+    let lock_reason: String?
     let error: String?
 }
 
@@ -238,6 +242,9 @@ final class UserSupportManager: ObservableObject {
             if let info = resp.key_info {
                 self.keyInfo = info
                 self.errorMessage = nil
+                if let af = info.allowed_features {
+                    LicenseManager.shared.applyAllowedFeatures(af, label: info.allowed_features_label)
+                }
             } else if let err = resp.error {
                 self.errorMessage = err
             }
@@ -261,6 +268,9 @@ final class UserSupportManager: ObservableObject {
             }
             if let kInfo = resp.key_info {
                 self.keyInfo = kInfo
+                if let af = kInfo.allowed_features {
+                    LicenseManager.shared.applyAllowedFeatures(af, label: kInfo.allowed_features_label)
+                }
             }
 
             let prevTicketId = self.currentTicket?.ticket_id
@@ -728,6 +738,17 @@ struct UserSupportTabView: View {
                 Text("Hết hạn: \(UserSupportManager.formatEpochMs(info.expires_at))")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.secondary)
+
+                HStack(spacing: 6) {
+                    Image(systemName: "puzzlepiece.extension.fill")
+                        .font(.system(size: 11))
+                        .foregroundColor(.cyan)
+                    Text("Chức năng đang mở: \(info.allowed_features_label ?? license.allowedFeaturesLabel)")
+                        .font(.system(size: 11.5, weight: .bold, design: .rounded))
+                        .foregroundColor(.cyan)
+                        .lineLimit(2)
+                }
+                .padding(.top, 2)
             } else {
                 Text("Bấm \"Làm mới\" để kiểm tra trực tiếp thời gian đã dùng & hạn Key từ máy chủ Cloudflare.")
                     .font(.caption)

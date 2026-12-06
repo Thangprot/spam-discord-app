@@ -219,6 +219,7 @@ struct ModernBottomTabBar: View {
     @Binding var selectedTab: Int
     var onSelect: ((Int) -> Void)? = nil
     @ObservedObject private var support = UserSupportManager.shared
+    @ObservedObject private var license = LicenseManager.shared
 
     private let items: [(index: Int, title: String, icon: String, activeColor: Color)] = [
         (0, "Spam", "paperplane.fill", Color(red: 0.28, green: 0.39, blue: 0.98)),
@@ -230,10 +231,22 @@ struct ModernBottomTabBar: View {
         (6, "Info", "sparkles", Color(red: 0.56, green: 0.32, blue: 0.96))
     ]
 
+    private func isTabLocked(_ index: Int) -> Bool {
+        switch index {
+        case 0: return !license.isFeatureUnlocked(.spam)
+        case 1: return !license.isFeatureUnlocked(.tokens)
+        case 2: return !license.isFeatureUnlocked(.voice) && !license.isFeatureUnlocked(.music) && !license.isFeatureUnlocked(.liveMic)
+        case 3: return !license.isFeatureUnlocked(.fakeGame)
+        case 4: return !license.isFeatureUnlocked(.botNuke) && !license.isFeatureUnlocked(.userNuke)
+        default: return false
+        }
+    }
+
     var body: some View {
         HStack(spacing: 0) {
             ForEach(items, id: \.index) { item in
                 let isSelected = (selectedTab == item.index)
+                let locked = isTabLocked(item.index)
                 Button {
                     if let onSelect = onSelect {
                         onSelect(item.index)
@@ -245,10 +258,15 @@ struct ModernBottomTabBar: View {
                         ZStack(alignment: .topTrailing) {
                             Image(systemName: item.icon)
                                 .font(.system(size: isSelected ? 16.5 : 15.5, weight: isSelected ? .bold : .medium))
-                                .foregroundColor(isSelected ? item.activeColor : .secondary)
+                                .foregroundColor(locked ? .secondary.opacity(0.45) : (isSelected ? item.activeColor : .secondary))
                                 .frame(height: 20)
 
-                            if item.index == 5 && support.unreadBadgeCount > 0 {
+                            if locked {
+                                Image(systemName: "lock.fill")
+                                    .font(.system(size: 8.5, weight: .bold))
+                                    .foregroundColor(.orange)
+                                    .offset(x: 6, y: -3)
+                            } else if item.index == 5 && support.unreadBadgeCount > 0 {
                                 Circle()
                                     .fill(Color.red)
                                     .frame(width: 8, height: 8)
@@ -257,7 +275,7 @@ struct ModernBottomTabBar: View {
                         }
                         Text(item.title)
                             .font(.system(size: 9.0, weight: isSelected ? .bold : .medium, design: .rounded))
-                            .foregroundColor(isSelected ? item.activeColor : .secondary)
+                            .foregroundColor(locked ? .secondary.opacity(0.55) : (isSelected ? item.activeColor : .secondary))
                             .lineLimit(1)
                             .minimumScaleFactor(0.7)
                     }
@@ -275,6 +293,104 @@ struct ModernBottomTabBar: View {
                 .fill(Color.primary.opacity(0.08))
                 .frame(height: 0.5)
         }
+    }
+}
+
+struct FeatureLockedOverlayView: View {
+    let featureTitle: String
+    let icon: String
+    let color: Color
+    @ObservedObject private var license = LicenseManager.shared
+    @State private var isRefreshing = false
+
+    var body: some View {
+        VStack(spacing: 18) {
+            Spacer(minLength: 20)
+
+            ZStack {
+                Circle()
+                    .fill(color.opacity(0.14))
+                    .frame(width: 84, height: 84)
+                Image(systemName: icon)
+                    .font(.system(size: 34, weight: .bold))
+                    .foregroundColor(color.opacity(0.65))
+                Image(systemName: "lock.shield.fill")
+                    .font(.system(size: 24, weight: .bold))
+                    .foregroundColor(.orange)
+                    .offset(x: 24, y: 24)
+            }
+
+            VStack(spacing: 6) {
+                Text("🔒 \(featureTitle) Đang Bị Khóa")
+                    .font(.system(size: 19, weight: .black, design: .rounded))
+                    .multilineTextAlignment(.center)
+                Text("Key của bạn là Key thuê lẻ chức năng — chỉ sử dụng được các chức năng đã đăng ký. Mọi hành vi cố vượt quyền sẽ bị Cloudflare từ chối và tự động khóa Key.")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 12)
+            }
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text("CHỨC NĂNG HIỆN ĐÃ MỞ TRÊN KEY CỦA BẠN")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(.secondary)
+                Text(license.allowedFeaturesLabel)
+                    .font(.system(size: 13.5, weight: .heavy, design: .rounded))
+                    .foregroundColor(.cyan)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(13)
+            .background(Color(UIColor.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Color.cyan.opacity(0.25), lineWidth: 1))
+
+            Button {
+                NotificationCenter.default.post(name: .openSupportTabRequested, object: nil)
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "headphones.circle.fill")
+                        .font(.system(size: 17, weight: .bold))
+                    Text("Nhắn Đội Support Mở Khóa Thêm Chức Năng")
+                        .font(.system(size: 14, weight: .heavy, design: .rounded))
+                }
+                .foregroundColor(.white)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 14)
+                .background(
+                    LinearGradient(colors: [.cyan, .indigo], startPoint: .leading, endPoint: .trailing),
+                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                )
+                .shadow(color: Color.cyan.opacity(0.32), radius: 8, y: 3)
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                guard !isRefreshing else { return }
+                isRefreshing = true
+                Task {
+                    await license.refreshStatus(force: true)
+                    isRefreshing = false
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    if isRefreshing { ProgressView().scaleEffect(0.8) }
+                    else { Image(systemName: "arrow.clockwise") }
+                    Text("Đã được Support mở khóa? Kiểm tra lại ngay")
+                        .font(.caption.bold())
+                }
+                .foregroundColor(.green)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 11)
+                .background(Color.green.opacity(0.13), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+            .buttonStyle(.plain)
+
+            Spacer(minLength: 30)
+        }
+        .padding(.horizontal, 20)
+        .padding(.bottom, 80)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(UIColor.systemGroupedBackground).ignoresSafeArea())
     }
 }
 
