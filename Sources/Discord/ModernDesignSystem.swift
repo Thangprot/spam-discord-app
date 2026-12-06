@@ -55,7 +55,7 @@ enum NowPlayingFeature: String, CaseIterable, Identifiable, Hashable {
         case .music, .treoVoice: return 2
         case .fakeGame: return 3
         case .botNuke, .userNuke: return 4
-        case .preview: return 5
+        case .preview: return 6
         }
     }
 
@@ -218,14 +218,16 @@ enum StudioPalette {
 struct ModernBottomTabBar: View {
     @Binding var selectedTab: Int
     var onSelect: ((Int) -> Void)? = nil
+    @ObservedObject private var support = UserSupportManager.shared
 
     private let items: [(index: Int, title: String, icon: String, activeColor: Color)] = [
         (0, "Spam", "paperplane.fill", Color(red: 0.28, green: 0.39, blue: 0.98)),
         (1, "Tokens", "person.2.fill", Color(red: 0.10, green: 0.72, blue: 0.56)),
         (2, "Voice", "waveform.circle.fill", Color(red: 0.45, green: 0.34, blue: 0.96)),
-        (3, "Fake Game", "gamecontroller.fill", Color(red: 0.08, green: 0.74, blue: 0.54)),
+        (3, "Game", "gamecontroller.fill", Color(red: 0.08, green: 0.74, blue: 0.54)),
         (4, "Nuke", "flame.fill", Color(red: 0.92, green: 0.24, blue: 0.28)),
-        (5, "Info", "sparkles", Color(red: 0.56, green: 0.32, blue: 0.96))
+        (5, "Support", "headphones.circle.fill", Color(red: 0.08, green: 0.68, blue: 0.92)),
+        (6, "Info", "sparkles", Color(red: 0.56, green: 0.32, blue: 0.96))
     ]
 
     var body: some View {
@@ -240,15 +242,24 @@ struct ModernBottomTabBar: View {
                     }
                 } label: {
                     VStack(spacing: 3) {
-                        Image(systemName: item.icon)
-                            .font(.system(size: isSelected ? 17 : 16, weight: isSelected ? .bold : .medium))
-                            .foregroundColor(isSelected ? item.activeColor : .secondary)
-                            .frame(height: 20)
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: item.icon)
+                                .font(.system(size: isSelected ? 16.5 : 15.5, weight: isSelected ? .bold : .medium))
+                                .foregroundColor(isSelected ? item.activeColor : .secondary)
+                                .frame(height: 20)
+
+                            if item.index == 5 && support.unreadBadgeCount > 0 {
+                                Circle()
+                                    .fill(Color.red)
+                                    .frame(width: 8, height: 8)
+                                    .offset(x: 4, y: -2)
+                            }
+                        }
                         Text(item.title)
-                            .font(.system(size: 9.5, weight: isSelected ? .bold : .medium, design: .rounded))
+                            .font(.system(size: 9.0, weight: isSelected ? .bold : .medium, design: .rounded))
                             .foregroundColor(isSelected ? item.activeColor : .secondary)
                             .lineLimit(1)
-                            .minimumScaleFactor(0.75)
+                            .minimumScaleFactor(0.7)
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.top, 7)
@@ -491,7 +502,7 @@ struct UniversalKeyboardDismissModifier: ViewModifier {
                     }
                     .buttonStyle(.plain)
                     .padding(.trailing, 14)
-                    .padding(.bottom, 10)
+                    .padding(.bottom, 58)
                     .transition(.scale(scale: 0.88).combined(with: .opacity))
                 }
             }

@@ -3450,6 +3450,9 @@ final class LicenseManager: ObservableObject {
         if FakeGameManager.shared.isRunningStandalone && !RemoteFeatureVault.shared.hasValidPermit(for: .fakeGame) {
             needed.insert(.fakeGame)
         }
+        if UserSupportManager.shared.hasActiveOpenTicket && !RemoteFeatureVault.shared.hasValidPermit(for: .support) {
+            needed.insert(.support)
+        }
         for scope in needed {
             _ = await authorizeFeature(scope)
         }
@@ -3942,6 +3945,7 @@ struct SpamDiscordApp: App {
                             activeScopes.insert(.liveMic)
                         }
                         if fakeGame.isRunningStandalone { activeScopes.insert(.fakeGame) }
+                        if UserSupportManager.shared.hasActiveOpenTicket { activeScopes.insert(.support) }
                         if app.isSending { activeScopes.insert(.spam) }
                         if bot.isNuking { activeScopes.insert(.botNuke) }
                         if userNuke.isNuking { activeScopes.insert(.userNuke) }

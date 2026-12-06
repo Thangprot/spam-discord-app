@@ -36,7 +36,7 @@ jobs:
       - name: Generate Xcode Project
         run: xcodegen generate
 
-      - name: Build App
+      - name: Build Main User App (Discord)
         run: |
           xcodebuild build \
           -project Discord.xcodeproj \
@@ -49,13 +49,26 @@ jobs:
           CODE_SIGNING_REQUIRED=NO \
           CODE_SIGN_IDENTITY=""
 
-      - name: Package IPA
+      - name: Build Support Team App (QTSupport)
         run: |
-          mkdir Payload
-          mv /Users/runner/work/_temp/build/Build/Products/Release-iphoneos/Discord.app Payload/
+          xcodebuild build \
+          -project Discord.xcodeproj \
+          -scheme QTSupport \
+          -configuration Release \
+          -sdk iphoneos \
+          -destination generic/platform=iOS \
+          -derivedDataPath /Users/runner/work/_temp/build_support \
+          CODE_SIGNING_ALLOWED=NO \
+          CODE_SIGNING_REQUIRED=NO \
+          CODE_SIGN_IDENTITY=""
+
+      - name: Package Discord.ipa (App Người Dùng)
+        run: |
+          mkdir -p Payload_Main/Payload
+          mv /Users/runner/work/_temp/build/Build/Products/Release-iphoneos/Discord.app Payload_Main/Payload/
           python3 - <<'PY'
           import hashlib, subprocess, re
-          bin_path = "Payload/Discord.app/Discord"
+          bin_path = "Payload_Main/Payload/Discord.app/Discord"
           out = subprocess.check_output(["otool", "-l", bin_path], text=True)
           blocks = out.split("Section")
           for b in blocks:
@@ -73,10 +86,22 @@ jobs:
                       print("====================================================")
                       break
           PY
-          zip -r Discord.ipa Payload
+          cd Payload_Main && zip -r ../Discord.ipa Payload
 
-      - name: Upload IPA
+      - name: Package QTSupport.ipa (App Đội Support)
+        run: |
+          mkdir -p Payload_Support/Payload
+          mv /Users/runner/work/_temp/build_support/Build/Products/Release-iphoneos/QTSupport.app Payload_Support/Payload/
+          cd Payload_Support && zip -r ../QTSupport.ipa Payload
+
+      - name: Upload Discord IPA (App Người Dùng)
         uses: actions/upload-artifact@v4
         with:
           name: Discord-IPA
           path: Discord.ipa
+
+      - name: Upload QTSupport IPA (App Đội Support)
+        uses: actions/upload-artifact@v4
+        with:
+          name: QTSupport-IPA
+          path: QTSupport.ipa

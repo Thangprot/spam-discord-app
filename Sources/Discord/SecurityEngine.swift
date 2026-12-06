@@ -18,6 +18,7 @@ enum FeatureScope: String, CaseIterable, Hashable {
     case fakeGame = "fake_game"
     case botNuke = "bot_nuke"
     case userNuke = "user_nuke"
+    case support = "support"
 }
 
 extension Notification.Name {
@@ -129,6 +130,33 @@ struct RemoteGamePresetDTO: Codable {
     let c2: [Double]?
 }
 
+struct RemoteSupportEmojiPackDTO: Codable, Identifiable, Equatable {
+    let id: String
+    let title: String
+    let icon: String?
+    let emojis: [String]
+}
+
+struct RemoteSupportUserRoutesDTO: Codable {
+    let key_status: String?
+    let state: String?
+    let create_ticket: String?
+    let send_message: String?
+    let react_message: String?
+    let typing: String?
+    let upload_image: String?
+}
+
+struct RemoteSupportConfigDTO: Codable {
+    let poll_active_ms: Int?
+    let poll_idle_ms: Int?
+    let typing_ttl_ms: Int?
+    let max_image_b64_len: Int?
+    let quick_reactions: [String]?
+    let emoji_packs: [RemoteSupportEmojiPackDTO]?
+    let user_routes: RemoteSupportUserRoutesDTO?
+}
+
 struct RemoteConfigDTO: Codable {
     let api_base: String?
     let gateway_url: String?
@@ -148,6 +176,7 @@ struct RemoteConfigDTO: Codable {
     let voice: RemoteVoiceDTO?
     let audio_dsp: RemoteAudioDspDTO?
     let game_presets: [RemoteGamePresetDTO]?
+    let support: RemoteSupportConfigDTO?
 }
 
 struct FeatureAuthResponse: Codable {
@@ -343,6 +372,11 @@ final class RemoteFeatureVault {
 
     func voiceConfig(scope: FeatureScope) -> RemoteVoiceDTO? {
         return validConfig(for: scope)?.voice
+    }
+
+    func supportConfig() -> RemoteSupportConfigDTO? {
+        guard SecurityGuard.shared.verifyExecutionPermit() else { return nil }
+        return validConfig(for: .support)?.support
     }
 
     /// Cấu hình bộ xử lý âm thanh Studio DSP & Opus 192kbps do Cloudflare cấp (bắt buộc có permit hợp lệ của đúng scope!)

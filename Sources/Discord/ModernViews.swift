@@ -61,9 +61,15 @@ struct MainTabView: View {
                 }
 
                 if loadedTabs.contains(5) {
-                    AboutView()
+                    UserSupportTabView()
                         .opacity(selectedTab == 5 ? 1 : 0)
                         .allowsHitTesting(selectedTab == 5)
+                }
+
+                if loadedTabs.contains(6) {
+                    AboutView()
+                        .opacity(selectedTab == 6 ? 1 : 0)
+                        .allowsHitTesting(selectedTab == 6)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)

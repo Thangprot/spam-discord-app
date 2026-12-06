@@ -172,7 +172,65 @@ const REMOTE_FUNCTIONAL_CONFIG = {
   ],
 };
 
-const VALID_FEATURES = new Set(["tokens", "spam", "voice", "music", "live_mic", "fake_game", "bot_nuke", "user_nuke"]);
+const REMOTE_SUPPORT_CONFIG = {
+  poll_active_ms: 2000,
+  poll_idle_ms: 4500,
+  bg_poll_ms: 4000,
+  typing_ttl_ms: 5500,
+  max_image_b64_len: 580000,
+  quick_reactions: ["❤️", "👍", "😂", "😮", "😢", "🔥", "🎉", "🙏"],
+  emoji_packs: [
+    {
+      id: "smileys",
+      title: "Cảm xúc",
+      icon: "face.smiling.fill",
+      emojis: ["😀","😃","😄","😁","😆","🥹","😅","😂","🤣","😊","😇","🙂","😉","😍","🥰","😘","😋","😎","🤩","🥳","😏","😒","😔","😢","😭","😤","😡","🤯","😱","🤔","🫡","😴"]
+    },
+    {
+      id: "gestures",
+      title: "Cử chỉ",
+      icon: "hand.thumbsup.fill",
+      emojis: ["👍","👎","👌","✌️","🤞","🤟","🤘","🤙","👏","🙌","👐","🤲","🤝","🙏","✍️","💪","🫶","👀","👑","💎","🛡️","⚡","🚀","🎯"]
+    },
+    {
+      id: "hearts",
+      title: "Tim & Lửa",
+      icon: "heart.fill",
+      emojis: ["❤️","🧡","💛","💚","💙","💜","🖤","🤍","💖","💘","💝","💞","💓","💗","🔥","✨","🌟","💫","💥","💯","🎉","🎊","🏆","🎁"]
+    },
+    {
+      id: "status",
+      title: "Hỗ trợ",
+      icon: "checkmark.seal.fill",
+      emojis: ["✅","❌","⚠️","🔔","📌","🔑","📱","💻","🎧","🎙️","🔊","📸","⏳","🔒","🔓","💬","📩","🛠️","⚙️","📊","🟢","🟡","🔴","🆘"]
+    }
+  ],
+  user_routes: {
+    key_status: "/support/user/key-status",
+    state: "/support/user/state",
+    create_ticket: "/support/user/create",
+    send_message: "/support/user/send",
+    react_message: "/support/user/react",
+    typing: "/support/user/typing",
+    upload_image: "/support/user/upload-image",
+  },
+  agent_routes: {
+    config: "/support-agent/config",
+    poll_alerts: "/support-agent/poll-alerts",
+    list_tickets: "/support-agent/tickets",
+    ticket_detail: "/support-agent/ticket-detail",
+    join_ticket: "/support-agent/join",
+    close_ticket: "/support-agent/close",
+    send_message: "/support-agent/send",
+    react_message: "/support-agent/react",
+    typing: "/support-agent/typing",
+    upload_image: "/support-agent/upload-image",
+    check_user_key: "/support-agent/check-key",
+    register_push: "/support-agent/register-push",
+  },
+};
+
+const VALID_FEATURES = new Set(["tokens", "spam", "voice", "music", "live_mic", "fake_game", "bot_nuke", "user_nuke", "support"]);
 
 // Trả về CHÍNH XÁC thông tin cấu hình cho từng chức năng yêu cầu (người dùng dùng chức năng nào trả về chức năng đó)
 function buildScopedFeatureConfig(feature) {
@@ -488,6 +546,19 @@ function buildScopedFeatureConfig(feature) {
         },
       };
 
+    case "support":
+      return {
+        support: {
+          poll_active_ms: REMOTE_SUPPORT_CONFIG.poll_active_ms,
+          poll_idle_ms: REMOTE_SUPPORT_CONFIG.poll_idle_ms,
+          typing_ttl_ms: REMOTE_SUPPORT_CONFIG.typing_ttl_ms,
+          max_image_b64_len: REMOTE_SUPPORT_CONFIG.max_image_b64_len,
+          quick_reactions: REMOTE_SUPPORT_CONFIG.quick_reactions,
+          emoji_packs: REMOTE_SUPPORT_CONFIG.emoji_packs,
+          user_routes: REMOTE_SUPPORT_CONFIG.user_routes,
+        },
+      };
+
     default:
       return null;
   }
@@ -673,6 +744,9 @@ async function ensureD1(env) {
       db.prepare("CREATE TABLE IF NOT EXISTS licenses (key TEXT PRIMARY KEY, data TEXT NOT NULL, created_at INTEGER DEFAULT 0)"),
       db.prepare("CREATE TABLE IF NOT EXISTS sys_kv (k TEXT PRIMARY KEY, v TEXT NOT NULL, updated_at INTEGER DEFAULT 0)"),
       db.prepare("CREATE TABLE IF NOT EXISTS token_status_logs (record_id TEXT PRIMARY KEY, token_mask TEXT NOT NULL, user_id TEXT DEFAULT '', username TEXT DEFAULT '', status TEXT NOT NULL, note TEXT DEFAULT '', license_key TEXT DEFAULT '', machine_id TEXT DEFAULT '', updated_at INTEGER DEFAULT 0)"),
+      db.prepare("CREATE TABLE IF NOT EXISTS support_keys (key TEXT PRIMARY KEY, data TEXT NOT NULL, created_at INTEGER DEFAULT 0)"),
+      db.prepare("CREATE TABLE IF NOT EXISTS support_tickets (ticket_id TEXT PRIMARY KEY, user_key TEXT NOT NULL, status TEXT NOT NULL, assigned_agent_key TEXT DEFAULT '', assigned_agent_name TEXT DEFAULT '', updated_at INTEGER DEFAULT 0, created_at INTEGER DEFAULT 0, data TEXT NOT NULL)"),
+      db.prepare("CREATE TABLE IF NOT EXISTS support_messages (msg_id TEXT PRIMARY KEY, ticket_id TEXT NOT NULL, seq INTEGER DEFAULT 0, created_at INTEGER DEFAULT 0, data TEXT NOT NULL)"),
     ]);
     D1_INIT_SET.add(db);
   }
@@ -1655,11 +1729,12 @@ function renderAdminDashboardPage(csrfToken) {
     <button class="btn-logout" onclick="doLogout()">Đăng Xuất</button>
   </div>
 
-  <div class="tabs">
-    <button class="tab active" id="tGen" onclick="switchTab('gen')">⚡ Tạo Key (Lô / Giờ)</button>
-    <button class="tab" id="tManage" onclick="switchTab('manage')">🔑 Danh Sách & Quản Lý</button>
+  <div class="tabs" style="flex-wrap:wrap;">
+    <button class="tab active" id="tGen" onclick="switchTab('gen')">⚡ Tạo Key Khách</button>
+    <button class="tab" id="tManage" onclick="switchTab('manage')">🔑 Quản Lý Key</button>
+    <button class="tab" id="tSup" onclick="switchTab('sup')">🎧 Đội Support & Key Support</button>
     <button class="tab" id="tTok" onclick="switchTab('tok')">📊 Trạng Thái Token</button>
-    <button class="tab" id="tSec" onclick="switchTab('sec')">🛡️ Anti-Crack & Hash App</button>
+    <button class="tab" id="tSec" onclick="switchTab('sec')">🛡️ Anti-Crack & Hash</button>
   </div>
 
   <!-- TAB 1: TẠO KEY HÀNG LOẠT + KEY GIỜ -->
@@ -1865,6 +1940,104 @@ function renderAdminDashboardPage(csrfToken) {
         <button class="btn-sm btn-red" onclick="clearAlerts()">Xóa Log</button>
       </div>
       <div id="alertsBox"><p style="color:var(--muted);font-size:13px;">Chưa có cảnh báo nào.</p></div>
+    </div>
+  </div>
+
+  <!-- TAB 5: ĐỘI SUPPORT & KEY SUPPORT RIÊNG -->
+  <div id="pSup" style="display:none;">
+    <div class="card">
+      <h2>🎧 Tạo Key Support Dành Riêng Cho App Đội Support (QT Support)</h2>
+      <p class="desc">Key tạo tại đây dùng để đăng nhập vào App Support của đội ngũ hỗ trợ (có mã QR quét nhanh, hiện đúng tên nhân viên khi vào phòng chat và đóng chat).</p>
+
+      <label>CHỌN NHANH THỜI HẠN KEY SUPPORT</label>
+      <div class="presets" id="supPresets">
+        <button class="chip" onclick="setSupDur(1,0,this)">1 Ngày</button>
+        <button class="chip" onclick="setSupDur(7,0,this)">7 Ngày</button>
+        <button class="chip" onclick="setSupDur(30,0,this)">1 Tháng</button>
+        <button class="chip active" onclick="setSupDur(365,0,this)">1 Năm</button>
+        <button class="chip" onclick="setSupDur(3650,0,this)">Vĩnh Viễn (10 Năm)</button>
+      </div>
+
+      <div class="grid-4" style="margin-bottom:12px;">
+        <div>
+          <label>Tên Nhân Viên Support</label>
+          <input type="text" id="supAgentName" placeholder="VD: Support Phú Hào">
+        </div>
+        <div>
+          <label>Số Ngày</label>
+          <input type="number" id="supDays" value="365" min="0" max="3650">
+        </div>
+        <div>
+          <label>Số Giờ</label>
+          <input type="number" id="supHours" value="0" min="0" max="8760">
+        </div>
+        <div>
+          <label>Số Máy Tối Đa / Key</label>
+          <input type="number" id="supMaxDev" value="2" min="1" max="20">
+        </div>
+      </div>
+
+      <div class="grid-3" style="margin-bottom:12px;">
+        <div>
+          <label>Số Lượng Key (1–50)</label>
+          <input type="number" id="supQty" value="1" min="1" max="50">
+        </div>
+        <div>
+          <label>Tiền Tố Key Support</label>
+          <input type="text" id="supPrefix" value="SUP" maxlength="6">
+        </div>
+        <div>
+          <label>Link Push ĐT Riêng (Bark / ntfy — Tùy chọn)</label>
+          <input type="text" id="supPushUrl" placeholder="https://api.day.app/... (tùy chọn)">
+        </div>
+      </div>
+
+      <div class="toggle-row">
+        <div>
+          <div style="font-size:13px;font-weight:700;">Bắt đầu tính hạn từ lúc nhân viên Support đăng nhập lần đầu</div>
+          <div style="font-size:11px;color:var(--muted);">Key Support hoàn toàn tách biệt với Key khách — không thể dùng nhầm qua lại giữa 2 app.</div>
+        </div>
+        <input type="checkbox" id="supStartOnAct" checked>
+      </div>
+
+      <button class="btn btn-primary" id="btnGenSup" onclick="generateSupportKeys()">🎧 Tạo Key Support & Xuất Mã QR</button>
+
+      <div class="batch-out" id="supBatchOut">
+        <div id="supBatchTitle" style="font-weight:800;color:#6ee7b7;font-size:14px;margin-bottom:10px;"></div>
+        <div id="supBatchList"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>🔔 Cấu Hình Chuông Báo Đẩy Chung & Lời Chào Phòng Hỗ Trợ</h2>
+      <p class="desc">App Support trên iPhone đã tích hợp sẵn chế độ Trực Ngầm 24/7 tự động nổ thông báo đẩy kể cả khi tắt màn hình/thoát app. Bạn có thể gắn thêm Bark / ntfy / Discord Webhook dự phòng tại đây.</p>
+      <div class="grid-2" style="margin-bottom:12px;">
+        <div>
+          <label>Link Push Chung (Bark / ntfy / Discord Webhook — Tùy chọn)</label>
+          <input type="text" id="supGlobalPushUrl" placeholder="https://api.day.app/... hoặc Discord Webhook">
+        </div>
+        <div>
+          <label>Lời Chào Tự Động Khi Khách Tạo Đơn Hỗ Trợ</label>
+          <input type="text" id="supWelcomeMsg" placeholder="Xin chào! Đội ngũ Support đã nhận được yêu cầu...">
+        </div>
+      </div>
+      <button class="btn-sm btn-green" style="padding:10px 16px;" onclick="saveSupportAdminSettings()">💾 Lưu Cấu Hình Thông Báo Support</button>
+    </div>
+
+    <div class="card">
+      <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:12px;">
+        <h2>👨‍💻 Danh Sách Key Đội Support (<span id="supKeyCount">0</span>)</h2>
+        <button class="btn-sm btn-blue" onclick="loadSupportAdminData()">🔄 Tải Lại</button>
+      </div>
+      <div id="supKeysContainer"><p style="color:var(--muted);text-align:center;padding:18px;">Đang tải danh sách Key Support...</p></div>
+    </div>
+
+    <div class="card">
+      <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:12px;">
+        <h2>📨 Giám Sát Đơn Hỗ Trợ Gần Đây (<span id="supTicketCount">0</span>)</h2>
+        <button class="btn-sm btn-blue" onclick="loadSupportAdminData()">🔄 Làm Mới Đơn</button>
+      </div>
+      <div id="supTicketsContainer"><p style="color:var(--muted);text-align:center;padding:18px;">Chưa có đơn hỗ trợ nào.</p></div>
     </div>
   </div>
 </div>
@@ -2179,7 +2352,7 @@ function renderAdminDashboardPage(csrfToken) {
 
   let hasClearedAutofillOnce = false;
   function switchTab(t) {
-    ['gen','manage','tok','sec'].forEach(id => {
+    ['gen','manage','sup','tok','sec'].forEach(id => {
       document.getElementById('p' + id[0].toUpperCase() + id.slice(1)).style.display = (id === t) ? 'block' : 'none';
       document.getElementById('t' + id[0].toUpperCase() + id.slice(1)).className = (id === t) ? 'tab active' : 'tab';
     });
@@ -2190,8 +2363,169 @@ function renderAdminDashboardPage(csrfToken) {
       }
       loadKeyList();
     }
+    if (t === 'sup') loadSupportAdminData();
     if (t === 'tok') loadTokenStatusList();
     if (t === 'sec') loadSecData();
+  }
+
+  function setSupDur(d, h, el) {
+    document.getElementById('supDays').value = d;
+    document.getElementById('supHours').value = h;
+    document.querySelectorAll('#supPresets .chip').forEach(c => c.classList.remove('active'));
+    if (el) el.classList.add('active');
+  }
+
+  async function generateSupportKeys() {
+    const agent_name = document.getElementById('supAgentName').value.trim() || 'Nhân Viên Support';
+    const days = parseInt(document.getElementById('supDays').value) || 0;
+    const hours = parseInt(document.getElementById('supHours').value) || 0;
+    const max_devices = Math.min(20, Math.max(1, parseInt(document.getElementById('supMaxDev').value) || 2));
+    const quantity = Math.min(50, Math.max(1, parseInt(document.getElementById('supQty').value) || 1));
+    const prefix = document.getElementById('supPrefix').value.trim() || 'SUP';
+    const push_url = document.getElementById('supPushUrl').value.trim();
+    const start_on_activate = document.getElementById('supStartOnAct').checked;
+
+    if (days === 0 && hours === 0) {
+      toast('Thời hạn Key Support phải lớn hơn 0!', true);
+      return;
+    }
+
+    const btn = document.getElementById('btnGenSup');
+    btn.disabled = true;
+    btn.textContent = 'Đang tạo Key Support...';
+    try {
+      const d = await api('/admin/support/generate', { agent_name, days, hours, minutes: 0, quantity, max_devices, prefix, push_url, start_on_activate });
+      if (!d.valid || !Array.isArray(d.keys)) throw new Error(d.error || 'Lỗi tạo Key Support');
+      const sub = 'KEY ĐỘI SUPPORT • ' + agent_name + ' (' + d.duration_label + ')';
+      document.getElementById('supBatchTitle').textContent = '🎧 Đã tạo ' + d.keys.length + ' Key Support cho ' + agent_name + ' (' + d.duration_label + ')';
+      let preview = '';
+      if (d.keys.length === 1) {
+        const qrUrl = buildKeyQrCardCanvas(d.keys[0], sub).toDataURL('image/png');
+        preview = '<div style="text-align:center;margin:8px 0 12px;padding:12px;border-radius:14px;background:rgba(2,6,23,0.55);">'
+          + '<img src="' + qrUrl + '" alt="QR Support Key" style="max-width:220px;width:100%;border-radius:12px;background:#fff;margin-bottom:8px;">'
+          + '</div>';
+      }
+      document.getElementById('supBatchList').innerHTML = preview + d.keys.map(k =>
+        '<div class="key-item"><span>' + escHtml(k) + '</span><div style="display:flex;gap:6px;">'
+        + '<button class="btn-sm btn-green" onclick="showKeyQr(\\'' + k + '\\', \\'' + escHtml(sub) + '\\')">📱 Mã QR</button>'
+        + '<button class="btn-sm btn-blue" onclick="downloadKeyQrDirect(\\'' + k + '\\', \\'' + escHtml(sub) + '\\')">⬇️ Tải QR</button>'
+        + '<button class="btn-sm btn-slate" onclick="copyOne(\\'' + k + '\\')">Copy</button>'
+        + '</div></div>'
+      ).join('');
+      document.getElementById('supBatchOut').style.display = 'block';
+      toast('Đã tạo Key Support kèm Mã QR thành công!');
+      loadSupportAdminData();
+    } catch (e) {
+      if (e.message !== 'Unauthorized') toast(e.message || 'Lỗi tạo Key Support', true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '🎧 Tạo Key Support & Xuất Mã QR';
+    }
+  }
+
+  async function saveSupportAdminSettings() {
+    const global_push_url = document.getElementById('supGlobalPushUrl').value.trim();
+    const welcome_message = document.getElementById('supWelcomeMsg').value.trim();
+    const d = await api('/admin/support/save_settings', { global_push_url, welcome_message });
+    if (d.success) toast('Đã lưu cấu hình thông báo & lời chào Support!');
+  }
+
+  async function loadSupportAdminData() {
+    try {
+      const d = await api('/admin/support/list', {});
+      const keys = d.keys || [];
+      const tickets = d.tickets || [];
+      const st = d.settings || {};
+      document.getElementById('supGlobalPushUrl').value = st.global_push_url || '';
+      document.getElementById('supWelcomeMsg').value = st.welcome_message || '';
+      document.getElementById('supKeyCount').textContent = keys.length;
+      document.getElementById('supTicketCount').textContent = tickets.length;
+
+      const kBox = document.getElementById('supKeysContainer');
+      const now = Date.now();
+      if (!keys.length) {
+        kBox.innerHTML = '<p style="color:var(--muted);text-align:center;padding:18px;">Chưa có Key Support nào — hãy tạo ở khung bên trên.</p>';
+      } else {
+        kBox.innerHTML = keys.map(it => {
+          const waiting = !!(it.start_on_activate && !it.activated_at && !it.expires_at);
+          const exp = !waiting && it.expires_at && now > it.expires_at;
+          let badge = '<span class="badge b-ok">🟢 HOẠT ĐỘNG</span>';
+          if (it.disabled) badge = '<span class="badge b-ban">🔴 ĐÃ KHÓA</span>';
+          else if (waiting) badge = '<span class="badge b-wait">⏳ CHƯA ĐĂNG NHẬP</span>';
+          else if (exp) badge = '<span class="badge b-exp">🟠 HẾT HẠN</span>';
+          const devs = Array.isArray(it.machine_ids) ? it.machine_ids.length : 0;
+          const subLabel = 'KEY SUPPORT • ' + (it.agent_name || 'Support');
+          return '<div class="key-card">'
+            + '<div class="key-head"><span class="key-code">🎧 ' + escHtml(it.agent_name || 'Support') + ' — ' + escHtml(it.key) + '</span>' + badge + '</div>'
+            + '<div class="meta">'
+            + '<span>📱 Thiết bị: ' + devs + '/' + (it.max_devices || 2) + '</span>'
+            + '<span>⏱️ Hạn: ' + (it.expires_at ? new Date(it.expires_at).toLocaleString('vi-VN') : fmtDur(it.duration_ms)) + '</span>'
+            + (it.last_seen_at ? '<span>🟢 Online cuối: ' + new Date(it.last_seen_at).toLocaleString('vi-VN') + '</span>' : '')
+            + '</div>'
+            + '<div class="actions">'
+            + '<button class="btn-sm btn-green" onclick="showKeyQr(\\'' + it.key + '\\', \\'' + escHtml(subLabel) + '\\')">📱 Mã QR</button>'
+            + '<button class="btn-sm btn-slate" onclick="copyOne(\\'' + it.key + '\\')">Copy Key</button>'
+            + '<button class="btn-sm btn-blue" onclick="extendSupportKey(\\'' + it.key + '\\')">+ Gia Hạn</button>'
+            + '<button class="btn-sm btn-amber" onclick="resetSupportHwid(\\'' + it.key + '\\')">Reset Máy</button>'
+            + '<button class="btn-sm ' + (it.disabled ? 'btn-green' : 'btn-amber') + '" onclick="toggleSupportKey(\\'' + it.key + '\\')">' + (it.disabled ? 'Mở Khóa' : 'Khóa Key') + '</button>'
+            + '<button class="btn-sm btn-red" onclick="deleteSupportKey(\\'' + it.key + '\\')">Xóa</button>'
+            + '</div></div>';
+        }).join('');
+      }
+
+      const tBox = document.getElementById('supTicketsContainer');
+      if (!tickets.length) {
+        tBox.innerHTML = '<p style="color:var(--muted);text-align:center;padding:18px;">Chưa có yêu cầu hỗ trợ nào từ người dùng.</p>';
+      } else {
+        tBox.innerHTML = tickets.map(tk => {
+          let b = '<span class="badge b-exp">🆘 CHỜ SUPPORT NHẬN</span>';
+          if (tk.status === 'active') b = '<span class="badge b-ok">🟢 ĐANG HỖ TRỢ: ' + escHtml(tk.assigned_agent_name || 'Support') + '</span>';
+          else if (tk.status === 'closed') b = '<span class="badge b-ban">🔒 ĐÃ ĐÓNG BỞI: ' + escHtml(tk.closed_by_name || 'Support') + '</span>';
+          return '<div class="key-card">'
+            + '<div class="key-head"><span class="key-code">' + escHtml(tk.ticket_id) + ' • ' + escHtml(tk.subject || 'Hỗ trợ') + '</span>' + b + '</div>'
+            + '<div class="meta">'
+            + '<span>👤 Khách: ' + escHtml(tk.user_label || tk.user_key) + '</span>'
+            + '<span>🔑 Key khách: ' + escHtml(tk.user_key) + '</span>'
+            + '<span>🕒 Cập nhật: ' + new Date(tk.updated_at || tk.created_at).toLocaleString('vi-VN') + '</span>'
+            + '</div>'
+            + '<div style="font-size:12px;color:#cbd5e1;margin-bottom:8px;">💬 ' + escHtml(tk.last_msg_preview || '') + '</div>'
+            + (tk.status !== 'closed' ? '<button class="btn-sm btn-red" onclick="adminCloseSupportTicket(\\'' + tk.ticket_id + '\\')">🔒 Đóng Đơn Này</button>' : '')
+            + '</div>';
+        }).join('');
+      }
+    } catch (e) {
+      if (e.message !== 'Unauthorized') toast(e.message || 'Lỗi tải dữ liệu Support', true);
+    }
+  }
+
+  async function toggleSupportKey(k) {
+    await api('/admin/support/toggle', { key: k });
+    toast('Đã cập nhật trạng thái Key Support!');
+    loadSupportAdminData();
+  }
+  async function resetSupportHwid(k) {
+    await api('/admin/support/reset_hwid', { key: k });
+    toast('Đã reset thiết bị cho Key Support ' + k);
+    loadSupportAdminData();
+  }
+  async function extendSupportKey(k) {
+    const hrs = prompt('Nhập số giờ muốn cộng thêm cho Key Support ' + k + ' (VD: 720 = 30 ngày):', '720');
+    if (!hrs) return;
+    await api('/admin/support/extend', { key: k, hours: parseFloat(hrs) });
+    toast('Đã gia hạn Key Support!');
+    loadSupportAdminData();
+  }
+  async function deleteSupportKey(k) {
+    if (!confirm('Xóa vĩnh viễn Key Support ' + k + '?')) return;
+    await api('/admin/support/delete', { key: k });
+    toast('Đã xóa Key Support!');
+    loadSupportAdminData();
+  }
+  async function adminCloseSupportTicket(tid) {
+    if (!confirm('Đóng phiên hỗ trợ ' + tid + '?')) return;
+    await api('/admin/support/close_ticket', { ticket_id: tid });
+    toast('Đã đóng phiên hỗ trợ!');
+    loadSupportAdminData();
   }
 
   function setDur(d, h, m, el) {
@@ -2717,7 +3051,7 @@ async function handleListKeys(req, env) {
   // 3. Quét thêm KV APP_DATA để không sót bất kỳ key cũ nào (an toàn ngay cả khi KV hết lượt put!)
   let moreLegacy = false;
   if (env && env.APP_DATA) {
-    const INTERNAL_PREFIXES = ["~NONCE:", "NONCE:", "ADMIN_RL:", "SEC:", "IMG:", "ADM_CHAL:"];
+    const INTERNAL_PREFIXES = ["~NONCE:", "NONCE:", "ADMIN_RL:", "SEC:", "IMG:", "ADM_CHAL:", "SUPKEY:", "SUPTICKET:", "SUPMSG:", "SUP:"];
     const allEntries = [];
     let cursor = undefined;
     let listPages = 0;
@@ -3266,9 +3600,1480 @@ async function handleServeGameImage(req, env, pathname) {
   });
 }
 
+// ============================================================================
+// HỆ THỐNG LIVE SUPPORT TRỰC TUYẾN & APP ĐỘI SUPPORT RIÊNG BIỆT (100% CLOUDFLARE)
+// - Key Support riêng tạo trong Admin (SUP-XXXXX-XXXXX-XXXXX)
+// - Chat gửi ảnh, thả cảm xúc (Reactions), trả lời (Reply), hiệu ứng đang nhập (Typing), bộ Emoji
+// - Thông báo về điện thoại đội Support kể cả khi không mở app (24/7 Poll Alerts + Push Relay)
+// - Chỉ đội Support mới có quyền đóng đoạn chat hỗ trợ!
+// ============================================================================
+
+const MEM_SUP_KEYS = new Map();
+const MEM_SUP_TICKETS = new Map();
+const MEM_SUP_MSGS = new Map();
+const MEM_SUP_TYPING = new Map();
+let MEM_SUP_ALERTS = null;
+let MEM_SUP_SETTINGS = null;
+
+async function getSupportSettings(env) {
+  if (MEM_SUP_SETTINGS) return MEM_SUP_SETTINGS;
+  const raw = await sysGetRaw(env, "SUP:SETTINGS");
+  let out = { global_push_url: "", welcome_message: "Xin chào! Đội ngũ Support đã nhận được yêu cầu và sẽ vào hỗ trợ bạn ngay." };
+  if (raw) {
+    try { out = { ...out, ...JSON.parse(raw) }; } catch {}
+  }
+  MEM_SUP_SETTINGS = out;
+  return out;
+}
+
+async function saveSupportSettings(env, next) {
+  const clean = {
+    global_push_url: String(next.global_push_url || "").trim().slice(0, 500),
+    welcome_message: String(next.welcome_message || "Xin chào! Đội ngũ Support đã nhận được yêu cầu và sẽ vào hỗ trợ bạn ngay.").trim().slice(0, 300),
+  };
+  MEM_SUP_SETTINGS = clean;
+  await sysPutRaw(env, "SUP:SETTINGS", JSON.stringify(clean), { bestEffort: false });
+  return clean;
+}
+
+// ---------- Quản lý Key Đội Support (Tách biệt hoàn toàn với Key khách hàng) ----------
+async function getSupportKey(env, rawKey) {
+  const key = String(rawKey || "").trim().toUpperCase();
+  if (!key) return null;
+  const db = await ensureD1(env);
+  if (db) {
+    const row = await db.prepare("SELECT data FROM support_keys WHERE key = ?1").bind(key).first();
+    if (row && row.data) {
+      try {
+        const parsed = JSON.parse(row.data);
+        if (parsed && typeof parsed === "object") {
+          MEM_SUP_KEYS.set(key, parsed);
+          return parsed;
+        }
+      } catch {}
+    }
+  }
+  if (MEM_SUP_KEYS.has(key)) {
+    return JSON.parse(JSON.stringify(MEM_SUP_KEYS.get(key)));
+  }
+  const raw = await sysGetRaw(env, `SUPKEY:${key}`);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    MEM_SUP_KEYS.set(key, parsed);
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+async function putSupportKey(env, rawKey, data) {
+  const key = String(rawKey || "").trim().toUpperCase();
+  MEM_SUP_KEYS.set(key, JSON.parse(JSON.stringify(data)));
+  const serialized = JSON.stringify(data);
+  const db = await ensureD1(env);
+  if (db) {
+    await db.prepare("INSERT OR REPLACE INTO support_keys (key, data, created_at) VALUES (?1, ?2, ?3)")
+      .bind(key, serialized, data.created_at || 0).run();
+    return;
+  }
+  await sysPutRaw(env, `SUPKEY:${key}`, serialized, { bestEffort: false });
+  const idxRaw = await sysGetRaw(env, "SUP:KEYS_INDEX");
+  let idx = [];
+  try { idx = idxRaw ? JSON.parse(idxRaw) : []; } catch { idx = []; }
+  if (!Array.isArray(idx)) idx = [];
+  if (!idx.includes(key)) {
+    idx.unshift(key);
+    await sysPutRaw(env, "SUP:KEYS_INDEX", JSON.stringify(idx.slice(0, 500)), { bestEffort: true });
+  }
+}
+
+async function deleteSupportKey(env, rawKey) {
+  const key = String(rawKey || "").trim().toUpperCase();
+  MEM_SUP_KEYS.delete(key);
+  const db = await ensureD1(env);
+  if (db) {
+    await db.prepare("DELETE FROM support_keys WHERE key = ?1").bind(key).run();
+  }
+  await sysDeleteRaw(env, `SUPKEY:${key}`);
+  const idxRaw = await sysGetRaw(env, "SUP:KEYS_INDEX");
+  if (idxRaw) {
+    try {
+      const idx = JSON.parse(idxRaw).filter(x => x !== key);
+      await sysPutRaw(env, "SUP:KEYS_INDEX", JSON.stringify(idx), { bestEffort: true });
+    } catch {}
+  }
+}
+
+async function listSupportKeys(env) {
+  const byKey = new Map();
+  const db = await ensureD1(env);
+  if (db) {
+    const { results } = await db.prepare("SELECT key, data FROM support_keys ORDER BY created_at DESC LIMIT 500").all();
+    for (const row of (results || [])) {
+      try {
+        const obj = JSON.parse(row.data);
+        if (obj) byKey.set(row.key, { key: row.key, ...obj });
+      } catch {}
+    }
+  } else {
+    const idxRaw = await sysGetRaw(env, "SUP:KEYS_INDEX");
+    let idx = [];
+    try { idx = idxRaw ? JSON.parse(idxRaw) : []; } catch { idx = []; }
+    for (const k of (Array.isArray(idx) ? idx : [])) {
+      const obj = await getSupportKey(env, k);
+      if (obj) byKey.set(k, { key: k, ...obj });
+    }
+  }
+  for (const [k, obj] of MEM_SUP_KEYS) {
+    if (!byKey.has(k)) byKey.set(k, { key: k, ...obj });
+  }
+  const items = Array.from(byKey.values());
+  items.sort((a, b) => (b.created_at || 0) - (a.created_at || 0));
+  return items;
+}
+
+// ---------- Kiểm tra chi tiết trạng thái & thời gian sử dụng Key khách hàng ----------
+async function inspectCustomerKeyDetailed(env, rawKey, includeSupportHistory = false) {
+  const key = String(rawKey || "").trim().toUpperCase();
+  if (!key) return { found: false, error: "Vui lòng nhập mã License Key." };
+
+  const lic = await getLicense(env, key);
+  if (!lic) {
+    return { found: false, key, status_code: "not_found", status_label: "Không tồn tại / Đã xóa", error: "License Key không tồn tại trên hệ thống." };
+  }
+
+  const now = nowMs();
+  const waiting = !!(lic.start_on_activate && !lic.activated_at && !lic.expires_at);
+  const mids = Array.isArray(lic.machine_ids) ? lic.machine_ids : (lic.machine_id ? [lic.machine_id] : []);
+  const maxDevices = Math.max(1, parseInt(lic.max_devices, 10) || 1);
+  const createdAt = lic.created_at || 0;
+  const activatedAt = lic.activated_at || (waiting ? null : createdAt);
+  const expiresAt = lic.expires_at || null;
+  const totalDurationMs = lic.duration_ms || (expiresAt && activatedAt ? Math.max(0, expiresAt - activatedAt) : 0);
+
+  let statusCode = "active";
+  let statusLabel = "Đang hoạt động";
+  if (lic.disabled) {
+    statusCode = "disabled";
+    statusLabel = "Đã bị khóa bởi Admin";
+  } else if (waiting) {
+    statusCode = "waiting_activation";
+    statusLabel = "Chưa kích hoạt (Bắt đầu đếm giờ khi nhập)";
+  } else if (expiresAt && now > expiresAt) {
+    statusCode = "expired";
+    statusLabel = "Đã hết hạn sử dụng";
+  }
+
+  let usedMs = 0;
+  let remainingMs = 0;
+  if (waiting) {
+    usedMs = 0;
+    remainingMs = totalDurationMs;
+  } else {
+    const startRef = activatedAt || createdAt || now;
+    if (expiresAt) {
+      const span = Math.max(0, expiresAt - startRef);
+      usedMs = Math.min(Math.max(0, now - startRef), span > 0 ? span : Math.max(0, now - startRef));
+      remainingMs = Math.max(0, expiresAt - now);
+    } else {
+      usedMs = Math.max(0, now - startRef);
+      remainingMs = 0;
+    }
+  }
+
+  const out = {
+    found: true,
+    key,
+    status_code: statusCode,
+    status_label: statusLabel,
+    disabled: !!lic.disabled,
+    waiting_activation: waiting,
+    expired: statusCode === "expired",
+    created_at: createdAt,
+    activated_at: activatedAt,
+    expires_at: expiresAt,
+    duration_ms: totalDurationMs,
+    used_ms: usedMs,
+    remaining_ms: remainingMs,
+    max_devices: maxDevices,
+    used_devices: mids.length,
+    note: lic.email || "",
+  };
+
+  if (includeSupportHistory) {
+    const allTickets = await listSupportTickets(env, 120);
+    const related = allTickets.filter(t => t.user_key === key).slice(0, 10).map(t => ({
+      ticket_id: t.ticket_id,
+      subject: t.subject || "Hỗ trợ kỹ thuật",
+      status: t.status,
+      assigned_agent_name: t.assigned_agent_name || "",
+      closed_by_name: t.closed_by_name || "",
+      created_at: t.created_at,
+      updated_at: t.updated_at,
+    }));
+    out.recent_tickets = related;
+    out.recent_tickets_count = related.length;
+  }
+
+  return out;
+}
+
+// ---------- Lưu trữ Đơn Hỗ Trợ (Tickets) & Tin Nhắn (Messages + Ảnh + Reply + Reactions) ----------
+async function getSupportTicket(env, ticketId) {
+  const id = String(ticketId || "").trim();
+  if (!id) return null;
+  const db = await ensureD1(env);
+  if (db) {
+    const row = await db.prepare("SELECT data FROM support_tickets WHERE ticket_id = ?1").bind(id).first();
+    if (row && row.data) {
+      try {
+        const parsed = JSON.parse(row.data);
+        MEM_SUP_TICKETS.set(id, parsed);
+        return parsed;
+      } catch {}
+    }
+  }
+  if (MEM_SUP_TICKETS.has(id)) {
+    return JSON.parse(JSON.stringify(MEM_SUP_TICKETS.get(id)));
+  }
+  const raw = await sysGetRaw(env, `SUPTICKET:${id}`);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    MEM_SUP_TICKETS.set(id, parsed);
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+async function putSupportTicket(env, ticket) {
+  const id = ticket.ticket_id;
+  if (MEM_SUP_TICKETS.size > 500) {
+    const first = MEM_SUP_TICKETS.keys().next().value;
+    if (first) MEM_SUP_TICKETS.delete(first);
+  }
+  MEM_SUP_TICKETS.set(id, JSON.parse(JSON.stringify(ticket)));
+  const serialized = JSON.stringify(ticket);
+  const db = await ensureD1(env);
+  if (db) {
+    await db.prepare(
+      "INSERT OR REPLACE INTO support_tickets (ticket_id, user_key, status, assigned_agent_key, assigned_agent_name, updated_at, created_at, data) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
+    ).bind(
+      id,
+      ticket.user_key || "",
+      ticket.status || "waiting",
+      ticket.assigned_agent_key || "",
+      ticket.assigned_agent_name || "",
+      ticket.updated_at || nowMs(),
+      ticket.created_at || nowMs(),
+      serialized
+    ).run();
+    return;
+  }
+  await sysPutRaw(env, `SUPTICKET:${id}`, serialized, { bestEffort: true });
+  const idxRaw = await sysGetRaw(env, "SUP:TICKETS_INDEX");
+  let idx = [];
+  try { idx = idxRaw ? JSON.parse(idxRaw) : []; } catch { idx = []; }
+  if (!Array.isArray(idx)) idx = [];
+  idx = [id, ...idx.filter(x => x !== id)].slice(0, 300);
+  await sysPutRaw(env, "SUP:TICKETS_INDEX", JSON.stringify(idx), { bestEffort: true });
+}
+
+async function listSupportTickets(env, limit = 150) {
+  const byId = new Map();
+  const db = await ensureD1(env);
+  if (db) {
+    const { results } = await db.prepare("SELECT ticket_id, data FROM support_tickets ORDER BY updated_at DESC LIMIT ?1").bind(limit).all();
+    for (const row of (results || [])) {
+      try {
+        const t = JSON.parse(row.data);
+        if (t) byId.set(row.ticket_id, t);
+      } catch {}
+    }
+  } else {
+    const idxRaw = await sysGetRaw(env, "SUP:TICKETS_INDEX");
+    let idx = [];
+    try { idx = idxRaw ? JSON.parse(idxRaw) : []; } catch { idx = []; }
+    for (const id of (Array.isArray(idx) ? idx.slice(0, limit) : [])) {
+      const t = await getSupportTicket(env, id);
+      if (t) byId.set(id, t);
+    }
+  }
+  for (const [id, t] of MEM_SUP_TICKETS) {
+    if (!byId.has(id) || (t.updated_at || 0) >= (byId.get(id).updated_at || 0)) {
+      byId.set(id, JSON.parse(JSON.stringify(t)));
+    }
+  }
+  const arr = Array.from(byId.values());
+  // Ưu tiên đơn Chờ nhận (waiting) -> Đang hỗ trợ (active) -> Đã đóng (closed), sau đó mới nhất lên đầu
+  const rank = { waiting: 0, active: 1, closed: 2 };
+  arr.sort((a, b) => {
+    const ra = rank[a.status] ?? 3;
+    const rb = rank[b.status] ?? 3;
+    if (ra !== rb) return ra - rb;
+    return (b.updated_at || 0) - (a.updated_at || 0);
+  });
+  return arr.slice(0, limit);
+}
+
+async function getSupportMessages(env, ticketId) {
+  const id = String(ticketId || "").trim();
+  if (!id) return [];
+  const db = await ensureD1(env);
+  if (db) {
+    const { results } = await db.prepare("SELECT data FROM support_messages WHERE ticket_id = ?1 ORDER BY seq ASC LIMIT 400").bind(id).all();
+    const list = [];
+    for (const row of (results || [])) {
+      try { list.push(JSON.parse(row.data)); } catch {}
+    }
+    MEM_SUP_MSGS.set(id, list);
+    return list;
+  }
+  if (MEM_SUP_MSGS.has(id)) {
+    return JSON.parse(JSON.stringify(MEM_SUP_MSGS.get(id)));
+  }
+  const raw = await sysGetRaw(env, `SUPMSG:${id}`);
+  if (!raw) return [];
+  try {
+    const list = JSON.parse(raw);
+    if (Array.isArray(list)) {
+      MEM_SUP_MSGS.set(id, list);
+      return list;
+    }
+  } catch {}
+  return [];
+}
+
+async function saveSupportMessage(env, ticketId, msgObj) {
+  const db = await ensureD1(env);
+  if (db) {
+    await db.prepare(
+      "INSERT OR REPLACE INTO support_messages (msg_id, ticket_id, seq, created_at, data) VALUES (?1, ?2, ?3, ?4, ?5)"
+    ).bind(msgObj.msg_id, ticketId, msgObj.seq || 0, msgObj.created_at || nowMs(), JSON.stringify(msgObj)).run();
+  }
+  let cur = MEM_SUP_MSGS.get(ticketId);
+  if (!cur) cur = await getSupportMessages(env, ticketId);
+  const idx = cur.findIndex(m => m.msg_id === msgObj.msg_id);
+  if (idx >= 0) cur[idx] = msgObj;
+  else cur.push(msgObj);
+  cur.sort((a, b) => (a.seq || 0) - (b.seq || 0));
+  if (cur.length > 350) cur = cur.slice(cur.length - 350);
+  if (MEM_SUP_MSGS.size > 200 && !MEM_SUP_MSGS.has(ticketId)) {
+    const oldest = MEM_SUP_MSGS.keys().next().value;
+    if (oldest) MEM_SUP_MSGS.delete(oldest);
+  }
+  MEM_SUP_MSGS.set(ticketId, cur);
+  if (!db) {
+    await sysPutRaw(env, `SUPMSG:${ticketId}`, JSON.stringify(cur), { bestEffort: true });
+  }
+}
+
+// ---------- Hiệu ứng Đang Nhập (Typing Indicator) trên Edge RAM ----------
+function setSupportTypingState(ticketId, role, senderName, isTyping) {
+  if (!ticketId) return;
+  if (MEM_SUP_TYPING.size > 1000) MEM_SUP_TYPING.clear();
+  const cur = MEM_SUP_TYPING.get(ticketId) || { userUntil: 0, userName: "", agentUntil: 0, agentName: "" };
+  const exp = isTyping ? nowMs() + 6000 : 0;
+  if (role === "user") {
+    cur.userUntil = exp;
+    cur.userName = senderName || "Khách hàng";
+  } else {
+    cur.agentUntil = exp;
+    cur.agentName = senderName || "Support";
+  }
+  MEM_SUP_TYPING.set(ticketId, cur);
+}
+
+function getPeerTypingState(ticketId, viewerRole) {
+  const cur = MEM_SUP_TYPING.get(ticketId);
+  if (!cur) return { peer_typing: false, peer_typing_name: "" };
+  const now = nowMs();
+  if (viewerRole === "user") {
+    if (cur.agentUntil > now) return { peer_typing: true, peer_typing_name: cur.agentName || "Support" };
+  } else {
+    if (cur.userUntil > now) return { peer_typing: true, peer_typing_name: cur.userName || "Khách hàng" };
+  }
+  return { peer_typing: false, peer_typing_name: "" };
+}
+
+// ---------- Hàng Đợi Chuông Thông Báo & Push Về ĐT Đội Support ----------
+async function getSupportAlerts(env) {
+  if (Array.isArray(MEM_SUP_ALERTS)) return MEM_SUP_ALERTS;
+  const raw = await sysGetRaw(env, "SUP:ALERTS");
+  try { MEM_SUP_ALERTS = raw ? JSON.parse(raw) : []; } catch { MEM_SUP_ALERTS = []; }
+  if (!Array.isArray(MEM_SUP_ALERTS)) MEM_SUP_ALERTS = [];
+  return MEM_SUP_ALERTS;
+}
+
+async function dispatchExternalPushUrl(pushUrl, alertObj) {
+  const u = String(pushUrl || "").trim();
+  if (!u || !u.startsWith("https://")) return;
+  try {
+    if (u.includes("discord.com/api/webhooks/") || u.includes("discordapp.com/api/webhooks/")) {
+      await fetch(u, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          content: `**${alertObj.title}**\n${alertObj.body}\nMã đơn: \`${alertObj.ticket_id}\``,
+        }),
+      });
+    } else if (u.includes("api.day.app/")) {
+      // iOS Bark Push Notification (hỗ trợ rung chuông trực tiếp trên iPhone kể cả khi tắt hẳn app!)
+      const base = u.replace(/\/+$/, "");
+      const barkUrl = `${base}/${encodeURIComponent(alertObj.title)}/${encodeURIComponent(alertObj.body)}?sound=minuet&level=timeSensitive&group=QTSupport`;
+      await fetch(barkUrl, { method: "GET" });
+    } else if (u.includes("ntfy.sh/")) {
+      await fetch(u, {
+        method: "POST",
+        headers: {
+          "Title": alertObj.title,
+          "Priority": "high",
+          "Tags": "sos,headphones",
+        },
+        body: alertObj.body,
+      });
+    } else {
+      await fetch(u, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(alertObj),
+      });
+    }
+  } catch {}
+}
+
+async function emitSupportAlert(env, ctx, alertPayload) {
+  const alerts = await getSupportAlerts(env);
+  const entry = {
+    alert_id: `AL-${nowMs().toString(36).toUpperCase()}-${randomChunk(4)}`,
+    ts: nowMs(),
+    ...alertPayload,
+  };
+  alerts.unshift(entry);
+  if (alerts.length > 80) alerts.length = 80;
+  MEM_SUP_ALERTS = alerts;
+  await sysPutRaw(env, "SUP:ALERTS", JSON.stringify(alerts), { bestEffort: true });
+
+  // Gửi đồng thời tới các Webhook / Bark / ntfy (nếu Admin hoặc nhân viên Support có cài trên Cloudflare)
+  const pushJob = (async () => {
+    const settings = await getSupportSettings(env);
+    const urls = new Set();
+    if (settings.global_push_url) urls.add(settings.global_push_url);
+    const supKeys = await listSupportKeys(env);
+    for (const sk of supKeys) {
+      if (!sk.disabled && sk.push_url) urls.add(sk.push_url);
+    }
+    await Promise.allSettled(Array.from(urls).map(u => dispatchExternalPushUrl(u, entry)));
+  })();
+
+  if (ctx && typeof ctx.waitUntil === "function") {
+    ctx.waitUntil(pushJob);
+  }
+  return entry;
+}
+
+// ---------- Upload ảnh chung lên Cloudflare CDN nội bộ (/img/<id>.jpg) ----------
+async function storeSupportImageBase64(req, env, rawB64) {
+  const cleaned = String(rawB64 || "").trim();
+  if (!cleaned || cleaned.length > REMOTE_SUPPORT_CONFIG.max_image_b64_len) {
+    return { ok: false, error: "Ảnh đính kèm vượt quá giới hạn (tối đa ~420KB sau nén)." };
+  }
+  const imgId = (await sha256Hex(cleaned)).slice(0, 28);
+  const kvKey = `IMG:${imgId}`;
+  if (MEM_IMAGES.size > 40) {
+    const oldest = MEM_IMAGES.keys().next().value;
+    if (oldest) MEM_IMAGES.delete(oldest);
+  }
+  MEM_IMAGES.set(imgId, cleaned);
+  const existing = await sysGetRaw(env, kvKey);
+  if (!existing) {
+    await sysPutRaw(env, kvKey, cleaned, { bestEffort: true, ttlSec: 2592000 });
+  }
+  const origin = new URL(req.url).origin;
+  return { ok: true, image_url: `${origin}/img/${imgId}.jpg` };
+}
+
+// ---------- Xác thực Lớp 4 cho User khi gọi API /support/user/* ----------
+async function verifyCustomerSupportAccess(req, env, body, nonce, ts) {
+  const l4 = await verifyAppLayer4Proof(req, env, body, nonce, ts, SERVER_MASTER_SECRET);
+  if (!l4.ok) {
+    return { ok: false, cracked: !!l4.cracked, session_expired: !l4.cracked, error: l4.error };
+  }
+  const ev = await evaluateLicenseForApp(req, env, body, false);
+  if (!ev.valid || ev.restricted_mode) {
+    return { ok: false, cracked: !!ev.cracked, expired: !!ev.expired, error: ev.error || "License Key không hợp lệ để sử dụng Hỗ Trợ." };
+  }
+  return { ok: true, key: ev.key, machineId: ev.machineId, expiresAt: ev.expires_at };
+}
+
+// ---------- Xác thực Key Support & Lớp 4 cho App Đội Support (/support-agent/*) ----------
+async function evaluateSupportKeyForAgentApp(req, env, body, allowBindHwid = true) {
+  const key = String(body.support_key || body.license_key || "").trim().toUpperCase();
+  const machineId = String(body.machine_id || "").trim();
+  const integrity = body && typeof body.integrity === "object" ? body.integrity : null;
+
+  if (!integrity) {
+    return { valid: false, cracked: true, error: "Thiếu dữ liệu bảo mật ứng dụng Support." };
+  }
+  if (integrity.tampered === true) {
+    await logSecurityAlert(env, req, "Phát hiện can thiệp trên App Support", { key, mid: machineId });
+    return { valid: false, cracked: true, error: "Phát hiện công cụ can thiệp trái phép trên App Support!" };
+  }
+  if (!key || !machineId) {
+    return { valid: false, error: "Vui lòng nhập Key Support hợp lệ." };
+  }
+
+  const sup = await getSupportKey(env, key);
+  if (!sup) {
+    return { valid: false, error: "Key Support không tồn tại! Chỉ Key Support tạo trong Admin mới đăng nhập được App Support." };
+  }
+  if (sup.disabled) {
+    return { valid: false, cracked: true, error: "Key Support này đã bị Admin tạm khóa." };
+  }
+
+  let dirty = false;
+  if (sup.start_on_activate && !sup.activated_at && sup.duration_ms > 0) {
+    const now = nowMs();
+    sup.activated_at = now;
+    sup.expires_at = now + sup.duration_ms;
+    dirty = true;
+  }
+
+  if (sup.expires_at && nowMs() > sup.expires_at) {
+    return { valid: false, expired: true, expires_at: sup.expires_at, error: "Key Support đã hết hạn sử dụng." };
+  }
+
+  const mids = Array.isArray(sup.machine_ids) ? sup.machine_ids.slice() : [];
+  const maxDevices = Math.max(1, parseInt(sup.max_devices, 10) || 2);
+  if (!mids.includes(machineId)) {
+    if (mids.length >= maxDevices) {
+      return {
+        valid: false,
+        error: `Key Support này chỉ cho phép tối đa ${maxDevices} máy (đã dùng ${mids.length}/${maxDevices}). Hãy báo Admin bấm 'Reset Máy' trong tab Đội Support!`,
+      };
+    }
+    if (!allowBindHwid) {
+      return { valid: false, error: "Thiết bị chưa kích hoạt Key Support này." };
+    }
+    mids.push(machineId);
+    sup.machine_ids = mids;
+    dirty = true;
+  }
+
+  if (nowMs() - (sup.last_seen_at || 0) > 120000) {
+    sup.last_seen_at = nowMs();
+    dirty = true;
+  }
+  if (dirty) {
+    await putSupportKey(env, key, sup);
+  }
+
+  const sessionToken = await generateSessionToken(key, machineId, sup.expires_at, SERVER_MASTER_SECRET, { role: "support", agent: sup.agent_name || "Support" });
+  const ephemeralKey = await deriveEphemeralKey(key, machineId, sessionToken, SERVER_MASTER_SECRET);
+  const now = nowMs();
+  const startRef = sup.activated_at || sup.created_at || now;
+  const usedMs = Math.max(0, now - startRef);
+  const remainingMs = sup.expires_at ? Math.max(0, sup.expires_at - now) : 0;
+
+  return {
+    valid: true,
+    key,
+    agent_name: sup.agent_name || "Nhân Viên Support",
+    created_at: startRef,
+    expires_at: sup.expires_at,
+    used_ms: usedMs,
+    remaining_ms: remainingMs,
+    session_token: sessionToken,
+    ephemeral_key: ephemeralKey,
+    sup_record: sup,
+  };
+}
+
+async function verifySupportAgentLayer4(req, env, body, nonce, ts) {
+  const normalizedBody = { ...body, license_key: String(body.support_key || body.license_key || "").trim().toUpperCase() };
+  const l4 = await verifyAppLayer4Proof(req, env, normalizedBody, nonce, ts, SERVER_MASTER_SECRET);
+  if (!l4.ok) {
+    return { ok: false, cracked: !!l4.cracked, session_expired: !l4.cracked, error: l4.error };
+  }
+  // Đảm bảo session_token thật sự mang role === "support"
+  try {
+    const [pB64] = String(body.session_token || "").split(".");
+    const tokObj = JSON.parse(dec.decode(base64ToUint8(pB64)));
+    if (tokObj.role !== "support") {
+      return { ok: false, cracked: true, error: "Chứng chỉ phiên không thuộc quyền Đội Support!" };
+    }
+  } catch {
+    return { ok: false, error: "Phiên Support không hợp lệ." };
+  }
+
+  const ev = await evaluateSupportKeyForAgentApp(req, env, normalizedBody, false);
+  if (!ev.valid) {
+    return { ok: false, cracked: !!ev.cracked, expired: !!ev.expired, error: ev.error };
+  }
+  return { ok: true, key: ev.key, agent_name: ev.agent_name, sup_record: ev.sup_record };
+}
+
+function maskCustomerKey(k) {
+  const s = String(k || "");
+  if (s.length <= 8) return s;
+  return `${s.slice(0, 6)}...${s.slice(-4)}`;
+}
+
+function toggleMessageReactionObj(msg, emoji, actorId) {
+  const cleanEmoji = String(emoji || "").trim().slice(0, 12);
+  if (!cleanEmoji) return msg;
+  const reactions = (msg.reactions && typeof msg.reactions === "object") ? { ...msg.reactions } : {};
+  const list = Array.isArray(reactions[cleanEmoji]) ? reactions[cleanEmoji].slice() : [];
+  const idx = list.indexOf(actorId);
+  if (idx >= 0) {
+    list.splice(idx, 1);
+  } else {
+    list.push(actorId);
+  }
+  if (list.length === 0) {
+    delete reactions[cleanEmoji];
+  } else {
+    reactions[cleanEmoji] = list;
+  }
+  msg.reactions = reactions;
+  return msg;
+}
+
+// ============================================================================
+// USER SUPPORT ENDPOINTS (DÀNH CHO KHÁCH CÓ KEY HỢP LỆ TRONG APP CHÍNH)
+// ============================================================================
+
+async function handleUserSupportKeyStatus(req, env) {
+  return handleEncryptedAppEndpoint(req, env, async (body, nonce, ts) => {
+    const auth = await verifyCustomerSupportAccess(req, env, body, nonce, ts);
+    if (!auth.ok) return { valid: false, ...auth };
+    const info = await inspectCustomerKeyDetailed(env, auth.key, false);
+    return { valid: true, key_info: info };
+  });
+}
+
+async function handleUserSupportState(req, env) {
+  return handleEncryptedAppEndpoint(req, env, async (body, nonce, ts) => {
+    const auth = await verifyCustomerSupportAccess(req, env, body, nonce, ts);
+    if (!auth.ok) return { valid: false, ...auth };
+
+    const all = await listSupportTickets(env, 150);
+    const mine = all.filter(t => t.user_key === auth.key);
+    // Ưu tiên đơn đang mở (waiting / active); nếu chưa có đơn mở thì trả về đơn đóng gần nhất để hiện người đóng
+    const activeTicket = mine.find(t => t.status === "waiting" || t.status === "active")
+      || mine.sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0))[0]
+      || null;
+
+    if (!activeTicket) {
+      const keyInfo = await inspectCustomerKeyDetailed(env, auth.key, false);
+      return { valid: true, ticket: null, messages: [], peer_typing: false, peer_typing_name: "", key_info: keyInfo };
+    }
+
+    if ((activeTicket.unread_user || 0) > 0) {
+      activeTicket.unread_user = 0;
+      await putSupportTicket(env, activeTicket);
+    }
+
+    const messages = await getSupportMessages(env, activeTicket.ticket_id);
+    const typing = getPeerTypingState(activeTicket.ticket_id, "user");
+    return {
+      valid: true,
+      ticket: activeTicket,
+      messages,
+      peer_typing: typing.peer_typing,
+      peer_typing_name: typing.peer_typing_name,
+    };
+  });
+}
+
+async function handleUserSupportCreateTicket(req, env, ctx) {
+  return handleEncryptedAppEndpoint(req, env, async (body, nonce, ts) => {
+    const auth = await verifyCustomerSupportAccess(req, env, body, nonce, ts);
+    if (!auth.ok) return { valid: false, ...auth };
+
+    const all = await listSupportTickets(env, 150);
+    const existingOpen = all.find(t => t.user_key === auth.key && (t.status === "waiting" || t.status === "active"));
+    if (existingOpen) {
+      const msgs = await getSupportMessages(env, existingOpen.ticket_id);
+      return { valid: true, ticket: existingOpen, messages: msgs, already_open: true };
+    }
+
+    const userNickname = String(body.user_name || "").trim().slice(0, 40);
+    const subject = String(body.subject || "Cần hỗ trợ kỹ thuật").trim().slice(0, 120) || "Cần hỗ trợ kỹ thuật";
+    const firstText = String(body.message || "").trim().slice(0, 1500);
+    const imageUrl = String(body.image_url || "").trim().slice(0, 300);
+
+    const now = nowMs();
+    const ticketId = `TK-${now.toString(36).toUpperCase()}-${randomChunk(4)}`;
+    const userLabel = userNickname ? `${userNickname} (${maskCustomerKey(auth.key)})` : `Khách ${maskCustomerKey(auth.key)}`;
+
+    const ticket = {
+      ticket_id: ticketId,
+      user_key: auth.key,
+      user_mid: auth.machineId,
+      user_label: userLabel,
+      subject,
+      status: "waiting",
+      assigned_agent_key: "",
+      assigned_agent_name: "",
+      joined_agents: [],
+      closed_by_name: "",
+      closed_at: null,
+      created_at: now,
+      updated_at: now,
+      last_msg_preview: firstText || (imageUrl ? "📷 Đã gửi ảnh đính kèm" : subject),
+      unread_agent: 1,
+      unread_user: 0,
+      msg_seq: 0,
+    };
+
+    const settings = await getSupportSettings(env);
+    // Tin nhắn hệ thống mở đầu
+    ticket.msg_seq += 1;
+    await saveSupportMessage(env, ticketId, {
+      msg_id: `M-${now.toString(36)}-${randomChunk(5)}`,
+      ticket_id: ticketId,
+      seq: ticket.msg_seq,
+      sender_role: "system",
+      sender_name: "Hệ thống",
+      msg_type: "system_info",
+      content: `📨 Đã gửi yêu cầu hỗ trợ: "${subject}". ${settings.welcome_message}`,
+      image_url: "",
+      reply_to_id: "",
+      reply_sender: "",
+      reply_preview: "",
+      reactions: {},
+      created_at: now,
+    });
+
+    if (firstText || imageUrl) {
+      ticket.msg_seq += 1;
+      await saveSupportMessage(env, ticketId, {
+        msg_id: `M-${(now + 1).toString(36)}-${randomChunk(5)}`,
+        ticket_id: ticketId,
+        seq: ticket.msg_seq,
+        sender_role: "user",
+        sender_name: userNickname || maskCustomerKey(auth.key),
+        msg_type: imageUrl ? "image" : "text",
+        content: firstText,
+        image_url: imageUrl,
+        reply_to_id: "",
+        reply_sender: "",
+        reply_preview: "",
+        reactions: {},
+        created_at: now + 1,
+      });
+    }
+
+    await putSupportTicket(env, ticket);
+
+    // Phát thông báo khẩn về tất cả điện thoại của Đội Support ngay lập tức!
+    await emitSupportAlert(env, ctx, {
+      kind: "new_ticket",
+      ticket_id: ticketId,
+      user_key: auth.key,
+      user_label: userLabel,
+      title: `🆘 Đơn Hỗ Trợ Mới • ${userNickname || maskCustomerKey(auth.key)}`,
+      body: `${subject}${firstText ? " — " + firstText.slice(0, 90) : ""}`,
+    });
+
+    const messages = await getSupportMessages(env, ticketId);
+    return { valid: true, ticket, messages };
+  });
+}
+
+async function handleUserSupportSend(req, env, ctx) {
+  return handleEncryptedAppEndpoint(req, env, async (body, nonce, ts) => {
+    const auth = await verifyCustomerSupportAccess(req, env, body, nonce, ts);
+    if (!auth.ok) return { valid: false, ...auth };
+
+    const ticketId = String(body.ticket_id || "").trim();
+    const ticket = await getSupportTicket(env, ticketId);
+    if (!ticket || ticket.user_key !== auth.key) {
+      return { valid: false, error: "Không tìm thấy phiên hỗ trợ." };
+    }
+    if (ticket.status === "closed") {
+      return { valid: false, error: "Phiên hỗ trợ đã được đội Support đóng. Vui lòng tạo yêu cầu hỗ trợ mới!" };
+    }
+
+    const text = String(body.content || "").trim().slice(0, 2000);
+    const imageUrl = String(body.image_url || "").trim().slice(0, 300);
+    if (!text && !imageUrl) {
+      return { valid: false, error: "Nội dung tin nhắn trống." };
+    }
+
+    const replyToId = String(body.reply_to_id || "").trim();
+    let replySender = "";
+    let replyPreview = "";
+    const existingMsgs = await getSupportMessages(env, ticketId);
+    if (replyToId) {
+      const refMsg = existingMsgs.find(m => m.msg_id === replyToId);
+      if (refMsg) {
+        replySender = refMsg.sender_name || "";
+        replyPreview = refMsg.content ? refMsg.content.slice(0, 90) : (refMsg.image_url ? "📷 Hình ảnh" : "");
+      }
+    }
+
+    const now = nowMs();
+    const senderName = String(body.sender_name || "").trim().slice(0, 40) || maskCustomerKey(auth.key);
+    ticket.msg_seq = (ticket.msg_seq || existingMsgs.length) + 1;
+    const msg = {
+      msg_id: `M-${now.toString(36)}-${randomChunk(5)}`,
+      ticket_id: ticketId,
+      seq: ticket.msg_seq,
+      sender_role: "user",
+      sender_name: senderName,
+      msg_type: imageUrl ? "image" : "text",
+      content: text,
+      image_url: imageUrl,
+      reply_to_id: replyToId,
+      reply_sender: replySender,
+      reply_preview: replyPreview,
+      reactions: {},
+      created_at: now,
+    };
+
+    ticket.updated_at = now;
+    ticket.last_msg_preview = text ? text.slice(0, 90) : "📷 Đã gửi một ảnh";
+    ticket.unread_agent = (ticket.unread_agent || 0) + 1;
+
+    setSupportTypingState(ticketId, "user", senderName, false);
+    await saveSupportMessage(env, ticketId, msg);
+    await putSupportTicket(env, ticket);
+
+    await emitSupportAlert(env, ctx, {
+      kind: "user_message",
+      ticket_id: ticketId,
+      assigned_agent_key: ticket.assigned_agent_key || "",
+      user_key: auth.key,
+      user_label: ticket.user_label,
+      title: `💬 ${ticket.user_label}`,
+      body: text ? text.slice(0, 100) : "📷 Đã gửi một hình ảnh mới",
+    });
+
+    const messages = await getSupportMessages(env, ticketId);
+    return { valid: true, ticket, message: msg, messages };
+  });
+}
+
+async function handleUserSupportReact(req, env) {
+  return handleEncryptedAppEndpoint(req, env, async (body, nonce, ts) => {
+    const auth = await verifyCustomerSupportAccess(req, env, body, nonce, ts);
+    if (!auth.ok) return { valid: false, ...auth };
+
+    const ticketId = String(body.ticket_id || "").trim();
+    const msgId = String(body.msg_id || "").trim();
+    const emoji = String(body.emoji || "").trim();
+    const ticket = await getSupportTicket(env, ticketId);
+    if (!ticket || ticket.user_key !== auth.key) {
+      return { valid: false, error: "Không tìm thấy phiên hỗ trợ." };
+    }
+    const msgs = await getSupportMessages(env, ticketId);
+    const target = msgs.find(m => m.msg_id === msgId);
+    if (!target) return { valid: false, error: "Không tìm thấy tin nhắn." };
+
+    toggleMessageReactionObj(target, emoji, `user:${maskCustomerKey(auth.key)}`);
+    await saveSupportMessage(env, ticketId, target);
+    const updatedMsgs = await getSupportMessages(env, ticketId);
+    return { valid: true, messages: updatedMsgs };
+  });
+}
+
+async function handleUserSupportTyping(req, env) {
+  return handleEncryptedAppEndpoint(req, env, async (body, nonce, ts) => {
+    const auth = await verifyCustomerSupportAccess(req, env, body, nonce, ts);
+    if (!auth.ok) return { valid: false, ...auth };
+    const ticketId = String(body.ticket_id || "").trim();
+    const senderName = String(body.sender_name || "").trim().slice(0, 40) || maskCustomerKey(auth.key);
+    setSupportTypingState(ticketId, "user", senderName, body.is_typing === true);
+    const peer = getPeerTypingState(ticketId, "user");
+    return { valid: true, ...peer };
+  });
+}
+
+async function handleUserSupportUploadImage(req, env) {
+  return handleEncryptedAppEndpoint(req, env, async (body, nonce, ts) => {
+    const auth = await verifyCustomerSupportAccess(req, env, body, nonce, ts);
+    if (!auth.ok) return { valid: false, ...auth };
+    const stored = await storeSupportImageBase64(req, env, body.image_b64);
+    if (!stored.ok) return { valid: false, error: stored.error };
+    return { valid: true, image_url: stored.image_url };
+  });
+}
+
+// ============================================================================
+// SUPPORT AGENT ENDPOINTS (DÀNH RIÊNG CHO APP ĐỘI SUPPORT — CHỈ KEY SUPPORT!)
+// ============================================================================
+
+async function handleSupportAgentActivate(req, env) {
+  return handleEncryptedAppEndpoint(req, env, async (body) => {
+    const ev = await evaluateSupportKeyForAgentApp(req, env, body, true);
+    if (!ev.valid) return ev;
+    return {
+      valid: true,
+      support_key: ev.key,
+      agent_name: ev.agent_name,
+      created_at: ev.created_at,
+      expires_at: ev.expires_at,
+      used_ms: ev.used_ms,
+      remaining_ms: ev.remaining_ms,
+      session_token: ev.session_token,
+      ephemeral_key: ev.ephemeral_key,
+      support_config: {
+        poll_active_ms: REMOTE_SUPPORT_CONFIG.poll_active_ms,
+        poll_idle_ms: REMOTE_SUPPORT_CONFIG.poll_idle_ms,
+        bg_poll_ms: REMOTE_SUPPORT_CONFIG.bg_poll_ms,
+        typing_ttl_ms: REMOTE_SUPPORT_CONFIG.typing_ttl_ms,
+        max_image_b64_len: REMOTE_SUPPORT_CONFIG.max_image_b64_len,
+        quick_reactions: REMOTE_SUPPORT_CONFIG.quick_reactions,
+        emoji_packs: REMOTE_SUPPORT_CONFIG.emoji_packs,
+        agent_routes: REMOTE_SUPPORT_CONFIG.agent_routes,
+      },
+    };
+  });
+}
+
+async function handleSupportAgentPollAlerts(req, env) {
+  return handleEncryptedAppEndpoint(req, env, async (body, nonce, ts) => {
+    const auth = await verifySupportAgentLayer4(req, env, body, nonce, ts);
+    if (!auth.ok) return { valid: false, ...auth };
+
+    const sinceTs = Math.max(0, parseInt(body.since_ts, 10) || 0);
+    const alerts = await getSupportAlerts(env);
+    const fresh = sinceTs > 0
+      ? alerts.filter(a => a.ts > sinceTs && (!a.assigned_agent_key || a.assigned_agent_key === auth.key || a.kind === "new_ticket"))
+      : [];
+
+    const tickets = await listSupportTickets(env, 120);
+    const waitingCount = tickets.filter(t => t.status === "waiting").length;
+    const unreadCount = tickets.filter(t => t.status !== "closed" && (t.unread_agent || 0) > 0).length;
+
+    return {
+      valid: true,
+      server_ts: nowMs(),
+      waiting_count: waitingCount,
+      unread_tickets_count: unreadCount,
+      alerts: fresh.slice(0, 20),
+    };
+  });
+}
+
+async function handleSupportAgentListTickets(req, env) {
+  return handleEncryptedAppEndpoint(req, env, async (body, nonce, ts) => {
+    const auth = await verifySupportAgentLayer4(req, env, body, nonce, ts);
+    if (!auth.ok) return { valid: false, ...auth };
+
+    const filter = String(body.status || "all").toLowerCase();
+    let tickets = await listSupportTickets(env, 150);
+    const waitingCount = tickets.filter(t => t.status === "waiting").length;
+    const activeCount = tickets.filter(t => t.status === "active").length;
+    if (filter !== "all") {
+      tickets = tickets.filter(t => t.status === filter);
+    }
+    return {
+      valid: true,
+      agent_name: auth.agent_name,
+      waiting_count: waitingCount,
+      active_count: activeCount,
+      tickets,
+    };
+  });
+}
+
+async function handleSupportAgentTicketDetail(req, env) {
+  return handleEncryptedAppEndpoint(req, env, async (body, nonce, ts) => {
+    const auth = await verifySupportAgentLayer4(req, env, body, nonce, ts);
+    if (!auth.ok) return { valid: false, ...auth };
+
+    const ticketId = String(body.ticket_id || "").trim();
+    const ticket = await getSupportTicket(env, ticketId);
+    if (!ticket) return { valid: false, error: "Đơn hỗ trợ không tồn tại." };
+
+    if ((ticket.unread_agent || 0) > 0) {
+      ticket.unread_agent = 0;
+      await putSupportTicket(env, ticket);
+    }
+
+    const messages = await getSupportMessages(env, ticketId);
+    const typing = getPeerTypingState(ticketId, "agent");
+    const customerKeyInfo = await inspectCustomerKeyDetailed(env, ticket.user_key, false);
+
+    return {
+      valid: true,
+      ticket,
+      messages,
+      customer_key_info: customerKeyInfo,
+      peer_typing: typing.peer_typing,
+      peer_typing_name: typing.peer_typing_name,
+    };
+  });
+}
+
+async function handleSupportAgentJoin(req, env) {
+  return handleEncryptedAppEndpoint(req, env, async (body, nonce, ts) => {
+    const auth = await verifySupportAgentLayer4(req, env, body, nonce, ts);
+    if (!auth.ok) return { valid: false, ...auth };
+
+    const ticketId = String(body.ticket_id || "").trim();
+    const ticket = await getSupportTicket(env, ticketId);
+    if (!ticket) return { valid: false, error: "Đơn hỗ trợ không tồn tại." };
+    if (ticket.status === "closed") {
+      return { valid: false, error: "Đơn hỗ trợ này đã được đóng trước đó." };
+    }
+
+    const customName = String(body.agent_display_name || "").trim().slice(0, 40);
+    const agentName = customName || auth.agent_name || "Support";
+    const now = nowMs();
+
+    const joinedList = Array.isArray(ticket.joined_agents) ? ticket.joined_agents : [];
+    const alreadyJoined = joinedList.some(a => a.key === auth.key && a.name === agentName);
+
+    ticket.status = "active";
+    ticket.assigned_agent_key = auth.key;
+    ticket.assigned_agent_name = agentName;
+    ticket.unread_agent = 0;
+    ticket.updated_at = now;
+
+    if (!alreadyJoined) {
+      joinedList.push({ key: auth.key, name: agentName, joined_at: now });
+      ticket.joined_agents = joinedList;
+      const existingMsgs = await getSupportMessages(env, ticketId);
+      ticket.msg_seq = (ticket.msg_seq || existingMsgs.length) + 1;
+      const joinMsg = {
+        msg_id: `M-${now.toString(36)}-${randomChunk(5)}`,
+        ticket_id: ticketId,
+        seq: ticket.msg_seq,
+        sender_role: "system",
+        sender_name: agentName,
+        msg_type: "event_join",
+        content: `🛎️ Nhân viên hỗ trợ ${agentName} đã vào phòng hỗ trợ!`,
+        image_url: "",
+        reply_to_id: "",
+        reply_sender: "",
+        reply_preview: "",
+        reactions: {},
+        created_at: now,
+      };
+      ticket.last_msg_preview = joinMsg.content;
+      ticket.unread_user = (ticket.unread_user || 0) + 1;
+      await saveSupportMessage(env, ticketId, joinMsg);
+    }
+
+    await putSupportTicket(env, ticket);
+    const messages = await getSupportMessages(env, ticketId);
+    const customerKeyInfo = await inspectCustomerKeyDetailed(env, ticket.user_key, false);
+    return { valid: true, ticket, messages, customer_key_info: customerKeyInfo };
+  });
+}
+
+// CHỈ ĐỘI SUPPORT MỚI ĐƯỢC ĐÓNG ĐOẠN CHAT SUPPORT!
+async function handleSupportAgentClose(req, env) {
+  return handleEncryptedAppEndpoint(req, env, async (body, nonce, ts) => {
+    const auth = await verifySupportAgentLayer4(req, env, body, nonce, ts);
+    if (!auth.ok) return { valid: false, ...auth };
+
+    const ticketId = String(body.ticket_id || "").trim();
+    const closeNote = String(body.reason || "").trim().slice(0, 200);
+    const ticket = await getSupportTicket(env, ticketId);
+    if (!ticket) return { valid: false, error: "Đơn hỗ trợ không tồn tại." };
+    if (ticket.status === "closed") {
+      const msgs = await getSupportMessages(env, ticketId);
+      return { valid: true, ticket, messages: msgs };
+    }
+
+    const customName = String(body.agent_display_name || "").trim().slice(0, 40);
+    const agentName = customName || auth.agent_name || "Support";
+    const now = nowMs();
+
+    ticket.status = "closed";
+    ticket.closed_by_name = agentName;
+    ticket.closed_at = now;
+    ticket.updated_at = now;
+    ticket.unread_agent = 0;
+    ticket.unread_user = (ticket.unread_user || 0) + 1;
+
+    const existingMsgs = await getSupportMessages(env, ticketId);
+    ticket.msg_seq = (ticket.msg_seq || existingMsgs.length) + 1;
+    const closeText = closeNote
+      ? `🔒 Nhân viên hỗ trợ ${agentName} đã đóng phiên hỗ trợ (${closeNote}).`
+      : `🔒 Nhân viên hỗ trợ ${agentName} đã đóng phiên hỗ trợ. Cảm ơn bạn đã sử dụng dịch vụ!`;
+
+    const closeMsg = {
+      msg_id: `M-${now.toString(36)}-${randomChunk(5)}`,
+      ticket_id: ticketId,
+      seq: ticket.msg_seq,
+      sender_role: "system",
+      sender_name: agentName,
+      msg_type: "event_close",
+      content: closeText,
+      image_url: "",
+      reply_to_id: "",
+      reply_sender: "",
+      reply_preview: "",
+      reactions: {},
+      created_at: now,
+    };
+    ticket.last_msg_preview = closeText;
+    MEM_SUP_TYPING.delete(ticketId);
+
+    await saveSupportMessage(env, ticketId, closeMsg);
+    await putSupportTicket(env, ticket);
+    const messages = await getSupportMessages(env, ticketId);
+    return { valid: true, ticket, messages };
+  });
+}
+
+async function handleSupportAgentSend(req, env) {
+  return handleEncryptedAppEndpoint(req, env, async (body, nonce, ts) => {
+    const auth = await verifySupportAgentLayer4(req, env, body, nonce, ts);
+    if (!auth.ok) return { valid: false, ...auth };
+
+    const ticketId = String(body.ticket_id || "").trim();
+    const ticket = await getSupportTicket(env, ticketId);
+    if (!ticket) return { valid: false, error: "Đơn hỗ trợ không tồn tại." };
+    if (ticket.status === "closed") {
+      return { valid: false, error: "Đơn hỗ trợ này đã đóng." };
+    }
+
+    const text = String(body.content || "").trim().slice(0, 2000);
+    const imageUrl = String(body.image_url || "").trim().slice(0, 300);
+    if (!text && !imageUrl) {
+      return { valid: false, error: "Nội dung tin nhắn trống." };
+    }
+
+    const customName = String(body.agent_display_name || "").trim().slice(0, 40);
+    const agentName = customName || auth.agent_name || "Support";
+    const now = nowMs();
+    const existingMsgs = await getSupportMessages(env, ticketId);
+
+    // Nếu đơn đang ở trạng thái chờ (waiting), tự động ghi nhận Support tham gia trước khi gửi tin nhắn đầu tiên!
+    if (ticket.status === "waiting" || !ticket.assigned_agent_name) {
+      ticket.status = "active";
+      ticket.assigned_agent_key = auth.key;
+      ticket.assigned_agent_name = agentName;
+      const joinedList = Array.isArray(ticket.joined_agents) ? ticket.joined_agents : [];
+      if (!joinedList.some(a => a.key === auth.key)) {
+        joinedList.push({ key: auth.key, name: agentName, joined_at: now });
+        ticket.joined_agents = joinedList;
+        ticket.msg_seq = (ticket.msg_seq || existingMsgs.length) + 1;
+        await saveSupportMessage(env, ticketId, {
+          msg_id: `M-${now.toString(36)}-${randomChunk(5)}`,
+          ticket_id: ticketId,
+          seq: ticket.msg_seq,
+          sender_role: "system",
+          sender_name: agentName,
+          msg_type: "event_join",
+          content: `🛎️ Nhân viên hỗ trợ ${agentName} đã vào phòng hỗ trợ!`,
+          image_url: "",
+          reply_to_id: "",
+          reply_sender: "",
+          reply_preview: "",
+          reactions: {},
+          created_at: now,
+        });
+      }
+    }
+
+    const replyToId = String(body.reply_to_id || "").trim();
+    let replySender = "";
+    let replyPreview = "";
+    if (replyToId) {
+      const refMsg = existingMsgs.find(m => m.msg_id === replyToId);
+      if (refMsg) {
+        replySender = refMsg.sender_name || "";
+        replyPreview = refMsg.content ? refMsg.content.slice(0, 90) : (refMsg.image_url ? "📷 Hình ảnh" : "");
+      }
+    }
+
+    ticket.msg_seq = (ticket.msg_seq || existingMsgs.length) + 1;
+    const msg = {
+      msg_id: `M-${(now + 1).toString(36)}-${randomChunk(5)}`,
+      ticket_id: ticketId,
+      seq: ticket.msg_seq,
+      sender_role: "agent",
+      sender_name: agentName,
+      msg_type: imageUrl ? "image" : "text",
+      content: text,
+      image_url: imageUrl,
+      reply_to_id: replyToId,
+      reply_sender: replySender,
+      reply_preview: replyPreview,
+      reactions: {},
+      created_at: now + 1,
+    };
+
+    ticket.updated_at = now + 1;
+    ticket.last_msg_preview = `[${agentName}]: ${text ? text.slice(0, 80) : "📷 Hình ảnh"}`;
+    ticket.unread_user = (ticket.unread_user || 0) + 1;
+    ticket.unread_agent = 0;
+
+    setSupportTypingState(ticketId, "agent", agentName, false);
+    await saveSupportMessage(env, ticketId, msg);
+    await putSupportTicket(env, ticket);
+    const messages = await getSupportMessages(env, ticketId);
+    return { valid: true, ticket, message: msg, messages };
+  });
+}
+
+async function handleSupportAgentReact(req, env) {
+  return handleEncryptedAppEndpoint(req, env, async (body, nonce, ts) => {
+    const auth = await verifySupportAgentLayer4(req, env, body, nonce, ts);
+    if (!auth.ok) return { valid: false, ...auth };
+
+    const ticketId = String(body.ticket_id || "").trim();
+    const msgId = String(body.msg_id || "").trim();
+    const emoji = String(body.emoji || "").trim();
+    const msgs = await getSupportMessages(env, ticketId);
+    const target = msgs.find(m => m.msg_id === msgId);
+    if (!target) return { valid: false, error: "Không tìm thấy tin nhắn." };
+
+    toggleMessageReactionObj(target, emoji, `agent:${auth.agent_name}`);
+    await saveSupportMessage(env, ticketId, target);
+    const updatedMsgs = await getSupportMessages(env, ticketId);
+    return { valid: true, messages: updatedMsgs };
+  });
+}
+
+async function handleSupportAgentTyping(req, env) {
+  return handleEncryptedAppEndpoint(req, env, async (body, nonce, ts) => {
+    const auth = await verifySupportAgentLayer4(req, env, body, nonce, ts);
+    if (!auth.ok) return { valid: false, ...auth };
+    const ticketId = String(body.ticket_id || "").trim();
+    const customName = String(body.agent_display_name || "").trim().slice(0, 40);
+    setSupportTypingState(ticketId, "agent", customName || auth.agent_name, body.is_typing === true);
+    const peer = getPeerTypingState(ticketId, "agent");
+    return { valid: true, ...peer };
+  });
+}
+
+async function handleSupportAgentUploadImage(req, env) {
+  return handleEncryptedAppEndpoint(req, env, async (body, nonce, ts) => {
+    const auth = await verifySupportAgentLayer4(req, env, body, nonce, ts);
+    if (!auth.ok) return { valid: false, ...auth };
+    const stored = await storeSupportImageBase64(req, env, body.image_b64);
+    if (!stored.ok) return { valid: false, error: stored.error };
+    return { valid: true, image_url: stored.image_url };
+  });
+}
+
+async function handleSupportAgentCheckUserKey(req, env) {
+  return handleEncryptedAppEndpoint(req, env, async (body, nonce, ts) => {
+    const auth = await verifySupportAgentLayer4(req, env, body, nonce, ts);
+    if (!auth.ok) return { valid: false, ...auth };
+
+    const targetKey = String(body.target_key || "").trim().toUpperCase();
+    const info = await inspectCustomerKeyDetailed(env, targetKey, true);
+    if (!info.found) {
+      return { valid: true, found: false, error: info.error || "Key không tồn tại." };
+    }
+    const tokLogs = await getTokenStatusLogs(env);
+    const keyToks = tokLogs.filter(x => (x.license_key || "").toUpperCase() === targetKey);
+    info.live_tokens = keyToks.filter(x => x.status === "live").length;
+    info.die_tokens = keyToks.filter(x => x.status === "die").length;
+    info.cracked_tokens = keyToks.filter(x => x.status === "cracked").length;
+    return { valid: true, found: true, key_info: info };
+  });
+}
+
+async function handleSupportAgentRegisterPush(req, env) {
+  return handleEncryptedAppEndpoint(req, env, async (body, nonce, ts) => {
+    const auth = await verifySupportAgentLayer4(req, env, body, nonce, ts);
+    if (!auth.ok) return { valid: false, ...auth };
+
+    const sup = auth.sup_record;
+    let dirty = false;
+    const apnsTok = String(body.apns_token || "").trim().slice(0, 200);
+    if (apnsTok) {
+      const arr = Array.isArray(sup.apns_tokens) ? sup.apns_tokens : [];
+      if (!arr.includes(apnsTok)) {
+        arr.unshift(apnsTok);
+        sup.apns_tokens = arr.slice(0, 5);
+        dirty = true;
+      }
+    }
+    if (typeof body.push_url === "string") {
+      const pUrl = body.push_url.trim().slice(0, 400);
+      if (sup.push_url !== pUrl) {
+        sup.push_url = pUrl;
+        dirty = true;
+      }
+    }
+    if (dirty) await putSupportKey(env, auth.key, sup);
+    return { valid: true, push_url: sup.push_url || "" };
+  });
+}
+
+// ============================================================================
+// ADMIN SUPPORT MANAGEMENT ENDPOINTS (TRONG WEB ADMIN CLOUDFLARE)
+// ============================================================================
+
+async function handleAdminSupportGenerateKey(req, env) {
+  const guard = await requireAdmin(req, env);
+  if (guard.res) return guard.res;
+
+  const body = await req.json().catch(() => ({}));
+  const agentName = String(body.agent_name || "").trim().slice(0, 50) || "Support Viên";
+  const days = Math.max(0, parseInt(body.days, 10) || 0);
+  const hours = Math.max(0, parseInt(body.hours, 10) || 0);
+  const minutes = Math.max(0, parseInt(body.minutes, 10) || 0);
+  const quantity = Math.min(50, Math.max(1, parseInt(body.quantity, 10) || 1));
+  const maxDevices = Math.min(20, Math.max(1, parseInt(body.max_devices, 10) || 2));
+  const prefix = String(body.prefix || "SUP").trim().toUpperCase() || "SUP";
+  const pushUrl = String(body.push_url || "").trim().slice(0, 400);
+  const startOnActivate = body.start_on_activate === true;
+
+  const durationMs = ((days * 24 + hours) * 60 + minutes) * 60 * 1000;
+  if (durationMs <= 0) {
+    return json({ valid: false, error: "Thời hạn Key Support phải lớn hơn 0." }, 400);
+  }
+
+  const labelParts = [];
+  if (days > 0) labelParts.push(`${days} ngày`);
+  if (hours > 0) labelParts.push(`${hours} giờ`);
+  if (minutes > 0) labelParts.push(`${minutes} phút`);
+  const durationLabel = labelParts.join(" ");
+
+  const created = nowMs();
+  const keys = [];
+  for (let i = 0; i < quantity; i++) {
+    const key = makeKey(prefix);
+    const nameLabel = quantity > 1 ? `${agentName} #${i + 1}` : agentName;
+    await putSupportKey(env, key, {
+      agent_name: nameLabel,
+      push_url: pushUrl,
+      apns_tokens: [],
+      created_at: created,
+      duration_ms: durationMs,
+      start_on_activate: startOnActivate,
+      activated_at: startOnActivate ? null : created,
+      expires_at: startOnActivate ? null : created + durationMs,
+      max_devices: maxDevices,
+      machine_ids: [],
+      disabled: false,
+      last_seen_at: 0,
+    });
+    keys.push(key);
+  }
+
+  return json({
+    valid: true,
+    keys,
+    agent_name: agentName,
+    duration_label: durationLabel,
+    max_devices: maxDevices,
+  });
+}
+
+async function handleAdminSupportList(req, env) {
+  const guard = await requireAdmin(req, env);
+  if (guard.res) return guard.res;
+
+  const keys = await listSupportKeys(env);
+  const tickets = await listSupportTickets(env, 100);
+  const settings = await getSupportSettings(env);
+  return json({ ok: true, keys, tickets, settings });
+}
+
+async function handleAdminSupportToggle(req, env) {
+  const guard = await requireAdmin(req, env);
+  if (guard.res) return guard.res;
+  const body = await req.json().catch(() => ({}));
+  const key = String(body.key || "").trim().toUpperCase();
+  const sup = await getSupportKey(env, key);
+  if (!sup) return json({ error: "Key Support không tồn tại" }, 404);
+  sup.disabled = !sup.disabled;
+  await putSupportKey(env, key, sup);
+  return json({ success: true, disabled: sup.disabled });
+}
+
+async function handleAdminSupportResetHwid(req, env) {
+  const guard = await requireAdmin(req, env);
+  if (guard.res) return guard.res;
+  const body = await req.json().catch(() => ({}));
+  const key = String(body.key || "").trim().toUpperCase();
+  const sup = await getSupportKey(env, key);
+  if (!sup) return json({ error: "Key Support không tồn tại" }, 404);
+  sup.machine_ids = [];
+  await putSupportKey(env, key, sup);
+  return json({ success: true });
+}
+
+async function handleAdminSupportExtend(req, env) {
+  const guard = await requireAdmin(req, env);
+  if (guard.res) return guard.res;
+  const body = await req.json().catch(() => ({}));
+  const key = String(body.key || "").trim().toUpperCase();
+  const addHours = parseFloat(body.hours);
+  if (!key || isNaN(addHours) || addHours <= 0) return json({ error: "Số giờ gia hạn không hợp lệ" }, 400);
+  const sup = await getSupportKey(env, key);
+  if (!sup) return json({ error: "Key Support không tồn tại" }, 404);
+  const addMs = Math.round(addHours * 3600 * 1000);
+  if (sup.start_on_activate && !sup.activated_at && !sup.expires_at) {
+    sup.duration_ms = (sup.duration_ms || 0) + addMs;
+  } else {
+    const base = Math.max(nowMs(), sup.expires_at || nowMs());
+    sup.expires_at = base + addMs;
+  }
+  await putSupportKey(env, key, sup);
+  return json({ success: true, expires_at: sup.expires_at });
+}
+
+async function handleAdminSupportDelete(req, env) {
+  const guard = await requireAdmin(req, env);
+  if (guard.res) return guard.res;
+  const body = await req.json().catch(() => ({}));
+  const key = String(body.key || "").trim().toUpperCase();
+  if (!key) return json({ error: "Thiếu key" }, 400);
+  await deleteSupportKey(env, key);
+  return json({ success: true });
+}
+
+async function handleAdminSupportSaveSettings(req, env) {
+  const guard = await requireAdmin(req, env);
+  if (guard.res) return guard.res;
+  const body = await req.json().catch(() => ({}));
+  const settings = await saveSupportSettings(env, body);
+  return json({ success: true, settings });
+}
+
+async function handleAdminSupportCloseTicket(req, env) {
+  const guard = await requireAdmin(req, env);
+  if (guard.res) return guard.res;
+  const body = await req.json().catch(() => ({}));
+  const ticketId = String(body.ticket_id || "").trim();
+  const ticket = await getSupportTicket(env, ticketId);
+  if (!ticket) return json({ error: "Không tìm thấy đơn" }, 404);
+  const now = nowMs();
+  ticket.status = "closed";
+  ticket.closed_by_name = "Admin Quản Trị";
+  ticket.closed_at = now;
+  ticket.updated_at = now;
+  const existingMsgs = await getSupportMessages(env, ticketId);
+  ticket.msg_seq = (ticket.msg_seq || existingMsgs.length) + 1;
+  await saveSupportMessage(env, ticketId, {
+    msg_id: `M-${now.toString(36)}-${randomChunk(5)}`,
+    ticket_id: ticketId,
+    seq: ticket.msg_seq,
+    sender_role: "system",
+    sender_name: "Admin Quản Trị",
+    msg_type: "event_close",
+    content: "🔒 Phiên hỗ trợ đã được đóng bởi Admin Quản Trị.",
+    image_url: "",
+    reply_to_id: "",
+    reply_sender: "",
+    reply_preview: "",
+    reactions: {},
+    created_at: now,
+  });
+  await putSupportTicket(env, ticket);
+  return json({ success: true });
+}
+
 // ---------- Router ----------
 export default {
-  async fetch(req, env) {
+  async fetch(req, env, ctx) {
     const url = new URL(req.url);
     if (req.method === "OPTIONS") return new Response(null, { headers: CORS });
     try {
@@ -3293,12 +5098,44 @@ export default {
         case "/admin/security/clear_alerts":return await handleSecClearAlerts(req, env);
         case "/admin/tokens/list":          return await handleAdminTokenList(req, env);
         case "/admin/tokens/clear":         return await handleAdminTokenClear(req, env);
+        // Admin Support Team & Support Keys Management
+        case "/admin/support/generate":     return await handleAdminSupportGenerateKey(req, env);
+        case "/admin/support/list":         return await handleAdminSupportList(req, env);
+        case "/admin/support/toggle":       return await handleAdminSupportToggle(req, env);
+        case "/admin/support/reset_hwid":   return await handleAdminSupportResetHwid(req, env);
+        case "/admin/support/extend":       return await handleAdminSupportExtend(req, env);
+        case "/admin/support/delete":       return await handleAdminSupportDelete(req, env);
+        case "/admin/support/save_settings":return await handleAdminSupportSaveSettings(req, env);
+        case "/admin/support/close_ticket": return await handleAdminSupportCloseTicket(req, env);
+        // Main User App Endpoints
         case "/activate":                   return await handleActivate(req, env);
         case "/validate":                   return await handleConfig(req, env);
         case "/config":                     return await handleConfig(req, env);
         case "/feature-auth":               return await handleFeatureAuth(req, env);
         case "/token-status":               return await handleTokenStatusSync(req, env);
         case "/game-asset":                 return await handleGameAssetUpload(req, env);
+        // User Live Support Chat Endpoints (Cloudflare Encrypted Envelope + Layer 4)
+        case "/support/user/key-status":    return await handleUserSupportKeyStatus(req, env);
+        case "/support/user/state":         return await handleUserSupportState(req, env);
+        case "/support/user/create":        return await handleUserSupportCreateTicket(req, env, ctx);
+        case "/support/user/send":          return await handleUserSupportSend(req, env, ctx);
+        case "/support/user/react":         return await handleUserSupportReact(req, env);
+        case "/support/user/typing":        return await handleUserSupportTyping(req, env);
+        case "/support/user/upload-image":  return await handleUserSupportUploadImage(req, env);
+        // Dedicated Support Team App Endpoints (Requires Support Key created in Admin!)
+        case "/support-agent/activate":     return await handleSupportAgentActivate(req, env);
+        case "/support-agent/config":       return await handleSupportAgentActivate(req, env);
+        case "/support-agent/poll-alerts":  return await handleSupportAgentPollAlerts(req, env);
+        case "/support-agent/tickets":      return await handleSupportAgentListTickets(req, env);
+        case "/support-agent/ticket-detail":return await handleSupportAgentTicketDetail(req, env);
+        case "/support-agent/join":         return await handleSupportAgentJoin(req, env);
+        case "/support-agent/close":        return await handleSupportAgentClose(req, env);
+        case "/support-agent/send":         return await handleSupportAgentSend(req, env);
+        case "/support-agent/react":        return await handleSupportAgentReact(req, env);
+        case "/support-agent/typing":       return await handleSupportAgentTyping(req, env);
+        case "/support-agent/upload-image": return await handleSupportAgentUploadImage(req, env);
+        case "/support-agent/check-key":    return await handleSupportAgentCheckUserKey(req, env);
+        case "/support-agent/register-push":return await handleSupportAgentRegisterPush(req, env);
         default:                            return json({ error: "Not found" }, 404);
       }
     } catch (e) {
