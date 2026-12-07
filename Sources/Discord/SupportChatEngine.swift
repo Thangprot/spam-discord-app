@@ -92,6 +92,21 @@ private struct UserSupportUploadResp: Codable {
     let session_expired: Bool?
 }
 
+struct SupportAiMessageItem: Identifiable, Equatable {
+    let id: String
+    let isUser: Bool
+    let text: String
+    let createdAtMs: Double
+}
+
+private struct UserSupportAiChatResp: Codable {
+    let valid: Bool?
+    let reply: String?
+    let key_info: SupportKeyInspectionDTO?
+    let error: String?
+    let session_expired: Bool?
+}
+
 // ==============================================================================
 // MARK: - USER SUPPORT ENGINE (QUẢN LÝ TRẠNG THÁI KEY & PHÒNG CHAT HỖ TRỢ)
 // ==============================================================================
@@ -116,6 +131,11 @@ final class UserSupportManager: ObservableObject {
     @Published var unreadBadgeCount: Int = 0
     @Published var startNewFormEvenIfClosedExists: Bool = false
 
+    // Trợ Lý AI Support State (100% xử lý phía Cloudflare, chỉ check Key & hướng dẫn app)
+    @Published var aiMessages: [SupportAiMessageItem] = []
+    @Published var isAiThinking: Bool = false
+    @Published var aiErrorMessage: String? = nil
+
     private var pollTask: Task<Void, Never>? = nil
     private var isTabVisible: Bool = false
     private var lastKnownAgentName: String = ""
@@ -137,6 +157,134 @@ final class UserSupportManager: ObservableObject {
 
     var quickReactions: [String] {
         RemoteFeatureVault.shared.supportConfig()?.quick_reactions ?? ["❤️", "👍", "😂", "😮", "😢", "🔥"]
+    }
+
+    var isAiEnabled: Bool {
+        guard let cfg = RemoteFeatureVault.shared.supportConfig() else { return true }
+        return cfg.ai_enabled ?? true
+    }
+
+    var aiQuickPrompts: [String] {
+        if let list = RemoteFeatureVault.shared.supportConfig()?.ai_quick_prompts, !list.isEmpty {
+            return list
+        }
+        return [
+            "🔑 Kiểm tra chi tiết Key của tôi",
+            "🔓 Key tôi đang mở chức năng nào?",
+            "🎙️ Cách chỉnh Live Mic 1000dB & Vang",
+            "🎵 Hướng dẫn Treo Voice & Xả Nhạc",
+            "🎮 Cách dùng Fake Game & Ảnh đại diện",
+            "ℹ️ Thông tin app & Liên hệ Admin"
+        ]
+    }
+
+    private var aiWelcomeText: String {
+        if let w = RemoteFeatureVault.shared.supportConfig()?.ai_welcome, !w.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return w
+        }
+        return "Xin chào! Mình là Trợ Lý AI Support của Quoc Thang Studio 🤖\nMình có thể kiểm tra chi tiết Key của bạn, giải đáp thông tin app và hướng dẫn cách sử dụng mọi chức năng. Nếu cần mở khóa thêm tính năng hoặc gia hạn/Reset máy, hãy chuyển sang tab \"Nhân Viên Support\" nhé!"
+    }
+
+    func ensureAiWelcomeSeeded() {
+        let targetWelcome = aiWelcomeText
+        if aiMessages.isEmpty {
+            aiMessages = [
+                SupportAiMessageItem(
+                    id: "ai_welcome_0",
+                    isUser: false,
+                    text: targetWelcome,
+                    createdAtMs: Date().timeIntervalSince1970 * 1000.0
+                )
+            ]
+        } else if aiMessages.count == 1, aiMessages[0].id == "ai_welcome_0", aiMessages[0].text != targetWelcome {
+            aiMessages[0] = SupportAiMessageItem(
+                id: "ai_welcome_0",
+                isUser: false,
+                text: targetWelcome,
+                createdAtMs: aiMessages[0].createdAtMs
+            )
+        }
+    }
+
+    func resetAiConversation() {
+        aiErrorMessage = nil
+        aiMessages = [
+            SupportAiMessageItem(
+                id: "ai_welcome_\(UUID().uuidString.prefix(6))",
+                isUser: false,
+                text: aiWelcomeText,
+                createdAtMs: Date().timeIntervalSince1970 * 1000.0
+            )
+        ]
+    }
+
+    func sendAiQuestion(_ rawText: String) async {
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !isAiThinking else { return }
+
+        ensureAiWelcomeSeeded()
+        aiErrorMessage = nil
+
+        // Tạo lịch sử hội thoại (không gồm câu chào hệ thống ban đầu) trước khi append câu hỏi mới
+        let historyPayload: [[String: String]] = aiMessages
+            .filter { !$0.id.hasPrefix("ai_welcome_") }
+            .suffix(8)
+            .map { item in
+                [
+                    "role": item.isUser ? "user" : "model",
+                    "text": String(item.text.prefix(1000))
+                ]
+            }
+
+        let userMsg = SupportAiMessageItem(
+            id: "ai_u_\(UUID().uuidString.prefix(8))",
+            isUser: true,
+            text: trimmed,
+            createdAtMs: Date().timeIntervalSince1970 * 1000.0
+        )
+        aiMessages.append(userMsg)
+        isAiThinking = true
+        defer { isAiThinking = false }
+
+        do {
+            var resp: UserSupportAiChatResp = try await callUserRoute(
+                { $0.ai_chat },
+                body: [
+                    "message": trimmed,
+                    "history": historyPayload
+                ]
+            )
+            if resp.session_expired == true {
+                _ = await LicenseManager.shared.authorizeFeature(.support)
+                resp = try await callUserRoute(
+                    { $0.ai_chat },
+                    body: [
+                        "message": trimmed,
+                        "history": historyPayload
+                    ]
+                )
+            }
+            if let kInfo = resp.key_info {
+                self.keyInfo = kInfo
+                if let af = kInfo.allowed_features {
+                    LicenseManager.shared.applyAllowedFeatures(af, label: kInfo.allowed_features_label)
+                }
+            }
+            if resp.valid == true, let reply = resp.reply, !reply.isEmpty {
+                aiMessages.append(
+                    SupportAiMessageItem(
+                        id: "ai_m_\(UUID().uuidString.prefix(8))",
+                        isUser: false,
+                        text: reply,
+                        createdAtMs: Date().timeIntervalSince1970 * 1000.0
+                    )
+                )
+            } else {
+                aiErrorMessage = resp.error ?? "Trợ Lý AI tạm thời không phản hồi. Hãy thử lại hoặc nhắn Nhân Viên Support!"
+            }
+        } catch {
+            aiErrorMessage = error.localizedDescription
+        }
     }
 
     func requestLocalNotificationPermissionIfNeeded() {
@@ -190,6 +338,7 @@ final class UserSupportManager: ObservableObject {
         requestLocalNotificationPermissionIfNeeded()
         Task {
             await checkMyKeyStatus()
+            ensureAiWelcomeSeeded()
             await refreshSupportState(showSpinner: currentTicket == nil)
             startPollingLoop()
         }
@@ -546,8 +695,16 @@ struct UserSupportTabView: View {
         }
     }
 
+    private enum SupportMode: String {
+        case ai
+        case human
+    }
+
     @State private var activeSheet: SupportSheetItem? = nil
     @State private var showKeyDetailCard: Bool = false
+    @State private var supportMode: SupportMode = .ai
+    @State private var didPickInitialMode: Bool = false
+    @State private var aiDraftMessage: String = ""
 
     // New Ticket Form State
     @AppStorage("QT_SupportUserNickname") private var userNickname: String = ""
@@ -603,6 +760,12 @@ struct UserSupportTabView: View {
                         }
                     }
 
+                    if support.isAiEnabled {
+                        supportModeSwitcher
+                            .padding(.horizontal, 16)
+                            .padding(.bottom, 8)
+                    }
+
                     if let banner = support.joinBannerText {
                         HStack(spacing: 8) {
                             Text(banner)
@@ -622,7 +785,9 @@ struct UserSupportTabView: View {
                         .transition(.move(edge: .top).combined(with: .opacity))
                     }
 
-                    if let tk = support.currentTicket, !support.startNewFormEvenIfClosedExists {
+                    if supportMode == .ai && support.isAiEnabled {
+                        aiChatContainer
+                    } else if let tk = support.currentTicket, !support.startNewFormEvenIfClosedExists {
                         activeChatContainer(ticket: tk)
                     } else {
                         ScrollView(showsIndicators: false) {
@@ -639,7 +804,20 @@ struct UserSupportTabView: View {
                 }
             }
             .toolbar(.hidden, for: .navigationBar)
-            .onAppear { support.onTabAppear() }
+            .onAppear {
+                support.onTabAppear()
+                if !didPickInitialMode {
+                    didPickInitialMode = true
+                    if !support.isAiEnabled || support.hasActiveOpenTicket {
+                        supportMode = .human
+                    }
+                }
+            }
+            .onChange(of: support.hasActiveOpenTicket) { hasOpen in
+                if hasOpen && support.currentTicket?.status == "active" && !support.isAiEnabled {
+                    supportMode = .human
+                }
+            }
             .onDisappear { support.onTabDisappear() }
             .sheet(item: $activeSheet) { item in
                 switch item {
@@ -663,12 +841,259 @@ struct UserSupportTabView: View {
     }
 
     private var headerSubtitleText: String {
+        if supportMode == .ai && support.isAiEnabled {
+            return "Trợ Lý AI 24/7 • Check Key & Hướng dẫn chức năng"
+        }
         if let tk = support.currentTicket {
             if tk.status == "waiting" { return "Đang chờ đội ngũ Support vào nhận đơn..." }
             if tk.status == "active" { return "Nhân viên: \(tk.assigned_agent_name ?? "Support")" }
             if tk.status == "closed" { return "Đã đóng bởi: \(tk.closed_by_name ?? "Support")" }
         }
         return "Kiểm tra trạng thái Key & Chat trực tiếp với Đội Support"
+    }
+
+    private var supportModeSwitcher: some View {
+        HStack(spacing: 6) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    supportMode = .ai
+                }
+                support.ensureAiWelcomeSeeded()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 12, weight: .bold))
+                    Text("Trợ Lý AI")
+                        .font(.system(size: 12.5, weight: .heavy, design: .rounded))
+                }
+                .foregroundColor(supportMode == .ai ? .white : .secondary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 9)
+                .background(
+                    supportMode == .ai
+                        ? AnyShapeStyle(LinearGradient(colors: [Color(red: 0.44, green: 0.30, blue: 0.96), Color(red: 0.08, green: 0.68, blue: 0.92)], startPoint: .leading, endPoint: .trailing))
+                        : AnyShapeStyle(Color.clear),
+                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                )
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    supportMode = .human
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "headphones")
+                        .font(.system(size: 12, weight: .bold))
+                    Text("Nhân Viên Support")
+                        .font(.system(size: 12.5, weight: .heavy, design: .rounded))
+                    if support.hasActiveOpenTicket {
+                        Circle()
+                            .fill(support.currentTicket?.status == "active" ? Color.green : Color.orange)
+                            .frame(width: 7, height: 7)
+                    }
+                }
+                .foregroundColor(supportMode == .human ? .white : .secondary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 9)
+                .background(
+                    supportMode == .human
+                        ? AnyShapeStyle(LinearGradient(colors: accentColors, startPoint: .leading, endPoint: .trailing))
+                        : AnyShapeStyle(Color.clear),
+                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                )
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(4)
+        .background(Color(UIColor.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 15, style: .continuous)
+                .stroke(Color.primary.opacity(0.07), lineWidth: 1)
+        )
+    }
+
+    // MARK: - 0. PHÒNG CHAT TRỢ LÝ AI SUPPORT (CHỈ CHECK KEY & HƯỚNG DẪN APP)
+    private var aiChatContainer: some View {
+        VStack(spacing: 0) {
+            if showKeyDetailCard {
+                keyDiagnosticCard
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 8)
+            }
+
+            aiScopeNoticeBanner
+                .padding(.horizontal, 16)
+                .padding(.bottom, 6)
+
+            ScrollViewReader { proxy in
+                ScrollView(showsIndicators: false) {
+                    LazyVStack(spacing: 10) {
+                        ForEach(support.aiMessages) { msg in
+                            SupportAiMessageRow(msg: msg)
+                                .id(msg.id)
+                        }
+
+                        if support.isAiThinking {
+                            SupportTypingIndicatorRow(name: "Trợ Lý AI")
+                                .id("ai_thinking_row")
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                }
+                .scrollDismissesKeyboard(.interactively)
+                .onChange(of: support.aiMessages.count) { _ in
+                    if let lastId = support.aiMessages.last?.id {
+                        withAnimation(.easeOut(duration: 0.22)) {
+                            proxy.scrollTo(lastId, anchor: .bottom)
+                        }
+                    }
+                }
+                .onChange(of: support.isAiThinking) { thinking in
+                    if thinking {
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            proxy.scrollTo("ai_thinking_row", anchor: .bottom)
+                        }
+                    }
+                }
+            }
+
+            aiQuickPromptsStrip
+                .padding(.bottom, 4)
+
+            aiComposerSection
+                .padding(.bottom, kb.isKeyboardVisible ? 0 : (nowPlaying.currentSession != nil ? 112 : 58))
+        }
+    }
+
+    private var aiScopeNoticeBanner: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "shield.lefthalf.filled")
+                .font(.system(size: 13, weight: .bold))
+                .foregroundColor(.purple)
+
+            Text("AI chỉ kiểm tra Key của bạn & hướng dẫn app.")
+                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+
+            Spacer(minLength: 4)
+
+            Button {
+                KeyboardVisibilityMonitor.dismiss()
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    supportMode = .human
+                }
+            } label: {
+                Text("Gặp Support")
+                    .font(.system(size: 10.5, weight: .heavy, design: .rounded))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(
+                        LinearGradient(colors: accentColors, startPoint: .leading, endPoint: .trailing),
+                        in: Capsule()
+                    )
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 8)
+        .background(Color(UIColor.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .stroke(Color.purple.opacity(0.22), lineWidth: 1)
+        )
+    }
+
+    private var aiQuickPromptsStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(support.aiQuickPrompts, id: \.self) { prompt in
+                    Button {
+                        guard !support.isAiThinking else { return }
+                        KeyboardVisibilityMonitor.dismiss()
+                        Task { await support.sendAiQuestion(prompt) }
+                    } label: {
+                        Text(prompt)
+                            .font(.system(size: 11.5, weight: .bold, design: .rounded))
+                            .foregroundColor(.primary)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 7)
+                            .background(Color(UIColor.secondarySystemGroupedBackground), in: Capsule())
+                            .overlay(Capsule().stroke(Color.purple.opacity(0.28), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(support.isAiThinking)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 2)
+        }
+    }
+
+    private var aiComposerSection: some View {
+        VStack(spacing: 6) {
+            if let err = support.aiErrorMessage {
+                Text("⚠️ \(err)")
+                    .font(.caption2.bold())
+                    .foregroundColor(.red)
+                    .padding(.horizontal, 14)
+            }
+
+            HStack(alignment: .bottom, spacing: 8) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        support.resetAiConversation()
+                    }
+                } label: {
+                    Image(systemName: "arrow.counterclockwise")
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundColor(.purple)
+                        .frame(width: 38, height: 38)
+                        .background(Color.purple.opacity(0.14), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(support.isAiThinking)
+
+                TextField("Hỏi AI kiểm tra Key hoặc cách dùng app...", text: $aiDraftMessage, axis: .vertical)
+                    .lineLimit(1...4)
+                    .font(.system(size: 14))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .background(Color(UIColor.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+
+                let canSendAi = !aiDraftMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !support.isAiThinking
+                Button {
+                    let question = aiDraftMessage
+                    aiDraftMessage = ""
+                    KeyboardVisibilityMonitor.dismiss()
+                    Task { await support.sendAiQuestion(question) }
+                } label: {
+                    ZStack {
+                        Circle()
+                            .fill(canSendAi
+                                  ? AnyShapeStyle(LinearGradient(colors: [Color(red: 0.44, green: 0.30, blue: 0.96), Color(red: 0.08, green: 0.68, blue: 0.92)], startPoint: .topLeading, endPoint: .bottomTrailing))
+                                  : AnyShapeStyle(Color.gray.opacity(0.35)))
+                            .frame(width: 38, height: 38)
+                        if support.isAiThinking {
+                            ProgressView().scaleEffect(0.75).tint(.white)
+                        } else {
+                            Image(systemName: "paperplane.fill")
+                                .font(.system(size: 15, weight: .bold))
+                                .foregroundColor(.white)
+                        }
+                    }
+                }
+                .disabled(!canSendAi)
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(Color(UIColor.secondarySystemGroupedBackground))
+        }
     }
 
     // MARK: - 1. THẺ KIỂM TRA TRẠNG THÁI & THỜI GIAN SỬ DỤNG KEY
@@ -1211,8 +1636,70 @@ struct UserSupportTabView: View {
 }
 
 // ==============================================================================
-// MARK: - REUSABLE CHAT BUBBLES, REACTIONS, TYPING & EMOJI DRAWER
+// MARK: - REUSABLE CHAT BUBBLES, AI BUBBLES, REACTIONS, TYPING & EMOJI DRAWER
 // ==============================================================================
+
+struct SupportAiMessageRow: View {
+    let msg: SupportAiMessageItem
+
+    private var formattedText: AttributedString {
+        if let md = try? AttributedString(
+            markdown: msg.text,
+            options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        ) {
+            return md
+        }
+        return AttributedString(msg.text)
+    }
+
+    var body: some View {
+        VStack(alignment: msg.isUser ? .trailing : .leading, spacing: 4) {
+            HStack(spacing: 5) {
+                if !msg.isUser {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(.purple)
+                }
+                Text(msg.isUser ? "Bạn" : "Trợ Lý AI Support")
+                    .font(.system(size: 11, weight: .bold, design: .rounded))
+                    .foregroundStyle(.secondary)
+                Text(UserSupportManager.formatChatTime(msg.createdAtMs))
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.secondary.opacity(0.75))
+            }
+
+            HStack(alignment: .bottom, spacing: 6) {
+                if msg.isUser { Spacer(minLength: 36) }
+
+                Text(formattedText)
+                    .font(.system(size: 14))
+                    .foregroundColor(msg.isUser ? .white : .primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 10)
+                    .background(
+                        msg.isUser
+                            ? AnyShapeStyle(LinearGradient(colors: [Color(red: 0.44, green: 0.30, blue: 0.96), Color(red: 0.08, green: 0.68, blue: 0.92)], startPoint: .topLeading, endPoint: .bottomTrailing))
+                            : AnyShapeStyle(Color(UIColor.secondarySystemGroupedBackground)),
+                        in: RoundedRectangle(cornerRadius: 17, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 17, style: .continuous)
+                            .stroke(msg.isUser ? Color.clear : Color.purple.opacity(0.18), lineWidth: 1)
+                    )
+                    .contextMenu {
+                        Button {
+                            UIPasteboard.general.string = msg.text
+                        } label: {
+                            Label("Sao chép nội dung", systemImage: "doc.on.doc")
+                        }
+                    }
+
+                if !msg.isUser { Spacer(minLength: 28) }
+            }
+        }
+    }
+}
 
 struct SupportChatMessageRow: View {
     let msg: SupportChatMessageDTO

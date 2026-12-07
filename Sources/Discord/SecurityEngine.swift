@@ -146,6 +146,7 @@ struct RemoteSupportUserRoutesDTO: Codable {
     let react_message: String?
     let typing: String?
     let upload_image: String?
+    let ai_chat: String?
 }
 
 struct RemoteSupportConfigDTO: Codable {
@@ -156,6 +157,9 @@ struct RemoteSupportConfigDTO: Codable {
     let quick_reactions: [String]?
     let emoji_packs: [RemoteSupportEmojiPackDTO]?
     let user_routes: RemoteSupportUserRoutesDTO?
+    let ai_enabled: Bool?
+    let ai_welcome: String?
+    let ai_quick_prompts: [String]?
 }
 
 struct RemoteConfigDTO: Codable {
