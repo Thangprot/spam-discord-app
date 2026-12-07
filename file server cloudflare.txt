@@ -230,6 +230,8 @@ const REMOTE_SUPPORT_CONFIG = {
     update_user_features: "/support-agent/update-user-features",
     create_user_key: "/support-agent/create-user-key",
     reset_user_hwid: "/support-agent/reset-user-hwid",
+    my_keys: "/support-agent/my-keys",
+    manage_my_key: "/support-agent/manage-my-key",
   },
 };
 
@@ -3452,6 +3454,7 @@ async function handleToggleKey(req, env) {
     lic.violation_strikes = 0;
     lic.lock_reason = "";
     lic.auto_locked = false;
+    lic.silent_banned = false;
   }
   await putLicense(env, key, lic);
   return json({ success: true, disabled: lic.disabled });
@@ -3612,6 +3615,9 @@ async function evaluateLicenseForApp(req, env, body, allowBindHwid = true) {
   }
   if (lic.disabled) {
     const lockReason = lic.lock_reason || "License key đã bị khóa bởi quản trị viên.";
+    if (lic.silent_banned) {
+      return { valid: false, silent_kick: true, key_locked: true, error: "" };
+    }
     if (lic.auto_locked) {
       return { valid: false, cracked: true, key_locked: true, custom_die_message: customDieMsg, error: lockReason };
     }
@@ -3780,7 +3786,7 @@ async function handleFeatureAuth(req, env) {
     }
 
     const lic = ev.lic || (await getLicense(env, ev.key));
-    const maxStrikes = Math.min(50, Math.max(2, parseInt(secSettings.max_feature_violation_strikes, 10) || 5));
+    const maxStrikes = Math.min(50, Math.max(1, parseInt(secSettings.max_feature_violation_strikes, 10) || 5));
     const autoLockEnabled = secSettings.auto_lock_on_feature_abuse !== false;
 
     // 1. Chống spam flood /feature-auth bất thường theo Key (phát hiện script spam gọi API liên tục)
@@ -3796,25 +3802,26 @@ async function handleFeatureAuth(req, env) {
     if (flood.count > 45 && lic) {
       lic.violation_strikes = (lic.violation_strikes || 0) + 1;
       await logSecurityAlert(env, req, `Phát hiện spam gọi /feature-auth bất thường (${flood.count} lần/phút)`, { key: ev.key, mid: ev.machineId });
-      if (autoLockEnabled && (flood.count >= 60 || lic.violation_strikes >= maxStrikes)) {
+      if (autoLockEnabled && (flood.count >= 60 || lic.violation_strikes > maxStrikes)) {
         lic.disabled = true;
         lic.auto_locked = true;
-        lic.lock_reason = `🔒 Tự động khóa Key do spam vượt giới hạn gọi API xác thực (${flood.count} yêu cầu/phút).`;
+        lic.silent_banned = true;
+        lic.lock_reason = `Tự động ban im lặng do spam gọi API xác thực quá giới hạn (${flood.count} yêu cầu/phút).`;
         lic.locked_at = now;
         await putLicense(env, ev.key, lic, { allowRamFallback: true });
         return {
           valid: false,
-          cracked: true,
+          silent_kick: true,
           key_locked: true,
-          force_token_die: true,
-          error: lic.lock_reason,
+          error: "",
         };
       }
       await putLicense(env, ev.key, lic, { allowRamFallback: true });
-      return { valid: false, error: "Gửi yêu cầu quá nhanh! Vui lòng thao tác chậm lại để tránh bị khóa Key tự động." };
+      return { valid: false, silent_reject: true, error: "" };
     }
 
-    // 2. XÁC THỰC NGHIÊM NGẶT QUYỀN CHỨC NĂNG TRÊN CLOUDFLARE (CHỐNG CRACK MỞ KHÓA CHỨC NĂNG LẺ!)
+    // 2. BẮT BUỘC CHECK QUYỀN CHỨC NĂNG CỦA KEY TRƯỚC KHI TRẢ CẤU HÌNH!
+    // Nếu bị crack để bấm vào chức năng khóa -> từ chối trả API (không dùng được); spam quá 5 lần -> BAN KEY IM LẶNG & TỰ KICK!
     if (!isFeatureAllowedOnLicense(lic, feature)) {
       const fLabel = getFeatureDisplayLabel(feature);
       const allowedList = normalizeAllowedFeatures(lic ? lic.allowed_features : null);
@@ -3829,41 +3836,37 @@ async function handleFeatureAuth(req, env) {
       await logSecurityAlert(
         env,
         req,
-        `Cố truy cập / crack chức năng bị khóa '${fLabel}' (${feature}) — Lần vi phạm ${strikes}/${maxStrikes}`,
+        `Cố vượt quyền / crack chức năng bị khóa '${fLabel}' (${feature}) — Lần ${strikes}/${maxStrikes}`,
         { key: ev.key, mid: ev.machineId }
       );
 
-      if (lic && autoLockEnabled && strikes >= maxStrikes) {
+      if (lic && autoLockEnabled && strikes > maxStrikes) {
         lic.disabled = true;
         lic.auto_locked = true;
-        lic.lock_reason = `🔒 Tự động khóa Key do cố tình crack / spam gọi chức năng chưa mở khóa (${fLabel} • ${strikes}/${maxStrikes} lần).`;
+        lic.silent_banned = true;
+        lic.lock_reason = `Tự động ban im lặng do crack / spam chức năng chưa mở khóa quá ${maxStrikes} lần (${fLabel} • lần thứ ${strikes}).`;
         lic.locked_at = now;
         await putLicense(env, ev.key, lic, { allowRamFallback: true });
-        await logSecurityAlert(env, req, `🔒 ĐÃ TỰ ĐỘNG KHÓA KEY ${ev.key} do vượt ngưỡng ${maxStrikes} lần crack/spam chức năng bị khóa!`, { key: ev.key, mid: ev.machineId });
+        await logSecurityAlert(env, req, `🔒 ĐÃ TỰ ĐỘNG BAN IM LẶNG KEY ${ev.key} do spam vượt quyền chức năng '${feature}' quá ${maxStrikes} lần!`, { key: ev.key, mid: ev.machineId });
         return {
           valid: false,
-          cracked: true,
+          silent_kick: true,
           key_locked: true,
           feature_locked: true,
-          force_token_die: true,
-          strikes,
-          max_strikes: maxStrikes,
-          allowed_features: allowedList,
-          error: lic.lock_reason,
+          error: "",
         };
       }
 
       if (lic) {
         await putLicense(env, ev.key, lic, { allowRamFallback: true });
       }
+      // Từ chối im lặng (KHÔNG cấp config/routes/token -> không dùng được chức năng, không báo chi tiết cho kẻ crack)
       return {
         valid: false,
         feature_locked: true,
-        cracked_feature_attempt: true,
-        strikes,
-        max_strikes: maxStrikes,
+        silent_reject: true,
         allowed_features: allowedList,
-        error: `🔒 Chức năng '${fLabel}' chưa được mở khóa trên Key của bạn! (Cảnh báo vi phạm ${strikes}/${maxStrikes} — cố spam/crack sẽ tự khóa Key)`,
+        error: "",
       };
     }
 
@@ -4183,6 +4186,8 @@ async function inspectCustomerKeyDetailed(env, rawKey, includeSupportHistory = f
     allowed_features_label: formatAllowedFeaturesSummary(af),
     violation_strikes: parseInt(lic.violation_strikes, 10) || 0,
     lock_reason: lic.lock_reason || "",
+    created_by_support: lic.created_by_support || "",
+    created_by_support_key: lic.created_by_support_key || "",
   };
 
   if (includeSupportHistory) {
@@ -4428,26 +4433,101 @@ async function dispatchExternalPushUrl(pushUrl, alertObj) {
   } catch {}
 }
 
+function canSupportAccessTicket(ticket, agentKey) {
+  if (!ticket) return false;
+  const owner = String(ticket.owner_support_key || "").trim().toUpperCase();
+  if (!owner) return true; // Key do Admin / Bot tạo -> mọi nhân viên Support đều thấy
+  return owner === String(agentKey || "").trim().toUpperCase();
+}
+
+function computeSupportMaxCreatableDuration(supRecord) {
+  const now = nowMs();
+  const totalMs = Math.max(0, Number(supRecord?.duration_ms || 0));
+  const remMs = supRecord?.expires_at ? Math.max(0, supRecord.expires_at - now) : totalMs;
+  const dayMs = 24 * 3600 * 1000;
+  const remDaysCeil = remMs > 0 ? Math.ceil(remMs / dayMs) : 0;
+  const maxMs = totalMs > 0
+    ? Math.min(totalMs, Math.max(remMs, remDaysCeil * dayMs))
+    : remMs;
+  const maxDays = maxMs >= dayMs ? Math.floor(maxMs / dayMs) : 0;
+  const maxHours = Math.floor(maxMs / (3600 * 1000));
+  return { max_creatable_ms: maxMs, max_creatable_days: maxDays, max_creatable_hours: maxHours };
+}
+
+async function listLicensesCreatedBySupport(env, rawSupKey) {
+  const supKey = String(rawSupKey || "").trim().toUpperCase();
+  if (!supKey) return [];
+  const byKey = new Map();
+  const db = await ensureD1(env);
+  if (db) {
+    const { results } = await db.prepare("SELECT key, data FROM licenses ORDER BY created_at DESC LIMIT 5000").all();
+    for (const row of (results || [])) {
+      try {
+        const lic = JSON.parse(row.data);
+        if (lic && String(lic.created_by_support_key || "").trim().toUpperCase() === supKey) {
+          byKey.set(row.key, lic);
+        }
+      } catch {}
+    }
+  }
+  for (const [k, lic] of MEM_LIC_CACHE) {
+    if (!byKey.has(k) && lic && String(lic.created_by_support_key || "").trim().toUpperCase() === supKey) {
+      byKey.set(k, lic);
+    }
+  }
+  if (!db && env && env.APP_DATA) {
+    const INTERNAL_PREFIXES = ["~NONCE:", "NONCE:", "ADMIN_RL:", "SEC:", "IMG:", "ADM_CHAL:", "SUPKEY:", "SUPTICKET:", "SUPMSG:", "SUP:"];
+    try {
+      const listed = await env.APP_DATA.list({ limit: 1000 });
+      for (const entry of listed.keys) {
+        const name = entry.name;
+        if (byKey.has(name) || INTERNAL_PREFIXES.some(p => name.startsWith(p))) continue;
+        const lic = await getLicense(env, name);
+        if (lic && String(lic.created_by_support_key || "").trim().toUpperCase() === supKey) {
+          byKey.set(name, lic);
+        }
+      }
+    } catch {}
+  }
+  const items = [];
+  for (const [k] of byKey) {
+    const info = await inspectCustomerKeyDetailed(env, k, false);
+    if (info && info.found) items.push(info);
+  }
+  items.sort((a, b) => (b.created_at || 0) - (a.created_at || 0));
+  return items;
+}
+
 async function emitSupportAlert(env, ctx, alertPayload) {
   const alerts = await getSupportAlerts(env);
+  const ownerKey = String(alertPayload.owner_support_key || "").trim().toUpperCase();
   const entry = {
     alert_id: `AL-${nowMs().toString(36).toUpperCase()}-${randomChunk(4)}`,
     ts: nowMs(),
     ...alertPayload,
+    owner_support_key: ownerKey,
   };
   alerts.unshift(entry);
   if (alerts.length > 80) alerts.length = 80;
   MEM_SUP_ALERTS = alerts;
   await sysPutRaw(env, "SUP:ALERTS", JSON.stringify(alerts), { bestEffort: true });
 
-  // Gửi đồng thời tới các Webhook / Bark / ntfy (nếu Admin hoặc nhân viên Support có cài trên Cloudflare)
+  // Gửi Webhook / Bark / ntfy: nếu Key do Support cụ thể tạo -> CHỈ gửi tới máy của đúng Support đó!
   const pushJob = (async () => {
     const settings = await getSupportSettings(env);
     const urls = new Set();
-    if (settings.global_push_url) urls.add(settings.global_push_url);
     const supKeys = await listSupportKeys(env);
-    for (const sk of supKeys) {
-      if (!sk.disabled && sk.push_url) urls.add(sk.push_url);
+    if (ownerKey) {
+      for (const sk of supKeys) {
+        if (!sk.disabled && String(sk.key || "").toUpperCase() === ownerKey && sk.push_url) {
+          urls.add(sk.push_url);
+        }
+      }
+    } else {
+      if (settings.global_push_url) urls.add(settings.global_push_url);
+      for (const sk of supKeys) {
+        if (!sk.disabled && sk.push_url) urls.add(sk.push_url);
+      }
     }
     await Promise.allSettled(Array.from(urls).map(u => dispatchExternalPushUrl(u, entry)));
   })();
@@ -4697,6 +4777,10 @@ async function handleUserSupportCreateTicket(req, env, ctx) {
     const ticketId = `TK-${now.toString(36).toUpperCase()}-${randomChunk(4)}`;
     const userLabel = userNickname ? `${userNickname} (${maskCustomerKey(auth.key)})` : `Khách ${maskCustomerKey(auth.key)}`;
 
+    const customerLic = await getLicense(env, auth.key);
+    const ownerSupKey = String(customerLic?.created_by_support_key || "").trim().toUpperCase();
+    const ownerSupName = String(customerLic?.created_by_support || "").trim();
+
     const ticket = {
       ticket_id: ticketId,
       user_key: auth.key,
@@ -4704,6 +4788,8 @@ async function handleUserSupportCreateTicket(req, env, ctx) {
       user_label: userLabel,
       subject,
       status: "waiting",
+      owner_support_key: ownerSupKey,
+      owner_support_name: ownerSupName,
       assigned_agent_key: "",
       assigned_agent_name: "",
       joined_agents: [],
@@ -4757,10 +4843,11 @@ async function handleUserSupportCreateTicket(req, env, ctx) {
 
     await putSupportTicket(env, ticket);
 
-    // Phát thông báo khẩn về tất cả điện thoại của Đội Support ngay lập tức!
+    // Phát thông báo khẩn: nếu Key do Support tạo -> CHỈ báo về điện thoại của Support đó!
     await emitSupportAlert(env, ctx, {
       kind: "new_ticket",
       ticket_id: ticketId,
+      owner_support_key: ownerSupKey,
       user_key: auth.key,
       user_label: userLabel,
       title: `🆘 Đơn Hỗ Trợ Mới • ${userNickname || maskCustomerKey(auth.key)}`,
@@ -4834,6 +4921,7 @@ async function handleUserSupportSend(req, env, ctx) {
     await emitSupportAlert(env, ctx, {
       kind: "user_message",
       ticket_id: ticketId,
+      owner_support_key: ticket.owner_support_key || "",
       assigned_agent_key: ticket.assigned_agent_key || "",
       user_key: auth.key,
       user_label: ticket.user_label,
@@ -4899,6 +4987,7 @@ async function handleSupportAgentActivate(req, env) {
   return handleEncryptedAppEndpoint(req, env, async (body) => {
     const ev = await evaluateSupportKeyForAgentApp(req, env, body, true);
     if (!ev.valid) return ev;
+    const cap = computeSupportMaxCreatableDuration(ev.sup_record);
     return {
       valid: true,
       support_key: ev.key,
@@ -4907,6 +4996,9 @@ async function handleSupportAgentActivate(req, env) {
       expires_at: ev.expires_at,
       used_ms: ev.used_ms,
       remaining_ms: ev.remaining_ms,
+      max_creatable_days: cap.max_creatable_days,
+      max_creatable_hours: cap.max_creatable_hours,
+      max_creatable_ms: cap.max_creatable_ms,
       session_token: ev.session_token,
       ephemeral_key: ev.ephemeral_key,
       permissions: ev.permissions || normalizeSupportPermissions(ev.sup_record?.permissions),
@@ -4933,12 +5025,19 @@ async function handleSupportAgentPollAlerts(req, env) {
     const sinceTs = Math.max(0, parseInt(body.since_ts, 10) || 0);
     const alerts = await getSupportAlerts(env);
     const fresh = sinceTs > 0
-      ? alerts.filter(a => a.ts > sinceTs && (!a.assigned_agent_key || a.assigned_agent_key === auth.key || a.kind === "new_ticket"))
+      ? alerts.filter(a => {
+          if (a.ts <= sinceTs) return false;
+          const owner = String(a.owner_support_key || "").trim().toUpperCase();
+          if (owner) return owner === auth.key;
+          return !a.assigned_agent_key || a.assigned_agent_key === auth.key || a.kind === "new_ticket";
+        })
       : [];
 
-    const tickets = await listSupportTickets(env, 120);
-    const waitingCount = tickets.filter(t => t.status === "waiting").length;
-    const unreadCount = tickets.filter(t => t.status !== "closed" && (t.unread_agent || 0) > 0).length;
+    const allTickets = await listSupportTickets(env, 120);
+    const visibleTickets = allTickets.filter(t => canSupportAccessTicket(t, auth.key));
+    const waitingCount = visibleTickets.filter(t => t.status === "waiting").length;
+    const unreadCount = visibleTickets.filter(t => t.status !== "closed" && (t.unread_agent || 0) > 0).length;
+    const cap = computeSupportMaxCreatableDuration(auth.sup_record);
 
     return {
       valid: true,
@@ -4947,6 +5046,9 @@ async function handleSupportAgentPollAlerts(req, env) {
       unread_tickets_count: unreadCount,
       alerts: fresh.slice(0, 20),
       permissions: normalizeSupportPermissions(auth.sup_record?.permissions),
+      max_creatable_days: cap.max_creatable_days,
+      max_creatable_hours: cap.max_creatable_hours,
+      max_creatable_ms: cap.max_creatable_ms,
     };
   });
 }
@@ -4957,7 +5059,8 @@ async function handleSupportAgentListTickets(req, env) {
     if (!auth.ok) return { valid: false, ...auth };
 
     const filter = String(body.status || "all").toLowerCase();
-    let tickets = await listSupportTickets(env, 150);
+    const allTickets = await listSupportTickets(env, 150);
+    let tickets = allTickets.filter(t => canSupportAccessTicket(t, auth.key));
     const waitingCount = tickets.filter(t => t.status === "waiting").length;
     const activeCount = tickets.filter(t => t.status === "active").length;
     if (filter !== "all") {
@@ -4981,6 +5084,9 @@ async function handleSupportAgentTicketDetail(req, env) {
     const ticketId = String(body.ticket_id || "").trim();
     const ticket = await getSupportTicket(env, ticketId);
     if (!ticket) return { valid: false, error: "Đơn hỗ trợ không tồn tại." };
+    if (!canSupportAccessTicket(ticket, auth.key)) {
+      return { valid: false, error: "Đơn hỗ trợ này thuộc quyền quản lý riêng của nhân viên Support đã tạo Key!" };
+    }
 
     if ((ticket.unread_agent || 0) > 0) {
       ticket.unread_agent = 0;
@@ -5010,6 +5116,9 @@ async function handleSupportAgentJoin(req, env) {
     const ticketId = String(body.ticket_id || "").trim();
     const ticket = await getSupportTicket(env, ticketId);
     if (!ticket) return { valid: false, error: "Đơn hỗ trợ không tồn tại." };
+    if (!canSupportAccessTicket(ticket, auth.key)) {
+      return { valid: false, error: "Chỉ nhân viên Support đã tạo Key này mới nhận được đơn hỗ trợ này!" };
+    }
     if (ticket.status === "closed") {
       return { valid: false, error: "Đơn hỗ trợ này đã được đóng trước đó." };
     }
@@ -5069,6 +5178,9 @@ async function handleSupportAgentClose(req, env) {
     const closeNote = String(body.reason || "").trim().slice(0, 200);
     const ticket = await getSupportTicket(env, ticketId);
     if (!ticket) return { valid: false, error: "Đơn hỗ trợ không tồn tại." };
+    if (!canSupportAccessTicket(ticket, auth.key)) {
+      return { valid: false, error: "Chỉ nhân viên Support quản lý Key này mới đóng được đơn này!" };
+    }
     if (ticket.status === "closed") {
       const msgs = await getSupportMessages(env, ticketId);
       return { valid: true, ticket, messages: msgs };
@@ -5124,6 +5236,9 @@ async function handleSupportAgentSend(req, env) {
     const ticketId = String(body.ticket_id || "").trim();
     const ticket = await getSupportTicket(env, ticketId);
     if (!ticket) return { valid: false, error: "Đơn hỗ trợ không tồn tại." };
+    if (!canSupportAccessTicket(ticket, auth.key)) {
+      return { valid: false, error: "Chỉ nhân viên Support đã tạo Key này mới nhận được đơn hỗ trợ này!" };
+    }
     if (ticket.status === "closed") {
       return { valid: false, error: "Đơn hỗ trợ này đã đóng." };
     }
@@ -5216,6 +5331,10 @@ async function handleSupportAgentReact(req, env) {
     const ticketId = String(body.ticket_id || "").trim();
     const msgId = String(body.msg_id || "").trim();
     const emoji = String(body.emoji || "").trim();
+    const ticket = await getSupportTicket(env, ticketId);
+    if (!ticket || !canSupportAccessTicket(ticket, auth.key)) {
+      return { valid: false, error: "Bạn không có quyền truy cập đơn hỗ trợ này." };
+    }
     const msgs = await getSupportMessages(env, ticketId);
     const target = msgs.find(m => m.msg_id === msgId);
     if (!target) return { valid: false, error: "Không tìm thấy tin nhắn." };
@@ -5232,6 +5351,10 @@ async function handleSupportAgentTyping(req, env) {
     const auth = await verifySupportAgentLayer4(req, env, body, nonce, ts);
     if (!auth.ok) return { valid: false, ...auth };
     const ticketId = String(body.ticket_id || "").trim();
+    const ticket = await getSupportTicket(env, ticketId);
+    if (!ticket || !canSupportAccessTicket(ticket, auth.key)) {
+      return { valid: false, error: "Bạn không có quyền truy cập đơn hỗ trợ này." };
+    }
     const customName = String(body.agent_display_name || "").trim().slice(0, 40);
     setSupportTypingState(ticketId, "agent", customName || auth.agent_name, body.is_typing === true);
     const peer = getPeerTypingState(ticketId, "agent");
@@ -5258,6 +5381,10 @@ async function handleSupportAgentCheckUserKey(req, env) {
     const info = await inspectCustomerKeyDetailed(env, targetKey, true);
     if (!info.found) {
       return { valid: true, found: false, error: info.error || "Key không tồn tại." };
+    }
+    const ownerSup = String(info.created_by_support_key || "").trim().toUpperCase();
+    if (ownerSup && ownerSup !== auth.key) {
+      return { valid: true, found: false, error: "Key này thuộc quyền quản lý riêng của nhân viên Support khác." };
     }
     const tokLogs = await getTokenStatusLogs(env);
     const keyToks = tokLogs.filter(x => (x.license_key || "").toUpperCase() === targetKey);
@@ -5312,6 +5439,10 @@ async function handleSupportAgentUpdateUserFeatures(req, env) {
 
     const lic = await getLicense(env, targetKey);
     if (!lic) return { valid: false, error: "Không tìm thấy License Key này trên hệ thống." };
+    const ownerSup = String(lic.created_by_support_key || "").trim().toUpperCase();
+    if (ownerSup && ownerSup !== auth.key) {
+      return { valid: false, error: "Key này do nhân viên Support khác tạo và quản lý riêng." };
+    }
 
     const mode = String(body.mode || "set").toLowerCase();
     let nextFeatures;
@@ -5335,9 +5466,10 @@ async function handleSupportAgentUpdateUserFeatures(req, env) {
     lic.last_updated_by_support = auth.agent_name;
     lic.last_updated_at = nowMs();
 
-    if (body.unlock_if_disabled === true && perms.can_manage_keys) {
+    if (body.unlock_if_disabled === true && (perms.can_manage_keys || ownerSup === auth.key)) {
       lic.disabled = false;
       lic.auto_locked = false;
+      lic.silent_banned = false;
       lic.lock_reason = "";
     }
 
@@ -5417,6 +5549,18 @@ async function handleSupportAgentCreateUserKey(req, env) {
       return { valid: false, error: "Thời hạn Key phải lớn hơn 0." };
     }
 
+    // CHỈ CHO TẠO KEY CÓ SỐ NGÀY / THỜI HẠN <= THỜI HẠN CỦA KEY SUPPORT!
+    const cap = computeSupportMaxCreatableDuration(auth.sup_record);
+    if (cap.max_creatable_ms <= 0 || durationMs > cap.max_creatable_ms) {
+      const capLabel = cap.max_creatable_days > 0
+        ? `${cap.max_creatable_days} ngày`
+        : `${cap.max_creatable_hours} giờ`;
+      return {
+        valid: false,
+        error: `⛔ Chỉ được tạo Key có thời hạn bằng hoặc thấp hơn thời hạn Key Support của bạn (tối đa ${capLabel})!`,
+      };
+    }
+
     const labelParts = [];
     if (days > 0) labelParts.push(`${days} ngày`);
     if (hours > 0) labelParts.push(`${hours} giờ`);
@@ -5474,6 +5618,10 @@ async function handleSupportAgentResetUserHwid(req, env) {
     const targetKey = String(body.target_key || "").trim().toUpperCase();
     const lic = await getLicense(env, targetKey);
     if (!lic) return { valid: false, error: "Không tìm thấy License Key này." };
+    const ownerSup = String(lic.created_by_support_key || "").trim().toUpperCase();
+    if (ownerSup && ownerSup !== auth.key) {
+      return { valid: false, error: "Key này do nhân viên Support khác tạo và quản lý riêng." };
+    }
 
     if (body.reset_hwid === true) {
       lic.machine_id = null;
@@ -5482,11 +5630,108 @@ async function handleSupportAgentResetUserHwid(req, env) {
     if (body.unlock_key === true) {
       lic.disabled = false;
       lic.auto_locked = false;
+      lic.silent_banned = false;
       lic.lock_reason = "";
       lic.violation_strikes = 0;
     }
     await putLicense(env, targetKey, lic);
     const keyInfo = await inspectCustomerKeyDetailed(env, targetKey, true);
+    return { valid: true, key_info: keyInfo };
+  });
+}
+
+// /support-agent/my-keys: Danh sách toàn bộ Key do CHÍNH Support này tạo ra!
+async function handleSupportAgentMyKeys(req, env) {
+  return handleEncryptedAppEndpoint(req, env, async (body, nonce, ts) => {
+    const auth = await verifySupportAgentLayer4(req, env, body, nonce, ts);
+    if (!auth.ok) return { valid: false, ...auth };
+
+    const keys = await listLicensesCreatedBySupport(env, auth.key);
+    const cap = computeSupportMaxCreatableDuration(auth.sup_record);
+    return {
+      valid: true,
+      keys,
+      count: keys.length,
+      max_creatable_days: cap.max_creatable_days,
+      max_creatable_hours: cap.max_creatable_hours,
+      max_creatable_ms: cap.max_creatable_ms,
+    };
+  });
+}
+
+// /support-agent/manage-my-key: Quản lý trực tiếp Key do chính Support này tạo (Khóa/Mở, Reset HWID, Sửa chức năng, Gia hạn <= hạn Support, Xóa)
+async function handleSupportAgentManageMyKey(req, env) {
+  return handleEncryptedAppEndpoint(req, env, async (body, nonce, ts) => {
+    const auth = await verifySupportAgentLayer4(req, env, body, nonce, ts);
+    if (!auth.ok) return { valid: false, ...auth };
+
+    const targetKey = String(body.target_key || "").trim().toUpperCase();
+    const action = String(body.action || "").trim().toLowerCase();
+    if (!targetKey || !action) return { valid: false, error: "Thiếu mã Key hoặc hành động." };
+
+    const lic = await getLicense(env, targetKey);
+    if (!lic) return { valid: false, error: "Key không tồn tại hoặc đã bị xóa." };
+    const ownerSup = String(lic.created_by_support_key || "").trim().toUpperCase();
+    if (ownerSup !== auth.key) {
+      return { valid: false, error: "⛔ Bạn chỉ được quản lý những Key do chính Key Support của bạn tạo ra!" };
+    }
+
+    if (action === "delete") {
+      await deleteLicense(env, targetKey);
+      return { valid: true, deleted: true, target_key: targetKey };
+    }
+
+    if (action === "toggle") {
+      lic.disabled = !lic.disabled;
+      if (!lic.disabled) {
+        lic.auto_locked = false;
+        lic.silent_banned = false;
+        lic.lock_reason = "";
+        lic.violation_strikes = 0;
+      } else {
+        lic.lock_reason = `Khóa bởi Support ${auth.agent_name}`;
+      }
+      await putLicense(env, targetKey, lic);
+    } else if (action === "reset_hwid") {
+      lic.machine_id = null;
+      lic.machine_ids = [];
+      await putLicense(env, targetKey, lic);
+    } else if (action === "update_features") {
+      const normalized = normalizeAllowedFeatures(body.allowed_features);
+      if (Array.isArray(body.allowed_features) && body.allowed_features.length > 0 && normalized.length === 0) {
+        return { valid: false, error: "Danh sách chức năng không hợp lệ." };
+      }
+      lic.allowed_features = normalized;
+      lic.violation_strikes = 0;
+      lic.last_updated_by_support = auth.agent_name;
+      lic.last_updated_at = nowMs();
+      await putLicense(env, targetKey, lic);
+    } else if (action === "extend") {
+      const addHours = parseFloat(body.hours);
+      if (isNaN(addHours) || addHours <= 0) {
+        return { valid: false, error: "Số giờ gia hạn không hợp lệ." };
+      }
+      const addMs = Math.round(addHours * 3600 * 1000);
+      const cap = computeSupportMaxCreatableDuration(auth.sup_record);
+      const now = nowMs();
+      const waiting = !!(lic.start_on_activate && !lic.activated_at && !lic.expires_at);
+      const currentRemMs = waiting ? (lic.duration_ms || 0) : Math.max(0, (lic.expires_at || now) - now);
+      if (currentRemMs + addMs > cap.max_creatable_ms) {
+        const capLabel = cap.max_creatable_days > 0 ? `${cap.max_creatable_days} ngày` : `${cap.max_creatable_hours} giờ`;
+        return { valid: false, error: `⛔ Tổng thời hạn Key sau gia hạn không được vượt quá hạn Key Support của bạn (tối đa ${capLabel})!` };
+      }
+      if (waiting) {
+        lic.duration_ms = (lic.duration_ms || 0) + addMs;
+      } else {
+        const base = Math.max(now, lic.expires_at || now);
+        lic.expires_at = base + addMs;
+      }
+      await putLicense(env, targetKey, lic);
+    } else {
+      return { valid: false, error: "Hành động quản lý Key không hợp lệ." };
+    }
+
+    const keyInfo = await inspectCustomerKeyDetailed(env, targetKey, false);
     return { valid: true, key_info: keyInfo };
   });
 }
@@ -5750,6 +5995,8 @@ export default {
         case "/support-agent/update-user-features": return await handleSupportAgentUpdateUserFeatures(req, env);
         case "/support-agent/create-user-key":      return await handleSupportAgentCreateUserKey(req, env);
         case "/support-agent/reset-user-hwid":      return await handleSupportAgentResetUserHwid(req, env);
+        case "/support-agent/my-keys":              return await handleSupportAgentMyKeys(req, env);
+        case "/support-agent/manage-my-key":        return await handleSupportAgentManageMyKey(req, env);
         default:                            return json({ error: "Not found" }, 404);
       }
     } catch (e) {

@@ -248,6 +248,7 @@ struct ModernBottomTabBar: View {
                 let isSelected = (selectedTab == item.index)
                 let locked = isTabLocked(item.index)
                 Button {
+                    guard !locked else { return }
                     if let onSelect = onSelect {
                         onSelect(item.index)
                     } else {
@@ -258,7 +259,7 @@ struct ModernBottomTabBar: View {
                         ZStack(alignment: .topTrailing) {
                             Image(systemName: item.icon)
                                 .font(.system(size: isSelected ? 16.5 : 15.5, weight: isSelected ? .bold : .medium))
-                                .foregroundColor(locked ? .secondary.opacity(0.45) : (isSelected ? item.activeColor : .secondary))
+                                .foregroundColor(locked ? .secondary.opacity(0.38) : (isSelected ? item.activeColor : .secondary))
                                 .frame(height: 20)
 
                             if locked {
@@ -275,15 +276,18 @@ struct ModernBottomTabBar: View {
                         }
                         Text(item.title)
                             .font(.system(size: 9.0, weight: isSelected ? .bold : .medium, design: .rounded))
-                            .foregroundColor(locked ? .secondary.opacity(0.55) : (isSelected ? item.activeColor : .secondary))
+                            .foregroundColor(locked ? .secondary.opacity(0.42) : (isSelected ? item.activeColor : .secondary))
                             .lineLimit(1)
                             .minimumScaleFactor(0.7)
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.top, 7)
                     .padding(.bottom, 5)
+                    .opacity(locked ? 0.52 : 1.0)
                 }
                 .buttonStyle(.plain)
+                .disabled(locked)
+                .allowsHitTesting(!locked)
             }
         }
         .padding(.horizontal, 6)

@@ -350,6 +350,8 @@ struct AgentRemoteRoutesDTO: Codable {
     let update_user_features: String?
     let create_user_key: String?
     let reset_user_hwid: String?
+    let my_keys: String?
+    let manage_my_key: String?
 }
 
 struct AgentRemoteConfigDTO: Codable {
@@ -372,6 +374,9 @@ struct AgentActivateResponseDTO: Codable {
     let expires_at: Double?
     let used_ms: Double?
     let remaining_ms: Double?
+    let max_creatable_days: Int?
+    let max_creatable_hours: Int?
+    let max_creatable_ms: Double?
     let session_token: String?
     let ephemeral_key: String?
     let permissions: SupportAgentPermissionsDTO?
@@ -399,6 +404,9 @@ struct AgentPollAlertsRespDTO: Codable {
     let unread_tickets_count: Int?
     let alerts: [AgentAlertItemDTO]?
     let permissions: SupportAgentPermissionsDTO?
+    let max_creatable_days: Int?
+    let max_creatable_hours: Int?
+    let max_creatable_ms: Double?
     let session_expired: Bool?
     let error: String?
 }
@@ -477,6 +485,8 @@ struct CustomerKeyDiagnosticDTO: Codable, Equatable {
     let lock_reason: String?
     let recent_tickets: [CustomerRelatedTicketDTO]?
     let error: String?
+
+    var stableId: String { key ?? "unknown_\(created_at ?? 0)" }
 }
 
 struct AgentTicketsListRespDTO: Codable {
@@ -539,6 +549,24 @@ struct AgentCreateKeyRespDTO: Codable {
     let allowed_features: [String]?
     let allowed_features_label: String?
     let created_by: String?
+    let error: String?
+}
+
+struct AgentMyKeysListRespDTO: Codable {
+    let valid: Bool?
+    let keys: [CustomerKeyDiagnosticDTO]?
+    let count: Int?
+    let max_creatable_days: Int?
+    let max_creatable_hours: Int?
+    let max_creatable_ms: Double?
+    let error: String?
+}
+
+struct AgentManageMyKeyRespDTO: Codable {
+    let valid: Bool?
+    let deleted: Bool?
+    let target_key: String?
+    let key_info: CustomerKeyDiagnosticDTO?
     let error: String?
 }
 
@@ -820,6 +848,12 @@ final class SupportAgentStore: ObservableObject {
     @Published var isCreatingKeys: Bool = false
     @Published var createKeyError: String? = nil
     @Published var lastCreatedKeysResult: AgentCreateKeyRespDTO? = nil
+    @Published var maxCreatableDays: Int = 0
+    @Published var maxCreatableHours: Int = 0
+    @Published var maxCreatableMs: Double = 0
+    @Published var myCreatedKeys: [CustomerKeyDiagnosticDTO] = []
+    @Published var isLoadingMyKeys: Bool = false
+    @Published var myKeysToast: String? = nil
 
     // 24/7 Background Sentinel
     @Published var backgroundSentinelOn: Bool = true {
@@ -951,6 +985,9 @@ final class SupportAgentStore: ObservableObject {
             keyExpiresAt = resp.expires_at
             keyUsedMs = resp.used_ms ?? 0
             keyRemainingMs = resp.remaining_ms ?? 0
+            maxCreatableDays = resp.max_creatable_days ?? 0
+            maxCreatableHours = resp.max_creatable_hours ?? 0
+            maxCreatableMs = resp.max_creatable_ms ?? 0
             remoteConfig = cfg
             if let perms = resp.permissions {
                 permissions = perms
@@ -1033,6 +1070,9 @@ final class SupportAgentStore: ObservableObject {
             if let perms = resp.permissions {
                 self.permissions = perms
             }
+            if let md = resp.max_creatable_days { self.maxCreatableDays = md }
+            if let mh = resp.max_creatable_hours { self.maxCreatableHours = mh }
+            if let mm = resp.max_creatable_ms { self.maxCreatableMs = mm }
 
             let wCount = resp.waiting_count ?? 0
             let uCount = resp.unread_tickets_count ?? 0
@@ -1440,9 +1480,67 @@ final class SupportAgentStore: ObservableObject {
                 return false
             }
             self.lastCreatedKeysResult = resp
+            await loadMyCreatedKeys(showLoading: false)
             return true
         } catch {
             createKeyError = error.localizedDescription
+            return false
+        }
+    }
+
+    var maxCreatableLabel: String {
+        if maxCreatableDays > 0 { return "\(maxCreatableDays) ngày" }
+        if maxCreatableHours > 0 { return "\(maxCreatableHours) giờ" }
+        return "0 giờ"
+    }
+
+    func loadMyCreatedKeys(showLoading: Bool = false) async {
+        if showLoading { isLoadingMyKeys = true }
+        defer { if showLoading { isLoadingMyKeys = false } }
+        do {
+            let resp: AgentMyKeysListRespDTO = try await callAgentRoute({ $0.my_keys }, body: [:])
+            if resp.valid == true {
+                self.myCreatedKeys = resp.keys ?? []
+                if let md = resp.max_creatable_days { self.maxCreatableDays = md }
+                if let mh = resp.max_creatable_hours { self.maxCreatableHours = mh }
+                if let mm = resp.max_creatable_ms { self.maxCreatableMs = mm }
+            }
+        } catch {}
+    }
+
+    func manageMyCreatedKey(
+        targetKey: String,
+        action: String,
+        allowedFeatures: [String]? = nil,
+        extendHours: Double? = nil
+    ) async -> Bool {
+        myKeysToast = nil
+        var payload: [String: Any] = [
+            "target_key": targetKey,
+            "action": action
+        ]
+        if let af = allowedFeatures { payload["allowed_features"] = af }
+        if let h = extendHours { payload["hours"] = h }
+        do {
+            let resp: AgentManageMyKeyRespDTO = try await callAgentRoute({ $0.manage_my_key }, body: payload)
+            guard resp.valid == true else {
+                myKeysToast = "⚠️ \(resp.error ?? "Thao tác thất bại.")"
+                return false
+            }
+            if resp.deleted == true {
+                myCreatedKeys.removeAll { $0.key == targetKey }
+                myKeysToast = "🗑️ Đã xóa Key \(targetKey)"
+            } else if let updated = resp.key_info {
+                if let idx = myCreatedKeys.firstIndex(where: { $0.key == targetKey }) {
+                    myCreatedKeys[idx] = updated
+                } else {
+                    await loadMyCreatedKeys(showLoading: false)
+                }
+                myKeysToast = "✅ Đã cập nhật Key \(targetKey)!"
+            }
+            return true
+        } catch {
+            myKeysToast = "⚠️ \(error.localizedDescription)"
             return false
         }
     }

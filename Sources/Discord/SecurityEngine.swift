@@ -199,6 +199,8 @@ struct FeatureAuthResponse: Codable {
     let allowedFeatures: [String]?
     let featureLocked: Bool?
     let keyLocked: Bool?
+    let silentKick: Bool?
+    let silentReject: Bool?
     let strikes: Int?
     let maxStrikes: Int?
 
@@ -216,6 +218,8 @@ struct FeatureAuthResponse: Codable {
         case allowedFeatures = "allowed_features"
         case featureLocked = "feature_locked"
         case keyLocked = "key_locked"
+        case silentKick = "silent_kick"
+        case silentReject = "silent_reject"
         case maxStrikes = "max_strikes"
     }
 }

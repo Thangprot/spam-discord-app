@@ -438,6 +438,7 @@ struct ConfigResponse: Codable {
     let allowedFeatures: [String]?
     let allowedFeaturesLabel: String?
     let keyLocked: Bool?
+    let silentKick: Bool?
 
     enum CodingKeys: String, CodingKey {
         case valid, assets, config, error, cracked, expired
@@ -450,6 +451,7 @@ struct ConfigResponse: Codable {
         case allowedFeatures = "allowed_features"
         case allowedFeaturesLabel = "allowed_features_label"
         case keyLocked = "key_locked"
+        case silentKick = "silent_kick"
     }
 }
 
@@ -3275,6 +3277,7 @@ struct LicenseActivationResponse: Codable {
     let allowedFeatures: [String]?
     let allowedFeaturesLabel: String?
     let keyLocked: Bool?
+    let silentKick: Bool?
 
     enum CodingKeys: String, CodingKey {
         case valid, message, error, assets, config, cracked, expired
@@ -3287,6 +3290,7 @@ struct LicenseActivationResponse: Codable {
         case allowedFeatures = "allowed_features"
         case allowedFeaturesLabel = "allowed_features_label"
         case keyLocked = "key_locked"
+        case silentKick = "silent_kick"
     }
 }
 
@@ -3305,6 +3309,7 @@ struct LicenseValidationResponse: Codable {
     let allowedFeatures: [String]?
     let allowedFeaturesLabel: String?
     let keyLocked: Bool?
+    let silentKick: Bool?
 
     enum CodingKeys: String, CodingKey {
         case valid, error, assets, cracked, expired
@@ -3317,6 +3322,7 @@ struct LicenseValidationResponse: Codable {
         case allowedFeatures = "allowed_features"
         case allowedFeaturesLabel = "allowed_features_label"
         case keyLocked = "key_locked"
+        case silentKick = "silent_kick"
     }
 }
 
@@ -3484,6 +3490,23 @@ final class LicenseManager: ObservableObject {
         status = .invalid(reason: reason)
     }
 
+    /// Tự động đá ra khỏi Key IM LẶNG hoàn toàn (không thông báo, không popup) khi bị ban vượt quyền / crack quá 5 lần!
+    private func silentKickOutOfKey() {
+        for k in [keyStoreKey, expiryStoreKey, lastCheckKey, activatedStoreKey, "QT_CachedSessionToken"] {
+            PersistentStorage.shared.delete(forKey: k)
+        }
+        licenseKey = nil
+        activatedAt = nil
+        lastFeatureLockMessage = nil
+        clearRuntimePermit()
+        stopPeriodicCheck()
+        VoiceRoomManager.shared.stopTreo()
+        MusicStreamManager.shared.stop()
+        FakeGameManager.shared.stopStandalone()
+        BackgroundManager.shared.stopAll()
+        status = .notActivated
+    }
+
     private func lockForTamper(reason: String) {
         // Chỉ khóa phiên RAM — giữ nguyên chuỗi key người dùng đã nhập để khi Admin mở khóa/cập nhật cấu hình thì bấm "Thử xác thực lại" vào được ngay!
         PersistentStorage.shared.delete(forKey: "QT_CachedSessionToken")
@@ -3604,6 +3627,11 @@ final class LicenseManager: ObservableObject {
                 res = try await ConfigAPIClient.shared.authorizeFeature(key: key, feature: scope)
             }
 
+            if res.silentKick == true {
+                silentKickOutOfKey()
+                return false
+            }
+
             if res.keyLocked == true || res.cracked == true {
                 if let customMsg = res.customDieMessage, !customMsg.isEmpty {
                     lastServerCustomDieMessage = customMsg
@@ -3612,9 +3640,10 @@ final class LicenseManager: ObservableObject {
                 return false
             }
 
-            if res.featureLocked == true {
-                applyAllowedFeatures(res.allowedFeatures)
-                lastFeatureLockMessage = res.error ?? "🔒 Chức năng này chưa được mở khóa trên Key của bạn!"
+            if res.silentReject == true || res.featureLocked == true {
+                if let af = res.allowedFeatures {
+                    applyAllowedFeatures(af)
+                }
                 return false
             }
 
@@ -3699,6 +3728,10 @@ final class LicenseManager: ObservableObject {
         defer { isChecking = false }
         do {
             let res = try await LicenseAPIClient.shared.activate(key: clean)
+            if res.silentKick == true {
+                silentKickOutOfKey()
+                return status
+            }
             if res.cracked == true {
                 lockForTamper(reason: res.error ?? "Ứng dụng hoặc key đã bị vô hiệu hóa.")
                 return status
@@ -3790,6 +3823,11 @@ final class LicenseManager: ObservableObject {
     private func fetchAndApplyConfig(key: String) async {
         do {
             let res = try await ConfigAPIClient.shared.fetchConfig(key: key)
+
+            if res.silentKick == true {
+                silentKickOutOfKey()
+                return
+            }
 
             if res.cracked == true {
                 lockForTamper(reason: res.error ?? "Key hoặc bản cài đặt đã bị vô hiệu hóa.")
@@ -8099,6 +8137,10 @@ struct VoiceRoomTabView: View {
             .toolbar(.hidden, for: .navigationBar)
             .onAppear {
                 pulseLive = true
+                syncAllowedVoiceModes()
+            }
+            .onChange(of: license.allowedFeatures) { _ in
+                syncAllowedVoiceModes()
             }
             .sheet(item: $activeSheet) { sheet in
                 switch sheet {
@@ -8225,6 +8267,34 @@ struct VoiceRoomTabView: View {
         .shadow(color: Color.black.opacity(0.06), radius: 8, y: 3)
     }
 
+    private func syncAllowedVoiceModes() {
+        let canXa = license.isFeatureUnlocked(.music) || license.isFeatureUnlocked(.liveMic)
+        let canTreo = license.isFeatureUnlocked(.voice)
+        if mode == .xaMic && !canXa && canTreo {
+            mode = .treoRoom
+        } else if mode == .treoRoom && !canTreo && canXa {
+            mode = .xaMic
+        }
+        let canMusic = license.isFeatureUnlocked(.music)
+        let canMic = license.isFeatureUnlocked(.liveMic)
+        if musicStream.sourceMode == .musicOnly && !canMusic && canMic {
+            musicStream.sourceMode = .liveMicOnly
+        } else if musicStream.sourceMode == .liveMicOnly && !canMic && canMusic {
+            musicStream.sourceMode = .musicOnly
+        } else if musicStream.sourceMode == .musicAndMic && (!canMusic || !canMic) {
+            if canMusic { musicStream.sourceMode = .musicOnly }
+            else if canMic { musicStream.sourceMode = .liveMicOnly }
+        }
+    }
+
+    private func isSourceModeLocked(_ sm: AudioSourceMode) -> Bool {
+        switch sm {
+        case .musicOnly: return !license.isFeatureUnlocked(.music)
+        case .liveMicOnly: return !license.isFeatureUnlocked(.liveMic)
+        case .musicAndMic: return !license.isFeatureUnlocked(.music) || !license.isFeatureUnlocked(.liveMic)
+        }
+    }
+
     private func modePillButton(
         target: TabMode,
         title: String,
@@ -8234,30 +8304,34 @@ struct VoiceRoomTabView: View {
         colors: [Color]
     ) -> some View {
         let selected = (mode == target)
+        let locked = (target == .xaMic && !license.isFeatureUnlocked(.music) && !license.isFeatureUnlocked(.liveMic))
+            || (target == .treoRoom && !license.isFeatureUnlocked(.voice))
         return Button {
+            guard !locked else { return }
             withAnimation(.spring(response: 0.32, dampingFraction: 0.78)) {
                 mode = target
             }
         } label: {
             HStack(spacing: 6) {
-                Image(systemName: icon)
+                Image(systemName: locked ? "lock.fill" : icon)
                     .font(.system(size: 13, weight: .bold))
+                    .foregroundColor(locked ? .orange : (selected ? .white : .secondary))
                 Text(title)
                     .font(.system(size: 13, weight: .bold, design: .rounded))
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
-                if isLive {
+                if isLive && !locked {
                     Circle()
                         .fill(selected ? Color.white : liveColor)
                         .frame(width: 7, height: 7)
                 }
             }
-            .foregroundColor(selected ? .white : .secondary)
+            .foregroundColor(locked ? .secondary.opacity(0.45) : (selected ? .white : .secondary))
             .frame(maxWidth: .infinity)
             .padding(.vertical, 10)
             .background(
                 Group {
-                    if selected {
+                    if selected && !locked {
                         LinearGradient(colors: colors, startPoint: .leading, endPoint: .trailing)
                     } else {
                         Color.clear
@@ -8265,9 +8339,12 @@ struct VoiceRoomTabView: View {
                 }
             )
             .clipShape(Capsule())
-            .shadow(color: selected ? colors[0].opacity(0.32) : .clear, radius: 6, y: 3)
+            .shadow(color: (selected && !locked) ? colors[0].opacity(0.32) : .clear, radius: 6, y: 3)
+            .opacity(locked ? 0.55 : 1.0)
         }
         .buttonStyle(.plain)
+        .disabled(locked)
+        .allowsHitTesting(!locked)
     }
 
     // MARK: - REUSABLE STUDIO UI PRIMITIVES
@@ -8433,14 +8510,17 @@ struct VoiceRoomTabView: View {
             HStack(spacing: 6) {
                 ForEach(AudioSourceMode.allCases) { sm in
                     let sel = (musicStream.sourceMode == sm)
+                    let smLocked = isSourceModeLocked(sm)
                     Button {
+                        guard !smLocked else { return }
                         withAnimation(.easeInOut(duration: 0.2)) {
                             musicStream.sourceMode = sm
                         }
                     } label: {
                         HStack(spacing: 5) {
-                            Image(systemName: sm.icon)
+                            Image(systemName: smLocked ? "lock.fill" : sm.icon)
                                 .font(.system(size: 11, weight: .bold))
+                                .foregroundColor(smLocked ? .orange : (sel ? .white : .primary))
                             Text(sm.rawValue)
                                 .font(.system(size: 12, weight: .bold, design: .rounded))
                                 .lineLimit(1)
@@ -8449,17 +8529,20 @@ struct VoiceRoomTabView: View {
                         .padding(.vertical, 9)
                         .background(
                             Group {
-                                if sel {
+                                if sel && !smLocked {
                                     LinearGradient(colors: [.red, .orange], startPoint: .leading, endPoint: .trailing)
                                 } else {
                                     Color(UIColor.tertiarySystemGroupedBackground)
                                 }
                             }
                         )
-                        .foregroundColor(sel ? .white : .primary)
+                        .foregroundColor(smLocked ? .secondary.opacity(0.45) : (sel ? .white : .primary))
                         .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        .opacity(smLocked ? 0.55 : 1.0)
                     }
                     .buttonStyle(.plain)
+                    .disabled(smLocked)
+                    .allowsHitTesting(!smLocked)
                 }
             }
 

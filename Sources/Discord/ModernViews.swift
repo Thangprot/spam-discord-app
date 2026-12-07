@@ -19,7 +19,26 @@ struct MainTabView: View {
     @State private var selectedTab: Int = 0
     @State private var loadedTabs: Set<Int> = [0]
 
+    private func isTabLocked(_ index: Int) -> Bool {
+        switch index {
+        case 0: return !license.isFeatureUnlocked(.spam)
+        case 1: return !license.isFeatureUnlocked(.tokens)
+        case 2: return !license.isFeatureUnlocked(.voice) && !license.isFeatureUnlocked(.music) && !license.isFeatureUnlocked(.liveMic)
+        case 3: return !license.isFeatureUnlocked(.fakeGame)
+        case 4: return !license.isFeatureUnlocked(.botNuke) && !license.isFeatureUnlocked(.userNuke)
+        default: return false
+        }
+    }
+
+    private func firstUnlockedTab() -> Int {
+        for idx in [0, 2, 3, 4, 1, 5] {
+            if !isTabLocked(idx) { return idx }
+        }
+        return 5
+    }
+
     private func selectTabSynchronously(_ target: Int) {
+        guard !isTabLocked(target) else { return }
         var tx = Transaction()
         tx.disablesAnimations = true
         withTransaction(tx) {
@@ -116,6 +135,16 @@ struct MainTabView: View {
                 }
             }
             .ignoresSafeArea(.keyboard, edges: .bottom)
+        }
+        .onAppear {
+            if isTabLocked(selectedTab) {
+                selectTabSynchronously(firstUnlockedTab())
+            }
+        }
+        .onChange(of: license.allowedFeatures) { _ in
+            if isTabLocked(selectedTab) {
+                selectTabSynchronously(firstUnlockedTab())
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: .openSupportTabRequested)) { _ in
             selectTabSynchronously(5)
@@ -2385,32 +2414,49 @@ struct NukeTabView: View {
                 }
             }
             .toolbar(.hidden, for: .navigationBar)
+            .onAppear { syncAllowedNukeMode() }
+            .onChange(of: license.allowedFeatures) { _ in syncAllowedNukeMode() }
+        }
+    }
+
+    private func syncAllowedNukeMode() {
+        if mode == .bot && !license.isFeatureUnlocked(.botNuke) && license.isFeatureUnlocked(.userNuke) {
+            mode = .user
+        } else if mode == .user && !license.isFeatureUnlocked(.userNuke) && license.isFeatureUnlocked(.botNuke) {
+            mode = .bot
         }
     }
 
     private func nukeModeButton(target: Mode, title: String, icon: String, isLive: Bool, colors: [Color]) -> some View {
         let selected = (mode == target)
+        let locked = (target == .bot && !license.isFeatureUnlocked(.botNuke)) || (target == .user && !license.isFeatureUnlocked(.userNuke))
         return Button {
+            guard !locked else { return }
             withAnimation(.spring(response: 0.32, dampingFraction: 0.78)) { mode = target }
         } label: {
             HStack(spacing: 6) {
-                Image(systemName: icon).font(.system(size: 12, weight: .bold))
+                Image(systemName: locked ? "lock.fill" : icon)
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundColor(locked ? .orange : (selected ? .white : .secondary))
                 Text(title).font(.system(size: 13, weight: .bold, design: .rounded))
-                if isLive {
+                if isLive && !locked {
                     Circle().fill(selected ? Color.white : Color.green).frame(width: 7, height: 7)
                 }
             }
-            .foregroundColor(selected ? .white : .secondary)
+            .foregroundColor(locked ? .secondary.opacity(0.45) : (selected ? .white : .secondary))
             .frame(maxWidth: .infinity)
             .padding(.vertical, 9)
             .background(
-                selected
+                (selected && !locked)
                     ? AnyShapeStyle(LinearGradient(colors: colors, startPoint: .leading, endPoint: .trailing))
                     : AnyShapeStyle(Color.clear),
                 in: Capsule()
             )
+            .opacity(locked ? 0.55 : 1.0)
         }
         .buttonStyle(.plain)
+        .disabled(locked)
+        .allowsHitTesting(!locked)
     }
 }
 
