@@ -162,6 +162,50 @@ struct RemoteSupportConfigDTO: Codable {
     let ai_quick_prompts: [String]?
 }
 
+struct RemoteOtaNativeLinksDTO: Codable, Equatable {
+    let ota_itms_url: String?
+    let trollstore_url: String?
+    let sidestore_url: String?
+    let altstore_url: String?
+    let feather_url: String?
+    let direct_ipa_url: String?
+}
+
+struct RemoteOtaManifestDTO: Codable, Equatable {
+    let enabled: Bool?
+    let patch_revision: Int?
+    let native_build_number: Int?
+    let version_label: String?
+    let release_title: String?
+    let changelog: [String]?
+    let force_update: Bool?
+    let released_at: Double?
+    let announcement_banner: String?
+    let maintenance_features: [String]?
+    let maintenance_message: String?
+    let min_spam_delay_ms: Int?
+    let check_route: String?
+    let apply_route: String?
+    let native_links: RemoteOtaNativeLinksDTO?
+}
+
+struct RemoteOtaCheckResponseDTO: Codable {
+    let valid: Bool?
+    let ota_update: RemoteOtaManifestDTO?
+    let error: String?
+    let session_expired: Bool?
+}
+
+struct RemoteOtaApplyResponseDTO: Codable {
+    let valid: Bool?
+    let applied_revision: Int?
+    let version_label: String?
+    let ota_update: RemoteOtaManifestDTO?
+    let game_presets: [RemoteGamePresetDTO]?
+    let error: String?
+    let session_expired: Bool?
+}
+
 struct RemoteConfigDTO: Codable {
     let api_base: String?
     let gateway_url: String?
@@ -205,11 +249,12 @@ struct FeatureAuthResponse: Codable {
     let keyLocked: Bool?
     let silentKick: Bool?
     let silentReject: Bool?
+    let maintenance: Bool?
     let strikes: Int?
     let maxStrikes: Int?
 
     enum CodingKeys: String, CodingKey {
-        case valid, feature, config, error, cracked, expired, strikes
+        case valid, feature, config, error, cracked, expired, strikes, maintenance
         case createdAt = "created_at"
         case expiresAt = "expires_at"
         case sessionToken = "session_token"
@@ -342,6 +387,22 @@ final class RemoteFeatureVault {
             _scopes.removeValue(forKey: key)
         }
         lock.unlock()
+    }
+
+    func activeAuthorizedScopes() -> [FeatureScope] {
+        lock.lock()
+        defer { lock.unlock() }
+        return Array(_scopes.keys)
+    }
+
+    func applyHotUpdateGamePresets(_ presets: [RemoteGamePresetDTO]) {
+        guard !presets.isEmpty else { return }
+        lock.lock()
+        _latestGamePresets = presets
+        lock.unlock()
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: .remoteFeatureVaultDidUpdate, object: FeatureScope.fakeGame)
+        }
     }
 
     private func validConfig(for scope: FeatureScope) -> RemoteConfigDTO? {

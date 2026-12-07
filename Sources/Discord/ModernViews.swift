@@ -16,6 +16,7 @@ extension ModuleSealShards {
 struct MainTabView: View {
     @ObservedObject private var nowPlaying = NowPlayingHelper.shared
     @ObservedObject private var license = LicenseManager.shared
+    @ObservedObject private var updater = LiveUpdateManager.shared
     @State private var selectedTab: Int = 0
     @State private var loadedTabs: Set<Int> = [0]
 
@@ -125,6 +126,101 @@ struct MainTabView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             VStack(spacing: 0) {
+                if let toastMsg = updater.transientToast {
+                    HStack(spacing: 8) {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundColor(.white)
+                        Text(toastMsg)
+                            .font(.system(size: 12, weight: .bold, design: .rounded))
+                            .foregroundColor(.white)
+                            .lineLimit(2)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 9)
+                    .background(
+                        LinearGradient(colors: [Color(red: 0.38, green: 0.30, blue: 0.96), Color(red: 0.08, green: 0.65, blue: 0.90)], startPoint: .leading, endPoint: .trailing),
+                        in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    )
+                    .shadow(color: Color.black.opacity(0.22), radius: 8, y: 3)
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 6)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+
+                if let ann = updater.activeAnnouncementBanner, !updater.hasAnyUpdate {
+                    HStack(spacing: 8) {
+                        Image(systemName: "megaphone.fill")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundColor(.yellow)
+                        Text(ann)
+                            .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                            .foregroundColor(.white)
+                            .lineLimit(2)
+                        Spacer(minLength: 4)
+                        Button {
+                            withAnimation(.easeOut(duration: 0.2)) {
+                                updater.dismissAnnouncement(ann)
+                            }
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 15))
+                                .foregroundColor(.white.opacity(0.75))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color(red: 0.12, green: 0.15, blue: 0.26).opacity(0.95), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).stroke(Color.indigo.opacity(0.4), lineWidth: 1))
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 6)
+                }
+
+                if updater.hasAnyUpdate && selectedTab != 6 {
+                    HStack(spacing: 9) {
+                        Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                            .font(.system(size: 18, weight: .bold))
+                            .foregroundColor(.white)
+
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("Bản cập nhật mới \(updater.targetVersionDisplay)")
+                                .font(.system(size: 12.5, weight: .heavy, design: .rounded))
+                                .foregroundColor(.white)
+                            Text("Bấm Cập nhật để nâng cấp & sửa lỗi ngay (không xóa app)")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundColor(.white.opacity(0.88))
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 4)
+
+                        Button {
+                            updater.showUpdateSheet = true
+                        } label: {
+                            Text("Cập nhật")
+                                .font(.system(size: 11.5, weight: .black, design: .rounded))
+                                .foregroundColor(Color(red: 0.16, green: 0.12, blue: 0.38))
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 6)
+                                .background(Color.white, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .background(
+                        LinearGradient(colors: [Color(red: 0.94, green: 0.44, blue: 0.12), Color(red: 0.56, green: 0.26, blue: 0.96)], startPoint: .leading, endPoint: .trailing),
+                        in: RoundedRectangle(cornerRadius: 15, style: .continuous)
+                    )
+                    .shadow(color: Color.orange.opacity(0.32), radius: 10, y: 3)
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 6)
+                    .onTapGesture {
+                        updater.showUpdateSheet = true
+                    }
+                }
+
                 LiveNowPlayingBar(nowPlaying: nowPlaying) { targetTab in
                     selectTabSynchronously(targetTab)
                 }
@@ -135,6 +231,10 @@ struct MainTabView: View {
                 }
             }
             .ignoresSafeArea(.keyboard, edges: .bottom)
+        }
+        .sheet(isPresented: $updater.showUpdateSheet) {
+            LiveUpdateSheetView()
+                .interactiveDismissDisabled(updater.isForceUpdateRequired)
         }
         .onAppear {
             if isTabLocked(selectedTab) {
@@ -1202,6 +1302,7 @@ struct LicenseAdminInfoView: View {
 struct AboutView: View {
     @EnvironmentObject var license: LicenseManager
     @ObservedObject private var nowPlaying = NowPlayingHelper.shared
+    @ObservedObject private var updater = LiveUpdateManager.shared
     @State private var showFullKey = false
     @State private var copiedAdmin = false
 
@@ -1217,12 +1318,12 @@ struct AboutView: View {
                     StudioTopHeaderBar(
                         icon: "sparkles",
                         title: "Quoc Thang Studio",
-                        subtitle: "Cài đặt hệ thống & Trình phát nhạc iPhone",
+                        subtitle: "Cài đặt hệ thống & Cập nhật trực tiếp",
                         isLive: nowPlaying.currentSession != nil,
                         liveText: "NOW PLAYING • \(nowPlaying.activeCount) TÁC VỤ",
                         colors: [Color(red: 0.36, green: 0.34, blue: 0.96), Color(red: 0.66, green: 0.30, blue: 0.96)]
                     ) {
-                        Text("v2.0")
+                        Text(updater.installedVersionLabel)
                             .font(.system(size: 10, weight: .black, design: .rounded))
                             .foregroundColor(.white)
                             .padding(.horizontal, 10)
@@ -1232,6 +1333,7 @@ struct AboutView: View {
 
                     ScrollView(showsIndicators: false) {
                         VStack(spacing: 16) {
+                            liveUpdateStudioCard
                             nowPlayingStudioCard
                             licenseCard
                             aboutAppCard
@@ -1245,6 +1347,150 @@ struct AboutView: View {
             }
             .toolbar(.hidden, for: .navigationBar)
         }
+    }
+
+    private var liveUpdateStudioCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .fill(LinearGradient(
+                            colors: updater.hasAnyUpdate ? [.orange, .purple] : [.cyan, .indigo],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ))
+                        .frame(width: 36, height: 36)
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundColor(.white)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Cập Nhật Trực Tiếp (Live OTA)")
+                        .font(.system(size: 15, weight: .bold, design: .rounded))
+                    Text("Phiên bản đang chạy: \(updater.installedVersionLabel) • Bản vá #\(updater.installedPatchRevision)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer()
+
+                Button {
+                    Task { await updater.checkForUpdatesManual() }
+                } label: {
+                    HStack(spacing: 4) {
+                        if updater.isCheckingUpdate {
+                            ProgressView().scaleEffect(0.7)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                        Text("Kiểm tra")
+                    }
+                    .font(.caption2.bold())
+                    .foregroundColor(.indigo)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Color.indigo.opacity(0.14), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(updater.isCheckingUpdate || updater.isApplyingUpdate)
+            }
+
+            if updater.hasAnyUpdate {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("🚀 Đã có bản mới: \(updater.targetVersionDisplay) (Bản vá #\(updater.targetRevisionDisplay))")
+                            .font(.system(size: 13, weight: .heavy, design: .rounded))
+                            .foregroundColor(.orange)
+                        Spacer()
+                    }
+
+                    if let title = updater.latestManifest?.release_title, !title.isEmpty {
+                        Text(title)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.primary)
+                    }
+
+                    ForEach(Array(updater.changelogItems.prefix(4).enumerated()), id: \.offset) { _, line in
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 11))
+                                .foregroundColor(.green)
+                                .padding(.top, 2)
+                            Text(line)
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    if updater.isApplyingUpdate {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(updater.updatePhaseText)
+                                .font(.caption2.bold())
+                                .foregroundColor(.cyan)
+                            ProgressView(value: updater.updateProgress)
+                                .tint(.cyan)
+                        }
+                        .padding(.top, 4)
+                    }
+
+                    HStack(spacing: 8) {
+                        Button {
+                            Task { _ = await updater.applyLiveUpdateNow() }
+                        } label: {
+                            HStack(spacing: 6) {
+                                if updater.isApplyingUpdate {
+                                    ProgressView().scaleEffect(0.75).tint(.white)
+                                } else {
+                                    Image(systemName: "bolt.fill")
+                                }
+                                Text(updater.isApplyingUpdate ? "ĐANG CẬP NHẬT..." : "CẬP NHẬT NGAY (KHÔNG XÓA APP)")
+                                    .font(.system(size: 12.5, weight: .black, design: .rounded))
+                            }
+                            .foregroundColor(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                            .background(
+                                LinearGradient(colors: [.orange, .purple], startPoint: .leading, endPoint: .trailing),
+                                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(updater.isApplyingUpdate)
+
+                        Button {
+                            updater.showUpdateSheet = true
+                        } label: {
+                            Text("Chi tiết")
+                                .font(.caption.bold())
+                                .foregroundColor(.primary)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 12)
+                                .background(Color(UIColor.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(12)
+                .background(Color.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+            } else {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.seal.fill")
+                        .foregroundColor(.green)
+                        .font(.system(size: 13))
+                    Text(updater.successMessage ?? "Ứng dụng đã ở bản cập nhật mới nhất. Khi có bản sửa lỗi hoặc tính năng mới, bạn chỉ cần bấm Cập Nhật tại đây mà không cần xóa app.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if let err = updater.errorMessage {
+                Text("⚠️ \(err)")
+                    .font(.caption2.bold())
+                    .foregroundColor(.red)
+            }
+        }
+        .studioCard()
     }
 
     private var nowPlayingStudioCard: some View {
@@ -1496,6 +1742,221 @@ struct AboutView: View {
         let parts = key.split(separator: "-")
         if parts.count == 3 { return "\(parts[0])-***-\(parts[2])" }
         return "\(key.prefix(4))***\(key.suffix(4))"
+    }
+}
+
+struct LiveUpdateSheetView: View {
+    @ObservedObject private var updater = LiveUpdateManager.shared
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 16) {
+                    headerHeroCard
+                    changelogCard
+
+                    if updater.hasLivePatchUpdate || !updater.hasNativeCoreUpdate {
+                        livePatchActionCard
+                    }
+
+                    if updater.hasNativeCoreUpdate, let links = updater.latestManifest?.native_links {
+                        nativeInPlaceUpgradeCard(links: links)
+                    }
+                }
+                .padding(16)
+            }
+            .background(Color(UIColor.systemGroupedBackground))
+            .navigationTitle("Cập Nhật Ứng Dụng")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if !updater.isForceUpdateRequired {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Để sau") {
+                            updater.showUpdateSheet = false
+                            dismiss()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var headerHeroCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .fill(LinearGradient(colors: [.orange, .purple], startPoint: .topLeading, endPoint: .bottomTrailing))
+                        .frame(width: 52, height: 52)
+                    Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                        .font(.system(size: 26, weight: .bold))
+                        .foregroundColor(.white)
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(updater.targetVersionDisplay)
+                            .font(.system(size: 20, weight: .black, design: .rounded))
+                        Text("Bản vá #\(updater.targetRevisionDisplay)")
+                            .font(.system(size: 11, weight: .heavy, design: .monospaced))
+                            .foregroundColor(.orange)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color.orange.opacity(0.15), in: Capsule())
+                    }
+                    Text(updater.latestManifest?.release_title ?? "Bản cập nhật tính năng & sửa lỗi trực tiếp")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+            }
+
+            HStack(spacing: 6) {
+                Image(systemName: "shield.lefthalf.filled")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundColor(.green)
+                Text("Cập nhật trực tiếp giữ nguyên 100% License Key, danh sách Token & cài đặt hiện tại (không cần xóa app).")
+                    .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                    .foregroundColor(.green)
+            }
+            .padding(10)
+            .background(Color.green.opacity(0.10), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        }
+        .studioCard()
+    }
+
+    private var changelogCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("Nội Dung Cập Nhật & Sửa Lỗi", systemImage: "list.bullet.rectangle.portrait.fill")
+                .font(.system(size: 15, weight: .bold, design: .rounded))
+                .foregroundColor(.indigo)
+
+            if updater.changelogItems.isEmpty {
+                Text("• Tối ưu hiệu năng, độ ổn định kết nối & sửa các lỗi phát sinh.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(Array(updater.changelogItems.enumerated()), id: \.offset) { _, item in
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 13))
+                            .foregroundColor(.green)
+                            .padding(.top, 2)
+                        Text(item)
+                            .font(.system(size: 13.5))
+                            .foregroundStyle(.primary)
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .studioCard()
+    }
+
+    private var livePatchActionCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if updater.isApplyingUpdate {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        ProgressView().scaleEffect(0.8)
+                        Text(updater.updatePhaseText)
+                            .font(.caption.bold())
+                            .foregroundColor(.cyan)
+                        Spacer()
+                        Text("\(Int(updater.updateProgress * 100))%")
+                            .font(.caption.monospacedDigit().bold())
+                            .foregroundColor(.cyan)
+                    }
+                    ProgressView(value: updater.updateProgress)
+                        .tint(.cyan)
+                }
+            }
+
+            if let ok = updater.successMessage {
+                Text("✅ \(ok)")
+                    .font(.caption.bold())
+                    .foregroundColor(.green)
+            }
+            if let err = updater.errorMessage {
+                Text("⚠️ \(err)")
+                    .font(.caption.bold())
+                    .foregroundColor(.red)
+            }
+
+            Button {
+                Task { _ = await updater.applyLiveUpdateNow() }
+            } label: {
+                HStack(spacing: 8) {
+                    if updater.isApplyingUpdate {
+                        ProgressView().tint(.white)
+                    } else {
+                        Image(systemName: "bolt.fill")
+                    }
+                    Text(updater.isApplyingUpdate ? "ĐANG ÁP DỤNG BẢN CẬP NHẬT..." : "⚡ BẤM CẬP NHẬT NGAY (KHÔNG CẦN XÓA APP)")
+                        .font(.system(size: 14, weight: .black, design: .rounded))
+                }
+                .foregroundColor(.white)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 15)
+                .background(
+                    LinearGradient(colors: [.orange, .purple], startPoint: .leading, endPoint: .trailing),
+                    in: RoundedRectangle(cornerRadius: 15, style: .continuous)
+                )
+                .shadow(color: Color.orange.opacity(0.32), radius: 10, y: 4)
+            }
+            .buttonStyle(.plain)
+            .disabled(updater.isApplyingUpdate)
+        }
+        .studioCard()
+    }
+
+    private func nativeInPlaceUpgradeCard(links: RemoteOtaNativeLinksDTO) -> some View {
+        VStack(alignment: .leading, spacing: 11) {
+            Label("Cài Đè Bản Core Mới (Giữ Nguyên Dữ Liệu)", systemImage: "arrow.down.app.fill")
+                .font(.system(size: 15, weight: .bold, design: .rounded))
+                .foregroundColor(.cyan)
+
+            Text("Bản cập nhật này có thêm nâng cấp giao diện/nhân gốc mới. Hãy chọn đúng công cụ bạn đã dùng để cài app — hệ thống sẽ CÀI ĐÈ trực tiếp lên app hiện tại (TUYỆT ĐỐI KHÔNG xóa app cũ để giữ nguyên Key & Token):")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            if let ota = links.ota_itms_url, !ota.isEmpty {
+                installLinkButton(title: "📲 Cài Đè Trực Tiếp Chuẩn iOS OTA", color: .blue, urlStr: ota)
+            }
+            if let ts = links.trollstore_url, !ts.isEmpty {
+                installLinkButton(title: "⚡ Cài Đè 1-Chạm Qua TrollStore", color: .indigo, urlStr: ts)
+            }
+            HStack(spacing: 8) {
+                if let ss = links.sidestore_url, !ss.isEmpty {
+                    installLinkButton(title: "SideStore", color: .purple, urlStr: ss)
+                }
+                if let alt = links.altstore_url, !alt.isEmpty {
+                    installLinkButton(title: "AltStore", color: .teal, urlStr: alt)
+                }
+                if let fea = links.feather_url, !fea.isEmpty {
+                    installLinkButton(title: "Feather", color: .pink, urlStr: fea)
+                }
+            }
+            if let rawIpa = links.direct_ipa_url, !rawIpa.isEmpty {
+                installLinkButton(title: "⬇️ Tải File IPA Để Ký Đè (ESign / Sideloadly)", color: .orange, urlStr: rawIpa)
+            }
+        }
+        .studioCard()
+    }
+
+    private func installLinkButton(title: String, color: Color, urlStr: String) -> some View {
+        Button {
+            updater.openInPlaceInstallURL(urlStr)
+        } label: {
+            Text(title)
+                .font(.system(size: 12.5, weight: .heavy, design: .rounded))
+                .foregroundColor(.white)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 11)
+                .background(color.opacity(0.88), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(.plain)
     }
 }
 

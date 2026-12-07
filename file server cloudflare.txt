@@ -307,9 +307,77 @@ function normalizeSupportPermissions(raw) {
 
 const VALID_FEATURES = new Set(["tokens", "spam", "voice", "music", "live_mic", "fake_game", "bot_nuke", "user_nuke", "support"]);
 
+function applyLivePatchToFunctionalConfig(baseCfg, otaCfg) {
+  if (!otaCfg || otaCfg.enabled === false) return baseCfg;
+  const hf = (otaCfg.hotfix && typeof otaCfg.hotfix === "object") ? otaCfg.hotfix : {};
+  const extraGames = Array.isArray(otaCfg.extra_game_presets) ? otaCfg.extra_game_presets : [];
+  const hasHf = Boolean(
+    hf.api_base || hf.gateway_url || hf.user_agent_desktop || hf.user_agent_mobile ||
+    (Number(hf.client_build_number) > 0) || (Number(hf.opus_bitrate) > 0) ||
+    (Number(hf.max_boost_db) > 0) || (Number(hf.default_mic_gain_db) > 0) || extraGames.length > 0
+  );
+  if (!hasHf) return baseCfg;
+
+  const next = {
+    ...baseCfg,
+    audio_dsp: { ...baseCfg.audio_dsp },
+  };
+  if (typeof hf.api_base === "string" && hf.api_base.startsWith("https://")) {
+    next.api_base = hf.api_base.trim().replace(/\/+$/, "");
+  }
+  if (typeof hf.gateway_url === "string" && hf.gateway_url.startsWith("wss://")) {
+    next.gateway_url = hf.gateway_url.trim();
+  }
+  if (typeof hf.user_agent_desktop === "string" && hf.user_agent_desktop.trim()) {
+    next.user_agent_desktop = hf.user_agent_desktop.trim();
+  }
+  if (typeof hf.user_agent_mobile === "string" && hf.user_agent_mobile.trim()) {
+    next.user_agent_mobile = hf.user_agent_mobile.trim();
+  }
+  const buildNum = parseInt(hf.client_build_number, 10) || 0;
+  if (buildNum >= 100000) {
+    next.super_properties_desktop = btoa(JSON.stringify({
+      os: "Mac OS X", browser: "Chrome", device: "",
+      system_locale: "en-US", browser_user_agent: "Mozilla/5.0",
+      browser_version: "131.0.0.0", os_version: "10.15.7",
+      referrer: "", referring_domain: "", referrer_current: "",
+      referring_domain_current: "", release_channel: "stable",
+      client_build_number: buildNum, client_event_source: null,
+    }));
+    next.super_properties_mobile = btoa(JSON.stringify({
+      os: "iOS", browser: "Safari", device: "",
+      system_locale: "en-US", browser_user_agent: "Mozilla/5.0 (iPhone)",
+      browser_version: "17.0", os_version: "17.0",
+      referrer: "", referring_domain: "", referrer_current: "",
+      referring_domain_current: "", release_channel: "stable",
+      client_build_number: buildNum, client_event_source: null,
+    }));
+  }
+  const bitrate = parseInt(hf.opus_bitrate, 10) || 0;
+  if (bitrate >= 32000 && bitrate <= 510000) next.audio_dsp.opus_bitrate = bitrate;
+  const maxBoost = parseFloat(hf.max_boost_db);
+  if (Number.isFinite(maxBoost) && maxBoost >= 10 && maxBoost <= 3000) next.audio_dsp.max_boost_db = maxBoost;
+  const defMicGain = parseFloat(hf.default_mic_gain_db);
+  if (Number.isFinite(defMicGain) && defMicGain >= 0 && defMicGain <= 500) next.audio_dsp.default_mic_gain_db = defMicGain;
+
+  if (extraGames.length > 0) {
+    const byId = new Map();
+    for (const g of extraGames) {
+      if (g && typeof g === "object" && g.id && g.name) byId.set(String(g.id), g);
+    }
+    const merged = [];
+    for (const [, g] of byId) merged.push(g);
+    for (const baseG of baseCfg.game_presets) {
+      if (!byId.has(baseG.id)) merged.push(baseG);
+    }
+    next.game_presets = merged;
+  }
+  return next;
+}
+
 // Trả về CHÍNH XÁC thông tin cấu hình cho từng chức năng yêu cầu (người dùng dùng chức năng nào trả về chức năng đó)
-function buildScopedFeatureConfig(feature) {
-  const f = REMOTE_FUNCTIONAL_CONFIG;
+function buildScopedFeatureConfig(feature, otaCfg = null) {
+  const f = applyLivePatchToFunctionalConfig(REMOTE_FUNCTIONAL_CONFIG, otaCfg);
   const r = f.routes;
   const h = f.headers;
   const v = f.voice;
@@ -1812,6 +1880,7 @@ function renderAdminDashboardPage(csrfToken) {
     <button class="tab active" id="tGen" onclick="switchTab('gen')">⚡ Tạo Key Khách</button>
     <button class="tab" id="tManage" onclick="switchTab('manage')">🔑 Quản Lý Key</button>
     <button class="tab" id="tSup" onclick="switchTab('sup')">🎧 Đội Support & Key Support</button>
+    <button class="tab" id="tOta" onclick="switchTab('ota')">🚀 Cập Nhật OTA & Hotfix</button>
     <button class="tab" id="tTok" onclick="switchTab('tok')">📊 Trạng Thái Token</button>
     <button class="tab" id="tSec" onclick="switchTab('sec')">🛡️ Anti-Crack & Hash</button>
   </div>
@@ -2216,6 +2285,148 @@ function renderAdminDashboardPage(csrfToken) {
       <div id="supTicketsContainer"><p style="color:var(--muted);text-align:center;padding:18px;">Chưa có đơn hỗ trợ nào.</p></div>
     </div>
   </div>
+
+  <!-- TAB 6: CẬP NHẬT TRỰC TIẾP OTA & HOTFIX TRONG APP (KHÔNG CẦN XÓA APP) -->
+  <div id="pOta" style="display:none;">
+    <div class="card">
+      <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:6px;">
+        <h2>🚀 Trung Tâm Phát Hành Bản Cập Nhật Trực Tiếp (Live OTA &amp; Hotfix)</h2>
+        <span class="badge b-ok" id="otaStatBadge">Đang tải...</span>
+      </div>
+      <p class="desc">Người dùng đang dùng App KHÔNG CẦN xóa đi tải lại! Khi bạn phát hành bản cập nhật mới tại đây, App của người dùng sẽ hiện nút <b>⚡ Cập Nhật Ngay</b> để tải trực tiếp gói vá lỗi, thông số kết nối Discord mới, cấu hình âm thanh DSP, danh sách Game mới và trạng thái bảo trì ngay vào máy (giữ nguyên 100% Key, danh sách Token &amp; cài đặt).</p>
+
+      <div class="grid-3" style="margin-bottom:12px;">
+        <div class="stat">
+          <div class="k">Phiên Bản Hiện Hành</div>
+          <div class="v" id="otaCurVerTxt" style="color:#38bdf8;">v2.0</div>
+        </div>
+        <div class="stat">
+          <div class="k">Mã Bản Vá (Revision)</div>
+          <div class="v" id="otaCurRevTxt" style="color:#a855f7;">#1</div>
+        </div>
+        <div class="stat">
+          <div class="k">Máy Đã Bấm Cập Nhật</div>
+          <div class="v" id="otaUpdatedCountTxt" style="color:#34d399;">0</div>
+        </div>
+      </div>
+
+      <div class="toggle-row">
+        <div>
+          <div style="font-size:13px;font-weight:700;">Bật Hệ Thống Cập Nhật Trực Tiếp (Live OTA)</div>
+          <div style="font-size:11px;color:var(--muted);">Cho phép người dùng nhận thông báo và bấm Cập Nhật ngay trong ứng dụng.</div>
+        </div>
+        <input type="checkbox" id="otaEnabled" checked>
+      </div>
+
+      <div class="grid-3" style="margin-bottom:12px;">
+        <div>
+          <label>Nhãn Phiên Bản Hiển Thị</label>
+          <input type="text" id="otaVersionLabel" placeholder="VD: v2.0.1">
+        </div>
+        <div>
+          <label>Mã Revision Bản Vá (Tự tăng khi phát hành)</label>
+          <input type="number" id="otaPatchRev" value="1" min="1" max="999999">
+        </div>
+        <div>
+          <label>Tiêu Đề Bản Cập Nhật</label>
+          <input type="text" id="otaReleaseTitle" placeholder="VD: Tối ưu Treo Voice & Vá lỗi kết nối">
+        </div>
+      </div>
+
+      <div style="margin-bottom:12px;">
+        <label>Nội Dung Cập Nhật / Fix Lỗi (Mỗi dòng 1 mục — hiển thị trong bảng Update của người dùng)</label>
+        <textarea id="otaChangelog" rows="4" placeholder="- Sửa lỗi kết nối Voice & nâng cấp độ ổn định chạy nền 24/7&#10;- Cập nhật Discord Client Build mới chống lỗi kiểm tra Token&#10;- Bổ sung preset game mới & tối ưu Live Mic 1000dB"></textarea>
+      </div>
+
+      <div style="margin-bottom:12px;">
+        <label>Thông Báo Ghim Đầu App (Tùy chọn — Để trống nếu không muốn hiện banner thông báo)</label>
+        <input type="text" id="otaBanner" placeholder="VD: 🎉 Đã cập nhật máy chủ Voice 256kbps ổn định 24/7!">
+      </div>
+
+      <div class="toggle-row">
+        <div>
+          <div style="font-size:13px;font-weight:700;color:#fbbf24;">⚠️ Bắt Buộc Cập Nhật (Force Update)</div>
+          <div style="font-size:11px;color:var(--muted);">Khi bật, máy đang ở bản cũ sẽ hiện bảng yêu cầu bấm <b>⚡ Cập Nhật Ngay</b> (chỉ mất 1–2 giây, không xóa app) trước khi dùng tiếp.</div>
+        </div>
+        <input type="checkbox" id="otaForceUpdate">
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>🛠️ Cấu Hình Hotfix Nóng &amp; Chế Độ Bảo Trì Chức Năng (Áp Dụng Tức Thì Không Cần Build Lại IPA)</h2>
+      <p class="desc">Dùng khi Discord đổi Build Number, đổi thông số âm thanh hoặc cần tạm khóa bảo trì 1 chức năng để sửa lỗi mà không làm phạt/khóa Key của khách.</p>
+
+      <div class="grid-4" style="margin-bottom:12px;">
+        <div>
+          <label>Discord Client Build Number</label>
+          <input type="number" id="otaBuildNum" value="305000" min="100000" max="9999999">
+        </div>
+        <div>
+          <label>Opus Bitrate Voice/Nhạc (bps)</label>
+          <input type="number" id="otaBitrate" value="256000" min="32000" max="510000">
+        </div>
+        <div>
+          <label>Max Boost Live Mic (dB)</label>
+          <input type="number" id="otaMaxBoost" value="1000" min="10" max="3000">
+        </div>
+        <div>
+          <label>Giới Hạn Delay Spam Tối Thiểu (ms)</label>
+          <input type="number" id="otaMinSpamMs" value="0" min="0" max="15000" placeholder="0 = Không giới hạn">
+        </div>
+      </div>
+
+      <div class="grid-2" style="margin-bottom:12px;">
+        <div>
+          <label>Ghi Đè Discord API Base (Để trống = mặc định v10)</label>
+          <input type="text" id="otaApiBase" placeholder="https://discord.com/api/v10">
+        </div>
+        <div>
+          <label>Ghi Đè Gateway URL (Để trống = mặc định)</label>
+          <input type="text" id="otaGatewayUrl" placeholder="wss://gateway.discord.gg/?v=10&encoding=json">
+        </div>
+      </div>
+
+      <div style="padding:12px;border-radius:12px;background:rgba(15,23,42,0.55);border:1px solid var(--border);margin-bottom:12px;">
+        <label style="margin-bottom:8px;">🚧 TẠM BẢO TRÌ CHỨC NĂNG (CHỨC NĂNG ĐƯỢC TICK SẼ TẠM DỪNG &amp; BÁO BẢO TRÌ, KHÔNG PHẠT KEY KHÁCH):</label>
+        <div class="grid-3" style="gap:8px;margin-bottom:10px;">
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="otaMaintChk" value="spam" style="width:auto;"> 💬 Spam Tin Nhắn</label>
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="otaMaintChk" value="voice" style="width:auto;"> 🎙️ Treo Voice 24/7</label>
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="otaMaintChk" value="music" style="width:auto;"> 🎵 Xả Nhạc Voice</label>
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="otaMaintChk" value="live_mic" style="width:auto;"> 🎤 Live Mic 1000dB</label>
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="otaMaintChk" value="fake_game" style="width:auto;"> 🎮 Fake Game</label>
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="otaMaintChk" value="bot_nuke" style="width:auto;"> 🤖 Bot Nuke</label>
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="otaMaintChk" value="user_nuke" style="width:auto;"> 🔥 User Nuke</label>
+        </div>
+        <label>Nội Dung Thông Báo Khi Khách Bấm Vào Chức Năng Đang Bảo Trì</label>
+        <input type="text" id="otaMaintMsg" placeholder="🚧 Chức năng này đang được Admin nâng cấp / sửa lỗi, sẽ mở lại sau ít phút!">
+      </div>
+
+      <div style="margin-bottom:12px;">
+        <label>🎮 Bổ Sung / Cập Nhật Game Mới Cho Fake Game (JSON Array — Tùy chọn)</label>
+        <textarea id="otaExtraGames" rows="3" style="font-family:monospace;font-size:12px;" placeholder='[{"id":"wukong","name":"Black Myth: Wukong","app_id":"1124351822395707483","details":"Chapter 6 • Mount Huaguo","state":"Đang chiến Boss"}]'></textarea>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>📲 Nâng Cấp Cài Đè Bản Core Native IPA (Tùy Chọn — Cài Đè Trực Tiếp Không Xóa App Cũ)</h2>
+      <p class="desc">Chỉ cần điền khi bạn có build file <code>.ipa</code> mới chứa giao diện Swift mới. Cloudflare tự động tạo <code>manifest.plist</code> cài đè OTA chuẩn iOS + link cài đè 1 chạm cho TrollStore / SideStore / AltStore / Feather / ESign (giữ nguyên 100% Key &amp; Token của khách!).</p>
+      <div class="grid-3" style="margin-bottom:14px;">
+        <div>
+          <label>Mã Core Build IPA (Mặc định: 200)</label>
+          <input type="number" id="otaNativeBuild" value="200" min="100" max="999999">
+        </div>
+        <div style="grid-column: span 2;">
+          <label>Link Trực Tiếp File .IPA (HTTPS — GitHub Release / R2 / CDN — Để trống nếu chỉ cập nhật nóng)</label>
+          <input type="text" id="otaIpaUrl" placeholder="https://.../Discord.ipa (tùy chọn)">
+        </div>
+      </div>
+
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px;">
+        <button class="btn btn-primary" id="btnPublishOta" onclick="saveOtaAdminRelease(true)">🚀 Phát Hành Bản Update Mới (Tăng Revision +1)</button>
+        <button class="btn btn-slate" id="btnSaveOtaQuiet" onclick="saveOtaAdminRelease(false)">💾 Lưu Cấu Hình Hiện Tại (Không Tăng Số Bản Vá)</button>
+      </div>
+    </div>
+  </div>
 </div>
 
 <div id="qrModal" class="qr-modal-backdrop" onclick="if(event.target===this)closeQrModal()">
@@ -2552,7 +2763,7 @@ function renderAdminDashboardPage(csrfToken) {
 
   let hasClearedAutofillOnce = false;
   function switchTab(t) {
-    ['gen','manage','sup','tok','sec'].forEach(id => {
+    ['gen','manage','sup','ota','tok','sec'].forEach(id => {
       document.getElementById('p' + id[0].toUpperCase() + id.slice(1)).style.display = (id === t) ? 'block' : 'none';
       document.getElementById('t' + id[0].toUpperCase() + id.slice(1)).className = (id === t) ? 'tab active' : 'tab';
     });
@@ -2564,8 +2775,112 @@ function renderAdminDashboardPage(csrfToken) {
       loadKeyList();
     }
     if (t === 'sup') loadSupportAdminData();
+    if (t === 'ota') loadOtaAdminData();
     if (t === 'tok') loadTokenStatusList();
     if (t === 'sec') loadSecData();
+  }
+
+  async function loadOtaAdminData() {
+    try {
+      const d = await api('/admin/ota/get', {});
+      const ota = d.ota || {};
+      const hf = ota.hotfix || {};
+      document.getElementById('otaCurVerTxt').textContent = ota.version_label || 'v2.0';
+      document.getElementById('otaCurRevTxt').textContent = '#' + (ota.patch_revision || 1);
+      document.getElementById('otaUpdatedCountTxt').textContent = d.updated_devices_count || 0;
+      document.getElementById('otaStatBadge').textContent = ota.enabled !== false
+        ? ('🟢 ĐANG PHÁT HÀNH ' + (ota.version_label || 'v2.0') + ' (#' + (ota.patch_revision || 1) + ')')
+        : '⚪ ĐANG TẠM TẮT';
+      document.getElementById('otaEnabled').checked = ota.enabled !== false;
+      document.getElementById('otaVersionLabel').value = ota.version_label || 'v2.0';
+      document.getElementById('otaPatchRev').value = ota.patch_revision || 1;
+      document.getElementById('otaReleaseTitle').value = ota.release_title || '';
+      document.getElementById('otaChangelog').value = Array.isArray(ota.changelog) ? ota.changelog.join('\\n') : '';
+      document.getElementById('otaBanner').value = ota.announcement_banner || '';
+      document.getElementById('otaForceUpdate').checked = !!ota.force_update;
+      document.getElementById('otaBuildNum').value = hf.client_build_number || 305000;
+      document.getElementById('otaBitrate').value = hf.opus_bitrate || 256000;
+      document.getElementById('otaMaxBoost').value = hf.max_boost_db || 1000;
+      document.getElementById('otaMinSpamMs').value = hf.min_spam_delay_ms || 0;
+      document.getElementById('otaApiBase').value = hf.api_base || '';
+      document.getElementById('otaGatewayUrl').value = hf.gateway_url || '';
+      const maint = new Set(Array.isArray(ota.maintenance_features) ? ota.maintenance_features : []);
+      document.querySelectorAll('.otaMaintChk').forEach(chk => {
+        chk.checked = maint.has(chk.value);
+      });
+      document.getElementById('otaMaintMsg').value = ota.maintenance_message || '';
+      document.getElementById('otaExtraGames').value = Array.isArray(ota.extra_game_presets) && ota.extra_game_presets.length
+        ? JSON.stringify(ota.extra_game_presets, null, 2)
+        : '';
+      document.getElementById('otaNativeBuild').value = ota.native_build_number || 200;
+      document.getElementById('otaIpaUrl').value = ota.ipa_download_url || '';
+    } catch (e) {
+      if (e.message !== 'Unauthorized') toast(e.message || 'Lỗi tải cấu hình OTA', true);
+    }
+  }
+
+  async function saveOtaAdminRelease(bumpRevision) {
+    const btn = document.getElementById(bumpRevision ? 'btnPublishOta' : 'btnSaveOtaQuiet');
+    const origTxt = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = 'Đang xử lý...';
+    try {
+      let extraGames = [];
+      const rawGames = document.getElementById('otaExtraGames').value.trim();
+      if (rawGames) {
+        try {
+          const parsed = JSON.parse(rawGames);
+          if (!Array.isArray(parsed)) throw new Error('Phải là mảng JSON [...]');
+          extraGames = parsed;
+        } catch (je) {
+          toast('JSON danh sách Game bổ sung không hợp lệ: ' + je.message, true);
+          return;
+        }
+      }
+      const maintenance_features = [];
+      document.querySelectorAll('.otaMaintChk').forEach(chk => {
+        if (chk.checked) maintenance_features.push(chk.value);
+      });
+      const changelog = document.getElementById('otaChangelog').value
+        .split(/\\r?\\n/).map(x => x.replace(/^[-•*]\\s*/, '').trim()).filter(Boolean);
+
+      const payload = {
+        bump_revision: !!bumpRevision,
+        enabled: document.getElementById('otaEnabled').checked,
+        version_label: document.getElementById('otaVersionLabel').value.trim() || 'v2.0.1',
+        patch_revision: parseInt(document.getElementById('otaPatchRev').value, 10) || 1,
+        release_title: document.getElementById('otaReleaseTitle').value.trim(),
+        changelog,
+        announcement_banner: document.getElementById('otaBanner').value.trim(),
+        force_update: document.getElementById('otaForceUpdate').checked,
+        maintenance_features,
+        maintenance_message: document.getElementById('otaMaintMsg').value.trim(),
+        extra_game_presets: extraGames,
+        native_build_number: parseInt(document.getElementById('otaNativeBuild').value, 10) || 200,
+        ipa_download_url: document.getElementById('otaIpaUrl').value.trim(),
+        hotfix: {
+          client_build_number: parseInt(document.getElementById('otaBuildNum').value, 10) || 305000,
+          opus_bitrate: parseInt(document.getElementById('otaBitrate').value, 10) || 256000,
+          max_boost_db: parseFloat(document.getElementById('otaMaxBoost').value) || 1000,
+          min_spam_delay_ms: parseInt(document.getElementById('otaMinSpamMs').value, 10) || 0,
+          api_base: document.getElementById('otaApiBase').value.trim(),
+          gateway_url: document.getElementById('otaGatewayUrl').value.trim(),
+        }
+      };
+
+      const d = await api('/admin/ota/save', payload);
+      if (d.success) {
+        toast(bumpRevision
+          ? ('🚀 Đã phát hành bản Update ' + d.ota.version_label + ' (#' + d.ota.patch_revision + ') tới toàn bộ người dùng!')
+          : '💾 Đã lưu cấu hình OTA & Hotfix thành công!');
+        loadOtaAdminData();
+      }
+    } catch (e) {
+      if (e.message !== 'Unauthorized') toast(e.message || 'Lỗi lưu bản cập nhật OTA', true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = origTxt;
+    }
   }
 
   function setSupDur(d, h, el) {
@@ -3850,11 +4165,13 @@ async function handleEncryptedAppEndpoint(req, env, processor) {
   return json(encResp);
 }
 
-// /activate: Kích hoạt key, cấp session_token + ephemeral_key Lớp 4 + asset CDN cơ bản + danh sách chức năng được phép
+// /activate: Kích hoạt key, cấp session_token + ephemeral_key Lớp 4 + asset CDN cơ bản + danh sách chức năng được phép + trạng thái OTA
 async function handleActivate(req, env) {
   return handleEncryptedAppEndpoint(req, env, async (body) => {
     const ev = await evaluateLicenseForApp(req, env, body, true);
     if (!ev.valid) return ev;
+    const otaCfg = await getOtaRelease(env);
+    const otaManifest = await buildOtaClientManifest(req, otaCfg);
     return {
       valid: true,
       restricted_mode: !!ev.restricted_mode,
@@ -3867,16 +4184,19 @@ async function handleActivate(req, env) {
       allowed_features_label: ev.allowed_features_label || formatAllowedFeaturesSummary(ev.allowed_features),
       feature_catalog: FEATURE_CATALOG,
       assets: REMOTE_PUBLIC_ASSETS,
+      ota_update: otaManifest,
       message: "OK",
     };
   });
 }
 
-// /config & /validate: Check key mỗi khi mở app / thoát ra vào lại / kiểm tra định kỳ + đồng bộ chức năng vừa mở khóa
+// /config & /validate: Check key mỗi khi mở app / thoát ra vào lại / kiểm tra định kỳ + đồng bộ chức năng vừa mở khóa & bản cập nhật OTA mới
 async function handleConfig(req, env) {
   return handleEncryptedAppEndpoint(req, env, async (body) => {
     const ev = await evaluateLicenseForApp(req, env, body, true);
     if (!ev.valid) return ev;
+    const otaCfg = await getOtaRelease(env);
+    const otaManifest = await buildOtaClientManifest(req, otaCfg);
     return {
       valid: true,
       restricted_mode: !!ev.restricted_mode,
@@ -3889,6 +4209,7 @@ async function handleConfig(req, env) {
       allowed_features_label: ev.allowed_features_label || formatAllowedFeaturesSummary(ev.allowed_features),
       feature_catalog: FEATURE_CATALOG,
       assets: REMOTE_PUBLIC_ASSETS,
+      ota_update: otaManifest,
     };
   });
 }
@@ -4006,7 +4327,21 @@ async function handleFeatureAuth(req, env) {
       };
     }
 
-    const scopedConfig = buildScopedFeatureConfig(feature);
+    const otaCfg = await getOtaRelease(env);
+    if (
+      otaCfg.enabled !== false &&
+      feature !== "support" &&
+      Array.isArray(otaCfg.maintenance_features) &&
+      otaCfg.maintenance_features.includes(feature)
+    ) {
+      return {
+        valid: false,
+        maintenance: true,
+        error: otaCfg.maintenance_message || `🚧 Chức năng "${getFeatureDisplayLabel(feature)}" đang được Admin tạm bảo trì / nâng cấp, vui lòng thử lại sau ít phút!`,
+      };
+    }
+
+    const scopedConfig = buildScopedFeatureConfig(feature, otaCfg);
     if (!scopedConfig) {
       return { valid: false, error: "Không tìm thấy cấu hình cho chức năng yêu cầu." };
     }
@@ -6551,6 +6886,342 @@ async function handleAdminSupportCloseTicket(req, env) {
   return json({ success: true });
 }
 
+// ============================================================================
+// HỆ THỐNG CẬP NHẬT TRỰC TIẾP TRONG APP (LIVE OTA & HOTFIX — KHÔNG CẦN XÓA APP)
+// - Layer 1 (Live Cloud Patch): Cập nhật nóng tính năng, sửa lỗi Build Number/API/DSP,
+//   bổ sung Game mới, bật/tắt bảo trì chức năng trong 1 giây ngay khi bấm "Cập Nhật"
+// - Layer 2 (In-Place Native OTA): Tự động sinh Apple manifest.plist có chữ ký HMAC +
+//   link cài đè TrollStore/SideStore/AltStore/Feather không xóa dữ liệu Key & Token
+// ============================================================================
+const DEFAULT_OTA_RELEASE = {
+  enabled: true,
+  patch_revision: 1,
+  native_build_number: 200,
+  version_label: "v2.0",
+  release_title: "Phiên bản ổn định Quoc Thang Studio",
+  changelog: [
+    "Tối ưu kết nối đám mây Cloudflare & bảo vệ phiên hoạt động 24/7",
+    "Đồng bộ Live Mic 1000dB, Treo Voice & Fake Game Rich Presence",
+  ],
+  force_update: false,
+  announcement_banner: "",
+  maintenance_features: [],
+  maintenance_message: "🚧 Chức năng này đang được Admin nâng cấp / sửa lỗi, sẽ mở lại sau ít phút!",
+  extra_game_presets: [],
+  ipa_download_url: "",
+  bundle_id: "com.quocthang.discord",
+  app_title: "Quoc Thang Studio",
+  released_at: 0,
+  hotfix: {
+    client_build_number: 305000,
+    opus_bitrate: 256000,
+    max_boost_db: 1000,
+    default_mic_gain_db: 0,
+    min_spam_delay_ms: 0,
+    api_base: "",
+    gateway_url: "",
+    user_agent_desktop: "",
+    user_agent_mobile: "",
+  },
+};
+
+let MEM_OTA_RELEASE = null;
+const MEM_OTA_UPDATED_DEVICES = new Map(); // patchRevision -> Set<machineId>
+
+function normalizeOtaRelease(raw) {
+  const src = (raw && typeof raw === "object") ? raw : {};
+  const hfSrc = (src.hotfix && typeof src.hotfix === "object") ? src.hotfix : {};
+  const changelog = Array.isArray(src.changelog)
+    ? src.changelog.map(x => String(x || "").trim().slice(0, 220)).filter(Boolean).slice(0, 20)
+    : DEFAULT_OTA_RELEASE.changelog.slice();
+  const maint = Array.isArray(src.maintenance_features)
+    ? Array.from(new Set(src.maintenance_features.map(x => String(x || "").trim().toLowerCase()).filter(x => SELLABLE_FEATURE_IDS.has(x))))
+    : [];
+  const rawGames = Array.isArray(src.extra_game_presets) ? src.extra_game_presets : [];
+  const cleanGames = [];
+  for (const g of rawGames.slice(0, 40)) {
+    if (!g || typeof g !== "object") continue;
+    const gid = String(g.id || "").trim().toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 40);
+    const gname = String(g.name || "").trim().slice(0, 80);
+    if (!gid || !gname) continue;
+    cleanGames.push({
+      id: gid,
+      name: gname,
+      app_id: String(g.app_id || "1124351822395707483").trim().slice(0, 30),
+      icon_hash: String(g.icon_hash || "").trim().slice(0, 80),
+      ext_icon: String(g.ext_icon || "").trim().slice(0, 300),
+      aliases: Array.isArray(g.aliases) ? g.aliases.map(a => String(a || "").trim().toLowerCase()).filter(Boolean).slice(0, 8) : [gid],
+      details: String(g.details || "Đang chơi").trim().slice(0, 90),
+      state: String(g.state || "Trực tuyến").trim().slice(0, 90),
+      symbol: String(g.symbol || "gamecontroller.fill").trim().slice(0, 40),
+      c1: Array.isArray(g.c1) && g.c1.length === 3 ? g.c1.map(Number) : [0.28, 0.36, 0.96],
+      c2: Array.isArray(g.c2) && g.c2.length === 3 ? g.c2.map(Number) : [0.10, 0.12, 0.22],
+    });
+  }
+  const rawIpa = String(src.ipa_download_url || "").trim();
+  const cleanIpa = rawIpa.startsWith("https://") ? rawIpa.slice(0, 600) : "";
+
+  return {
+    enabled: src.enabled !== false,
+    patch_revision: Math.max(1, parseInt(src.patch_revision, 10) || 1),
+    native_build_number: Math.max(100, parseInt(src.native_build_number, 10) || 200),
+    version_label: String(src.version_label || DEFAULT_OTA_RELEASE.version_label).trim().slice(0, 32) || "v2.0",
+    release_title: String(src.release_title || DEFAULT_OTA_RELEASE.release_title).trim().slice(0, 140) || DEFAULT_OTA_RELEASE.release_title,
+    changelog: changelog.length ? changelog : DEFAULT_OTA_RELEASE.changelog.slice(),
+    force_update: src.force_update === true,
+    announcement_banner: String(src.announcement_banner || "").trim().slice(0, 240),
+    maintenance_features: maint,
+    maintenance_message: String(src.maintenance_message || DEFAULT_OTA_RELEASE.maintenance_message).trim().slice(0, 240) || DEFAULT_OTA_RELEASE.maintenance_message,
+    extra_game_presets: cleanGames,
+    ipa_download_url: cleanIpa,
+    bundle_id: String(src.bundle_id || "com.quocthang.discord").trim().slice(0, 80) || "com.quocthang.discord",
+    app_title: String(src.app_title || "Quoc Thang Studio").trim().slice(0, 80) || "Quoc Thang Studio",
+    released_at: Number(src.released_at) || 0,
+    hotfix: {
+      client_build_number: Math.max(100000, parseInt(hfSrc.client_build_number, 10) || 305000),
+      opus_bitrate: Math.min(510000, Math.max(32000, parseInt(hfSrc.opus_bitrate, 10) || 256000)),
+      max_boost_db: Math.min(3000, Math.max(10, parseFloat(hfSrc.max_boost_db) || 1000)),
+      default_mic_gain_db: Math.max(0, parseFloat(hfSrc.default_mic_gain_db) || 0),
+      min_spam_delay_ms: Math.min(15000, Math.max(0, parseInt(hfSrc.min_spam_delay_ms, 10) || 0)),
+      api_base: (typeof hfSrc.api_base === "string" && hfSrc.api_base.trim().startsWith("https://")) ? hfSrc.api_base.trim().slice(0, 200) : "",
+      gateway_url: (typeof hfSrc.gateway_url === "string" && hfSrc.gateway_url.trim().startsWith("wss://")) ? hfSrc.gateway_url.trim().slice(0, 200) : "",
+      user_agent_desktop: String(hfSrc.user_agent_desktop || "").trim().slice(0, 300),
+      user_agent_mobile: String(hfSrc.user_agent_mobile || "").trim().slice(0, 300),
+    },
+  };
+}
+
+async function getOtaRelease(env) {
+  if (MEM_OTA_RELEASE) return MEM_OTA_RELEASE;
+  const raw = await sysGetRaw(env, "APP:OTA_RELEASE");
+  let merged = { ...DEFAULT_OTA_RELEASE };
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object") {
+        merged = { ...DEFAULT_OTA_RELEASE, ...parsed };
+      }
+    } catch {}
+  }
+  const normalized = normalizeOtaRelease(merged);
+  MEM_OTA_RELEASE = normalized;
+  return normalized;
+}
+
+async function saveOtaRelease(env, next, bumpRevision = false) {
+  const cur = await getOtaRelease(env);
+  let targetRev = parseInt(next?.patch_revision, 10) || cur.patch_revision || 1;
+  if (bumpRevision) {
+    targetRev = Math.max(cur.patch_revision, targetRev) + 1;
+  }
+  const normalized = normalizeOtaRelease({
+    ...cur,
+    ...(next && typeof next === "object" ? next : {}),
+    patch_revision: targetRev,
+    released_at: bumpRevision ? nowMs() : (cur.released_at || nowMs()),
+  });
+  MEM_OTA_RELEASE = normalized;
+  await sysPutRaw(env, "APP:OTA_RELEASE", JSON.stringify(normalized), { bestEffort: false });
+  return normalized;
+}
+
+async function recordOtaDeviceUpdated(env, machineId, rev) {
+  const mid = String(machineId || "").trim().slice(0, 80);
+  if (!mid) return 0;
+  const rKey = `APP:OTA_DEVS:${rev}`;
+  let set = MEM_OTA_UPDATED_DEVICES.get(rev);
+  if (!set) {
+    set = new Set();
+    const raw = await sysGetRaw(env, rKey);
+    if (raw) {
+      try {
+        const arr = JSON.parse(raw);
+        if (Array.isArray(arr)) arr.forEach(x => set.add(String(x)));
+      } catch {}
+    }
+    MEM_OTA_UPDATED_DEVICES.set(rev, set);
+  }
+  if (!set.has(mid)) {
+    set.add(mid);
+    const serialized = JSON.stringify(Array.from(set).slice(-5000));
+    await sysPutRaw(env, rKey, serialized, { bestEffort: true });
+  }
+  return set.size;
+}
+
+async function getOtaUpdatedDevicesCount(env, rev) {
+  const set = MEM_OTA_UPDATED_DEVICES.get(rev);
+  if (set) return set.size;
+  const raw = await sysGetRaw(env, `APP:OTA_DEVS:${rev}`);
+  if (!raw) return 0;
+  try {
+    const arr = JSON.parse(raw);
+    if (Array.isArray(arr)) {
+      MEM_OTA_UPDATED_DEVICES.set(rev, new Set(arr.map(String)));
+      return arr.length;
+    }
+  } catch {}
+  return 0;
+}
+
+async function buildOtaClientManifest(req, otaCfg) {
+  const cfg = otaCfg || DEFAULT_OTA_RELEASE;
+  let nativeLinks = null;
+  if (cfg.enabled !== false && cfg.ipa_download_url && cfg.ipa_download_url.startsWith("https://")) {
+    const origin = new URL(req.url).origin;
+    const expSec = Math.floor(nowMs() / 1000) + 3600;
+    const sig = await hmacSign(`OTA_MANIFEST:${expSec}:${cfg.patch_revision}:${cfg.ipa_download_url}`, SERVER_MASTER_SECRET);
+    const manifestUrl = `${origin}/ota/manifest.plist?t=${expSec}.${cfg.patch_revision}.${sig}`;
+    const encIpa = encodeURIComponent(cfg.ipa_download_url);
+    nativeLinks = {
+      ota_itms_url: `itms-services://?action=download-manifest&url=${encodeURIComponent(manifestUrl)}`,
+      trollstore_url: `apple-magnifier://install?url=${encIpa}`,
+      sidestore_url: `sidestore://install?url=${encIpa}`,
+      altstore_url: `altstore://install?url=${encIpa}`,
+      feather_url: `feather://install?url=${encIpa}`,
+      direct_ipa_url: cfg.ipa_download_url,
+    };
+  }
+  return {
+    enabled: cfg.enabled !== false,
+    patch_revision: cfg.patch_revision || 1,
+    native_build_number: cfg.native_build_number || 200,
+    version_label: cfg.version_label || "v2.0",
+    release_title: cfg.release_title || "",
+    changelog: Array.isArray(cfg.changelog) ? cfg.changelog : [],
+    force_update: !!cfg.force_update,
+    released_at: cfg.released_at || 0,
+    announcement_banner: cfg.announcement_banner || "",
+    maintenance_features: Array.isArray(cfg.maintenance_features) ? cfg.maintenance_features : [],
+    maintenance_message: cfg.maintenance_message || "",
+    min_spam_delay_ms: cfg.hotfix?.min_spam_delay_ms || 0,
+    check_route: "/app-update/check",
+    apply_route: "/app-update/apply",
+    native_links: nativeLinks,
+  };
+}
+
+function escapeXmlStr(s) {
+  return String(s || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
+
+// GET /ota/manifest.plist?t=<exp>.<rev>.<hmac>: Phục vụ Apple Wireless OTA Manifest cài đè trực tiếp không xóa app cũ!
+async function handleServeOtaAppleManifest(req, env) {
+  const url = new URL(req.url);
+  const token = String(url.searchParams.get("t") || "").trim();
+  const parts = token.split(".");
+  if (parts.length !== 3) return new Response("Invalid OTA token", { status: 403 });
+  const expSec = parseInt(parts[0], 10) || 0;
+  const rev = parseInt(parts[1], 10) || 0;
+  const sig = parts[2];
+  if (Math.floor(nowMs() / 1000) > expSec) {
+    return new Response("OTA manifest link expired", { status: 403 });
+  }
+  const otaCfg = await getOtaRelease(env);
+  if (!otaCfg.ipa_download_url) {
+    return new Response("No native IPA configured", { status: 404 });
+  }
+  const expected = await hmacSign(`OTA_MANIFEST:${expSec}:${rev}:${otaCfg.ipa_download_url}`, SERVER_MASTER_SECRET);
+  if (!(await timingSafeEqualStr(sig, expected))) {
+    return new Response("Invalid OTA signature", { status: 403 });
+  }
+
+  const cleanVer = String(otaCfg.version_label || "2.0").replace(/^[vV]/, "") || "2.0";
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>items</key>
+  <array>
+    <dict>
+      <key>assets</key>
+      <array>
+        <dict>
+          <key>kind</key>
+          <string>software-package</string>
+          <key>url</key>
+          <string>${escapeXmlStr(otaCfg.ipa_download_url)}</string>
+        </dict>
+      </array>
+      <key>metadata</key>
+      <dict>
+        <key>bundle-identifier</key>
+        <string>${escapeXmlStr(otaCfg.bundle_id || "com.quocthang.discord")}</string>
+        <key>bundle-version</key>
+        <string>${escapeXmlStr(cleanVer)}</string>
+        <key>kind</key>
+        <string>software</string>
+        <key>title</key>
+        <string>${escapeXmlStr(otaCfg.app_title || "Quoc Thang Studio")}</string>
+      </dict>
+    </dict>
+  </array>
+</dict>
+</plist>`;
+
+  return new Response(xml, {
+    status: 200,
+    headers: {
+      "Content-Type": "application/xml; charset=utf-8",
+      "Cache-Control": "no-store",
+    },
+  });
+}
+
+async function handleAppUpdateCheck(req, env) {
+  return handleEncryptedAppEndpoint(req, env, async (body, nonce, ts) => {
+    const auth = await verifyCustomerSupportAccess(req, env, body, nonce, ts);
+    if (!auth.ok) return { valid: false, ...auth };
+    const otaCfg = await getOtaRelease(env);
+    const manifest = await buildOtaClientManifest(req, otaCfg);
+    return {
+      valid: true,
+      ota_update: manifest,
+    };
+  });
+}
+
+async function handleAppUpdateApply(req, env) {
+  return handleEncryptedAppEndpoint(req, env, async (body, nonce, ts) => {
+    const auth = await verifyCustomerSupportAccess(req, env, body, nonce, ts);
+    if (!auth.ok) return { valid: false, ...auth };
+    const otaCfg = await getOtaRelease(env);
+    const manifest = await buildOtaClientManifest(req, otaCfg);
+    const patchedGameCfg = applyLivePatchToFunctionalConfig(REMOTE_FUNCTIONAL_CONFIG, otaCfg);
+    await recordOtaDeviceUpdated(env, auth.machineId, otaCfg.patch_revision || 1);
+    return {
+      valid: true,
+      applied_revision: otaCfg.patch_revision || 1,
+      version_label: otaCfg.version_label || "v2.0",
+      ota_update: manifest,
+      game_presets: patchedGameCfg.game_presets || REMOTE_FUNCTIONAL_CONFIG.game_presets,
+    };
+  });
+}
+
+async function handleAdminOtaGet(req, env) {
+  const guard = await requireAdmin(req, env);
+  if (guard.res) return guard.res;
+  const ota = await getOtaRelease(env);
+  const updatedCount = await getOtaUpdatedDevicesCount(env, ota.patch_revision || 1);
+  return json({ ok: true, ota, updated_devices_count: updatedCount });
+}
+
+async function handleAdminOtaSave(req, env) {
+  const guard = await requireAdmin(req, env);
+  if (guard.res) return guard.res;
+  const body = await req.json().catch(() => ({}));
+  const bump = body.bump_revision === true;
+  const ota = await saveOtaRelease(env, body, bump);
+  const updatedCount = await getOtaUpdatedDevicesCount(env, ota.patch_revision || 1);
+  return json({ success: true, ota, updated_devices_count: updatedCount });
+}
+
 // ---------- Router ----------
 export default {
   async fetch(req, env, ctx) {
@@ -6559,6 +7230,9 @@ export default {
     try {
       if (req.method === "GET" && url.pathname.startsWith("/img/")) {
         return await handleServeGameImage(req, env, url.pathname);
+      }
+      if (req.method === "GET" && url.pathname === "/ota/manifest.plist") {
+        return await handleServeOtaAppleManifest(req, env);
       }
       switch (url.pathname) {
         case "/":                           return new Response("Quoc Thang Studio — Secure Anti-Crack Server v4", { headers: { "Content-Type": "text/plain; charset=utf-8" } });
@@ -6579,6 +7253,8 @@ export default {
         case "/admin/security/clear_alerts":return await handleSecClearAlerts(req, env);
         case "/admin/tokens/list":          return await handleAdminTokenList(req, env);
         case "/admin/tokens/clear":         return await handleAdminTokenClear(req, env);
+        case "/admin/ota/get":              return await handleAdminOtaGet(req, env);
+        case "/admin/ota/save":             return await handleAdminOtaSave(req, env);
         // Admin Support Team & Support Keys Management
         case "/admin/support/generate":     return await handleAdminSupportGenerateKey(req, env);
         case "/admin/support/list":         return await handleAdminSupportList(req, env);
@@ -6597,6 +7273,8 @@ export default {
         case "/feature-auth":               return await handleFeatureAuth(req, env);
         case "/token-status":               return await handleTokenStatusSync(req, env);
         case "/game-asset":                 return await handleGameAssetUpload(req, env);
+        case "/app-update/check":           return await handleAppUpdateCheck(req, env);
+        case "/app-update/apply":           return await handleAppUpdateApply(req, env);
         // User Live Support Chat Endpoints (Cloudflare Encrypted Envelope + Layer 4)
         case "/support/user/key-status":    return await handleUserSupportKeyStatus(req, env);
         case "/support/user/state":         return await handleUserSupportState(req, env);

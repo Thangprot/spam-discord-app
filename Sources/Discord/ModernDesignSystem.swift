@@ -220,6 +220,7 @@ struct ModernBottomTabBar: View {
     var onSelect: ((Int) -> Void)? = nil
     @ObservedObject private var support = UserSupportManager.shared
     @ObservedObject private var license = LicenseManager.shared
+    @ObservedObject private var updater = LiveUpdateManager.shared
 
     private let items: [(index: Int, title: String, icon: String, activeColor: Color)] = [
         (0, "Spam", "paperplane.fill", Color(red: 0.28, green: 0.39, blue: 0.98)),
@@ -270,6 +271,11 @@ struct ModernBottomTabBar: View {
                             } else if item.index == 5 && support.unreadBadgeCount > 0 {
                                 Circle()
                                     .fill(Color.red)
+                                    .frame(width: 8, height: 8)
+                                    .offset(x: 4, y: -2)
+                            } else if item.index == 6 && updater.hasAnyUpdate {
+                                Circle()
+                                    .fill(Color.orange)
                                     .frame(width: 8, height: 8)
                                     .offset(x: 4, y: -2)
                             }

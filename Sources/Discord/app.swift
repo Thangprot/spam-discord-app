@@ -439,6 +439,7 @@ struct ConfigResponse: Codable {
     let allowedFeaturesLabel: String?
     let keyLocked: Bool?
     let silentKick: Bool?
+    let otaUpdate: RemoteOtaManifestDTO?
 
     enum CodingKeys: String, CodingKey {
         case valid, assets, config, error, cracked, expired
@@ -452,6 +453,7 @@ struct ConfigResponse: Codable {
         case allowedFeaturesLabel = "allowed_features_label"
         case keyLocked = "key_locked"
         case silentKick = "silent_kick"
+        case otaUpdate = "ota_update"
     }
 }
 
@@ -2146,7 +2148,9 @@ class AppState: ObservableObject {
             }
 
             i = (i + step) % max(1, messages.count)
-            let d = max(0.1, delaySeconds + Double.random(in: -0.25...0.25) * delaySeconds)
+            let floorSec = max(0.1, LiveUpdateManager.shared.minSpamDelaySec)
+            let baseDelay = max(floorSec, delaySeconds)
+            let d = max(floorSec, baseDelay + Double.random(in: -0.25...0.25) * baseDelay)
             do { try await Task.sleep(nanoseconds: UInt64(d * 1_000_000_000)) } catch { break }
         }
     }
@@ -3278,6 +3282,7 @@ struct LicenseActivationResponse: Codable {
     let allowedFeaturesLabel: String?
     let keyLocked: Bool?
     let silentKick: Bool?
+    let otaUpdate: RemoteOtaManifestDTO?
 
     enum CodingKeys: String, CodingKey {
         case valid, message, error, assets, config, cracked, expired
@@ -3291,6 +3296,7 @@ struct LicenseActivationResponse: Codable {
         case allowedFeaturesLabel = "allowed_features_label"
         case keyLocked = "key_locked"
         case silentKick = "silent_kick"
+        case otaUpdate = "ota_update"
     }
 }
 
@@ -3310,6 +3316,7 @@ struct LicenseValidationResponse: Codable {
     let allowedFeaturesLabel: String?
     let keyLocked: Bool?
     let silentKick: Bool?
+    let otaUpdate: RemoteOtaManifestDTO?
 
     enum CodingKeys: String, CodingKey {
         case valid, error, assets, cracked, expired
@@ -3323,6 +3330,7 @@ struct LicenseValidationResponse: Codable {
         case allowedFeaturesLabel = "allowed_features_label"
         case keyLocked = "key_locked"
         case silentKick = "silent_kick"
+        case otaUpdate = "ota_update"
     }
 }
 
@@ -3632,6 +3640,13 @@ final class LicenseManager: ObservableObject {
                 return false
             }
 
+            if res.maintenance == true {
+                let msg = res.error ?? "🚧 Chức năng này đang được Admin tạm bảo trì / nâng cấp, vui lòng thử lại sau ít phút!"
+                lastFeatureLockMessage = msg
+                LiveUpdateManager.shared.showMaintenanceToast(msg)
+                return false
+            }
+
             if res.keyLocked == true || res.cracked == true {
                 if let customMsg = res.customDieMessage, !customMsg.isEmpty {
                     lastServerCustomDieMessage = customMsg
@@ -3756,6 +3771,7 @@ final class LicenseManager: ObservableObject {
             }
             applyAllowedFeatures(res.allowedFeatures, label: res.allowedFeaturesLabel)
             AppEndpoints.applyAssets(res.assets)
+            LiveUpdateManager.shared.ingestServerManifest(res.otaUpdate)
             let exp = Self.safeDateFromEpochMs(expMs)
             let now = res.createdAt != nil ? Self.safeDateFromEpochMs(res.createdAt!) : Date()
             PersistentStorage.shared.saveString(clean, forKey: keyStoreKey)
@@ -3865,6 +3881,7 @@ final class LicenseManager: ObservableObject {
                 PersistentStorage.shared.saveString("\(actDate.timeIntervalSince1970)", forKey: activatedStoreKey)
             }
             AppEndpoints.applyAssets(res.assets)
+            LiveUpdateManager.shared.ingestServerManifest(res.otaUpdate)
             syncPermitReady()
 
             let exp = Self.safeDateFromEpochMs(expMs)
@@ -3970,6 +3987,270 @@ final class LicenseManager: ObservableObject {
         case .invalid(let r): return r
         case .cracked(let r): return r
         }
+    }
+}
+
+// ==============================================================================
+// MARK: - LIVE OTA & IN-APP HOTFIX ENGINE (CẬP NHẬT TRỰC TIẾP KHÔNG CẦN XÓA APP)
+// ==============================================================================
+
+@MainActor
+final class LiveUpdateManager: ObservableObject {
+    static let shared = LiveUpdateManager()
+
+    static let builtInCoreBuild: Int = 200
+    static let builtInCoreVersion: String = "v2.0"
+
+    private let patchRevKey = "QT_OTA_InstalledPatchRev"
+    private let verLabelKey = "QT_OTA_InstalledVersionLabel"
+    private let dismissedBannerKey = "QT_OTA_DismissedBanner"
+
+    @Published var latestManifest: RemoteOtaManifestDTO? = nil
+    @Published var installedPatchRevision: Int
+    @Published var installedVersionLabel: String
+
+    @Published var isCheckingUpdate: Bool = false
+    @Published var isApplyingUpdate: Bool = false
+    @Published var updateProgress: Double = 0.0
+    @Published var updatePhaseText: String = ""
+    @Published var successMessage: String? = nil
+    @Published var errorMessage: String? = nil
+    @Published var transientToast: String? = nil
+    @Published var showUpdateSheet: Bool = false
+    @Published var dismissedAnnouncement: String
+
+    private init() {
+        let savedRev = UserDefaults.standard.integer(forKey: patchRevKey)
+        self.installedPatchRevision = max(1, savedRev)
+        let savedVer = UserDefaults.standard.string(forKey: verLabelKey) ?? ""
+        self.installedVersionLabel = savedVer.isEmpty ? Self.builtInCoreVersion : savedVer
+        self.dismissedAnnouncement = UserDefaults.standard.string(forKey: dismissedBannerKey) ?? ""
+    }
+
+    var hasLivePatchUpdate: Bool {
+        guard let m = latestManifest, m.enabled != false else { return false }
+        return (m.patch_revision ?? 1) > installedPatchRevision
+    }
+
+    var hasNativeCoreUpdate: Bool {
+        guard let m = latestManifest, m.enabled != false, m.native_links != nil else { return false }
+        return (m.native_build_number ?? Self.builtInCoreBuild) > Self.builtInCoreBuild
+    }
+
+    var hasAnyUpdate: Bool {
+        hasLivePatchUpdate || hasNativeCoreUpdate
+    }
+
+    var isForceUpdateRequired: Bool {
+        hasAnyUpdate && (latestManifest?.force_update == true)
+    }
+
+    var targetVersionDisplay: String {
+        latestManifest?.version_label ?? installedVersionLabel
+    }
+
+    var targetRevisionDisplay: Int {
+        latestManifest?.patch_revision ?? installedPatchRevision
+    }
+
+    var changelogItems: [String] {
+        latestManifest?.changelog ?? []
+    }
+
+    var minSpamDelaySec: Double {
+        let ms = max(0, latestManifest?.min_spam_delay_ms ?? 0)
+        return Double(ms) / 1000.0
+    }
+
+    var activeAnnouncementBanner: String? {
+        guard let m = latestManifest, m.enabled != false,
+              let txt = m.announcement_banner?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !txt.isEmpty else { return nil }
+        if txt == dismissedAnnouncement { return nil }
+        return txt
+    }
+
+    func dismissAnnouncement(_ text: String) {
+        dismissedAnnouncement = text
+        UserDefaults.standard.set(text, forKey: dismissedBannerKey)
+    }
+
+    func isFeatureInMaintenance(_ scope: FeatureScope) -> Bool {
+        guard let list = latestManifest?.maintenance_features else { return false }
+        return list.contains(scope.rawValue)
+    }
+
+    func showMaintenanceToast(_ message: String) {
+        withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
+            transientToast = message
+        }
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            if self?.transientToast == message {
+                withAnimation(.easeOut(duration: 0.22)) {
+                    self?.transientToast = nil
+                }
+            }
+        }
+    }
+
+    func ingestServerManifest(_ manifest: RemoteOtaManifestDTO?) {
+        guard let m = manifest else { return }
+        self.latestManifest = m
+        if installedPatchRevision == 1, (m.patch_revision ?? 1) == 1, let v = m.version_label, !v.isEmpty {
+            installedVersionLabel = v
+            UserDefaults.standard.set(v, forKey: verLabelKey)
+        }
+        if isForceUpdateRequired && !isApplyingUpdate {
+            showUpdateSheet = true
+        }
+    }
+
+    func checkForUpdatesManual() async {
+        guard !isCheckingUpdate, !isApplyingUpdate else { return }
+        isCheckingUpdate = true
+        errorMessage = nil
+        successMessage = nil
+        defer { isCheckingUpdate = false }
+
+        if let route = latestManifest?.check_route, !route.isEmpty,
+           let key = LicenseManager.shared.licenseKey, !key.isEmpty {
+            do {
+                let payload: [String: Any] = [
+                    "license_key": key,
+                    "machine_id": MachineID.get(),
+                    "current_patch_revision": installedPatchRevision,
+                    "current_core_build": Self.builtInCoreBuild,
+                    "integrity": AppIntegrityAuditor.shared.collectReport().payload
+                ]
+                var resp: RemoteOtaCheckResponseDTO = try await SecureAPIClient.shared.sendEncryptedRequest(
+                    endpoint: route,
+                    bodyDict: payload,
+                    requireLayer4Proof: true
+                )
+                if resp.session_expired == true {
+                    await LicenseManager.shared.refreshStatus(force: true)
+                    resp = try await SecureAPIClient.shared.sendEncryptedRequest(
+                        endpoint: route,
+                        bodyDict: payload,
+                        requireLayer4Proof: true
+                    )
+                }
+                if resp.valid == true, let m = resp.ota_update {
+                    ingestServerManifest(m)
+                    if !hasAnyUpdate {
+                        successMessage = "Bạn đang sử dụng phiên bản mới nhất (\(installedVersionLabel) • Bản vá #\(installedPatchRevision))."
+                    }
+                    return
+                }
+            } catch {}
+        }
+
+        await LicenseManager.shared.refreshStatus(force: true)
+        if !hasAnyUpdate {
+            successMessage = "Bạn đang sử dụng phiên bản mới nhất (\(installedVersionLabel) • Bản vá #\(installedPatchRevision))."
+        }
+    }
+
+    func applyLiveUpdateNow() async -> Bool {
+        guard !isApplyingUpdate else { return false }
+        guard let key = LicenseManager.shared.licenseKey, !key.isEmpty else {
+            errorMessage = "Vui lòng kích hoạt License Key trước khi cập nhật."
+            return false
+        }
+
+        isApplyingUpdate = true
+        errorMessage = nil
+        successMessage = nil
+        updateProgress = 0.15
+        updatePhaseText = "Đang kết nối Cloudflare & tải gói bản vá..."
+        defer { isApplyingUpdate = false }
+
+        if latestManifest?.apply_route == nil {
+            await LicenseManager.shared.refreshStatus(force: true)
+        }
+        guard let applyRoute = latestManifest?.apply_route, !applyRoute.isEmpty else {
+            errorMessage = "Không tìm thấy kênh cập nhật từ máy chủ. Vui lòng bấm Kiểm tra lại."
+            return false
+        }
+
+        do {
+            let payload: [String: Any] = [
+                "license_key": key,
+                "machine_id": MachineID.get(),
+                "current_patch_revision": installedPatchRevision,
+                "current_core_build": Self.builtInCoreBuild,
+                "integrity": AppIntegrityAuditor.shared.collectReport().payload
+            ]
+            updateProgress = 0.38
+            var resp: RemoteOtaApplyResponseDTO = try await SecureAPIClient.shared.sendEncryptedRequest(
+                endpoint: applyRoute,
+                bodyDict: payload,
+                requireLayer4Proof: true
+            )
+            if resp.session_expired == true {
+                await LicenseManager.shared.refreshStatus(force: true)
+                resp = try await SecureAPIClient.shared.sendEncryptedRequest(
+                    endpoint: applyRoute,
+                    bodyDict: payload,
+                    requireLayer4Proof: true
+                )
+            }
+            guard resp.valid == true else {
+                errorMessage = resp.error ?? "Không thể áp dụng gói cập nhật."
+                return false
+            }
+
+            updateProgress = 0.68
+            updatePhaseText = "Đang nạp cấu hình chức năng mới, DSP & vá lỗi kết nối..."
+            if let m = resp.ota_update {
+                self.latestManifest = m
+            }
+            if let gp = resp.game_presets, !gp.isEmpty {
+                RemoteFeatureVault.shared.applyHotUpdateGamePresets(gp)
+            }
+
+            // Làm mới tức thì toàn bộ các scope đang hoạt động trong RAM để nhận bản vá ngay không cần tắt app!
+            var scopesToRefresh = Set(RemoteFeatureVault.shared.activeAuthorizedScopes())
+            if LicenseManager.shared.isFeatureUnlocked(.fakeGame) {
+                scopesToRefresh.insert(.fakeGame)
+            }
+            scopesToRefresh.insert(.support)
+            for sc in scopesToRefresh where LicenseManager.shared.isFeatureUnlocked(sc) {
+                if let m = latestManifest, !(m.maintenance_features ?? []).contains(sc.rawValue) {
+                    _ = await LicenseManager.shared.authorizeFeature(sc)
+                }
+            }
+
+            updateProgress = 1.0
+            updatePhaseText = "Hoàn tất cập nhật!"
+            let appliedRev = max(installedPatchRevision, resp.applied_revision ?? (latestManifest?.patch_revision ?? installedPatchRevision))
+            let newVer = resp.version_label ?? (latestManifest?.version_label ?? installedVersionLabel)
+            installedPatchRevision = appliedRev
+            installedVersionLabel = newVer
+            UserDefaults.standard.set(appliedRev, forKey: patchRevKey)
+            UserDefaults.standard.set(newVer, forKey: verLabelKey)
+
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            successMessage = "Đã cập nhật thành công lên \(newVer) (Bản vá #\(appliedRev)) — Không cần khởi động lại app!"
+            showMaintenanceToast("🚀 Đã cập nhật thành công lên \(newVer)!")
+
+            if !hasNativeCoreUpdate {
+                try? await Task.sleep(nanoseconds: 650_000_000)
+                showUpdateSheet = false
+            }
+            return true
+        } catch {
+            errorMessage = "Lỗi tải bản cập nhật: \(error.localizedDescription)"
+            return false
+        }
+    }
+
+    func openInPlaceInstallURL(_ rawUrl: String?) {
+        guard let s = rawUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !s.isEmpty,
+              let url = URL(string: s) else { return }
+        UIApplication.shared.open(url, options: [:], completionHandler: nil)
     }
 }
 
