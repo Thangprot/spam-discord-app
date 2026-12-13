@@ -2426,6 +2426,36 @@ function renderAdminDashboardPage(csrfToken) {
         <button class="btn btn-slate" id="btnSaveOtaQuiet" onclick="saveOtaAdminRelease(false)">💾 Lưu Cấu Hình Hiện Tại (Không Tăng Số Bản Vá)</button>
       </div>
     </div>
+
+    <div class="card">
+      <h2>🎨 Giao Diện &amp; Thông Tin App Tải Động Sau Khi Nhập Key (/ui-bundle)</h2>
+      <p class="desc">Khi mới cài, App hoàn toàn trống thông tin &amp; giao diện. Chỉ sau khi khách nhập Key hợp lệ, App mới tải gói giao diện + thông tin dưới đây vào RAM (tuyệt đối KHÔNG kèm API/route chức năng — mỗi chức năng vẫn phải xác thực riêng qua /feature-auth).</p>
+      <div class="grid-3" style="margin-bottom:12px;">
+        <div>
+          <label>Tên Ứng Dụng Hiển Thị</label>
+          <input type="text" id="uiAppName" placeholder="Quoc Thang Studio">
+        </div>
+        <div>
+          <label>Dòng Phụ Đề Tab Thông Tin</label>
+          <input type="text" id="uiAppTagline" placeholder="Cài đặt hệ thống &amp; Cập nhật trực tiếp">
+        </div>
+        <div>
+          <label>Liên Hệ Admin (Discord / Telegram)</label>
+          <input type="text" id="uiAdminHandle" placeholder="@thaitu.thanhhoa">
+        </div>
+      </div>
+      <div class="grid-2" style="margin-bottom:12px;">
+        <div>
+          <label>Giới Thiệu Ứng Dụng (Hiển thị trong Tab Info)</label>
+          <textarea id="uiAboutDesc" rows="3"></textarea>
+        </div>
+        <div>
+          <label>Mô Tả Khung Liên Hệ Admin</label>
+          <textarea id="uiAdminDesc" rows="3"></textarea>
+        </div>
+      </div>
+      <button class="btn-sm btn-green" style="padding:10px 16px;" onclick="saveUiBundleAdminConfig()">💾 Lưu Giao Diện &amp; Thông Tin Cloud (/ui-bundle)</button>
+    </div>
   </div>
 </div>
 
@@ -2814,8 +2844,32 @@ function renderAdminDashboardPage(csrfToken) {
         : '';
       document.getElementById('otaNativeBuild').value = ota.native_build_number || 200;
       document.getElementById('otaIpaUrl').value = ota.ipa_download_url || '';
+      const ui = d.ui_bundle || {};
+      document.getElementById('uiAppName').value = ui.app_name || '';
+      document.getElementById('uiAppTagline').value = ui.app_tagline || '';
+      document.getElementById('uiAdminHandle').value = ui.admin_handle || '';
+      document.getElementById('uiAboutDesc').value = ui.about_description || '';
+      document.getElementById('uiAdminDesc').value = ui.admin_section_desc || '';
     } catch (e) {
       if (e.message !== 'Unauthorized') toast(e.message || 'Lỗi tải cấu hình OTA', true);
+    }
+  }
+
+  async function saveUiBundleAdminConfig() {
+    try {
+      const payload = {
+        app_name: document.getElementById('uiAppName').value.trim(),
+        app_tagline: document.getElementById('uiAppTagline').value.trim(),
+        admin_handle: document.getElementById('uiAdminHandle').value.trim(),
+        about_description: document.getElementById('uiAboutDesc').value.trim(),
+        admin_section_desc: document.getElementById('uiAdminDesc').value.trim(),
+      };
+      const d = await api('/admin/ui-bundle/save', payload);
+      if (d.success) {
+        toast('🎨 Đã lưu Giao Diện & Thông Tin Cloud (/ui-bundle) thành công!');
+      }
+    } catch (e) {
+      if (e.message !== 'Unauthorized') toast(e.message || 'Lỗi lưu cấu hình giao diện', true);
     }
   }
 
@@ -4185,6 +4239,7 @@ async function handleActivate(req, env) {
       feature_catalog: FEATURE_CATALOG,
       assets: REMOTE_PUBLIC_ASSETS,
       ota_update: otaManifest,
+      ui_bundle_route: "/ui-bundle",
       message: "OK",
     };
   });
@@ -4210,6 +4265,7 @@ async function handleConfig(req, env) {
       feature_catalog: FEATURE_CATALOG,
       assets: REMOTE_PUBLIC_ASSETS,
       ota_update: otaManifest,
+      ui_bundle_route: "/ui-bundle",
     };
   });
 }
@@ -7193,23 +7249,158 @@ async function handleAppUpdateApply(req, env) {
     const otaCfg = await getOtaRelease(env);
     const manifest = await buildOtaClientManifest(req, otaCfg);
     const patchedGameCfg = applyLivePatchToFunctionalConfig(REMOTE_FUNCTIONAL_CONFIG, otaCfg);
+    const uiBundle = await getUiBundleConfig(env);
     await recordOtaDeviceUpdated(env, auth.machineId, otaCfg.patch_revision || 1);
     return {
       valid: true,
       applied_revision: otaCfg.patch_revision || 1,
       version_label: otaCfg.version_label || "v2.0",
       ota_update: manifest,
+      ui_bundle: uiBundle,
       game_presets: patchedGameCfg.game_presets || REMOTE_FUNCTIONAL_CONFIG.game_presets,
     };
   });
+}
+
+// ============================================================================
+// SERVER-DRIVEN UI & APP INFO BUNDLE (/ui-bundle — ZERO PRELOAD TRONG APP)
+// - App mới cài hoàn toàn trống (không tên app, không tab, không thông tin, không API)
+// - Chỉ sau khi xác thực Key + Lớp 4 X-QT-Proof mới trả gói Giao Diện & Thông Tin vào RAM
+// - TUYỆT ĐỐI KHÔNG TRẢ API / ROUTE / HEADER / VOICE / DSP / AI KEY TRONG /ui-bundle!
+// ============================================================================
+const DEFAULT_UI_BUNDLE = {
+  bundle_version: 1,
+  app_name: "Quoc Thang Studio",
+  app_tagline: "Cài đặt hệ thống & Cập nhật trực tiếp",
+  about_title: "Giới Thiệu Ứng Dụng",
+  about_description: "Quoc Thang Studio là bộ công cụ tiện ích Discord trên iOS với giao diện hiện đại, hỗ trợ chạy nền 24/7, phát Video/Fake Cam WebRTC 0% GPU và điều khiển đồng bộ trực tiếp trên Màn hình khóa / Dynamic Island của iPhone.",
+  admin_section_title: "Hỗ Trợ & Dịch Vụ Admin",
+  admin_section_desc: "Liên hệ Admin qua Discord để gia hạn bản quyền hoặc hỗ trợ kỹ thuật cho công cụ iOS / PC.",
+  admin_handle: "@thaitu.thanhhoa",
+  support_title: "Trung Tâm Hỗ Trợ",
+  support_subtitle: "Kiểm tra trạng thái Key & Chat trực tiếp với Đội Support",
+  now_playing_preview_title: "Quoc Thang Studio",
+  tabs: [
+    { index: 0, id: "spam",    title: "Spam",    icon: "paperplane.fill",        color_rgb: [0.28, 0.39, 0.98], header_title: "Spam Studio",        header_subtitle: "Gửi tin nhắn đa luồng & đồng bộ Màn hình khóa",     locked_title: "Spam Tin Nhắn" },
+    { index: 1, id: "tokens",  title: "Tokens",  icon: "person.2.fill",          color_rgb: [0.10, 0.72, 0.56], header_title: "Quản Lý Token",      header_subtitle: "Kiểm tra trạng thái & chọn tài khoản hoạt động",    locked_title: "Quản Lý Token" },
+    { index: 2, id: "voice",   title: "Voice",   icon: "waveform.circle.fill",   color_rgb: [0.45, 0.34, 0.96], header_title: "Voice & Audio Studio",header_subtitle: "Treo Room 24/7 • Xả Nhạc • Live Mic 1000dB DSP",   locked_title: "Voice • Xả Nhạc • Live Mic" },
+    { index: 3, id: "game",    title: "Game",    icon: "gamecontroller.fill",    color_rgb: [0.08, 0.74, 0.54], header_title: "Fake Game Studio",   header_subtitle: "Tùy chỉnh Tên & Ảnh Game từ App Ảnh • Chạy nền 24/7", locked_title: "Fake Game Rich Presence" },
+    { index: 4, id: "nuke",    title: "Nuke",    icon: "flame.fill",             color_rgb: [0.92, 0.24, 0.28], header_title: "Nuke Studio",        header_subtitle: "Tự động đồng bộ tiến độ lên Màn hình khóa iPhone",  locked_title: "Bot Nuke & User Nuke" },
+    { index: 5, id: "support", title: "Support", icon: "headphones.circle.fill", color_rgb: [0.08, 0.68, 0.92], header_title: "Trung Tâm Hỗ Trợ",   header_subtitle: "Trợ Lý AI 24/7 & Chat trực tiếp với Đội Support",   locked_title: "Trung Tâm Hỗ Trợ" },
+    { index: 6, id: "info",    title: "Info",    icon: "sparkles",               color_rgb: [0.56, 0.32, 0.96], header_title: "Quoc Thang Studio",  header_subtitle: "Cài đặt hệ thống & Cập nhật trực tiếp",             locked_title: "Thông Tin Ứng Dụng" },
+  ],
+  feature_labels: {
+    spam: "Spam",
+    voice: "Treo Voice",
+    music: "Xả Nhạc",
+    live_mic: "Live Mic",
+    fake_game: "Fake Game",
+    bot_nuke: "Bot Nuke",
+    user_nuke: "User Nuke",
+  },
+  now_playing_legends: [
+    { icon: "flame.fill",        color: "red",    feature: "Xả Nhạc VIP",    desc: "⏸ Tạm dừng/Phát • ◀◀/▶▶ Đổi bài • Kéo thanh tua" },
+    { icon: "waveform",          color: "indigo", feature: "Treo Voice",     desc: "⏸ Tắt/Mở Mic • ◀◀ Bật/Tắt Cam • ▶▶ Go Live" },
+    { icon: "gamecontroller.fill", color: "green", feature: "Fake Game 24/7", desc: "⏸ Ẩn/Hiện Game • ◀◀/▶▶ Đổi Game mẫu" },
+    { icon: "paperplane.fill",   color: "blue",   feature: "Spam Tin Nhắn",  desc: "⏸ Tạm dừng/Tiếp tục • ◀◀/▶▶ Chỉnh tốc độ" },
+    { icon: "bolt.shield.fill",  color: "orange", feature: "Bot / User Nuke",desc: "Thanh tiến độ 0–100% • ⏸ Dừng tác vụ" },
+  ],
+};
+
+let MEM_UI_BUNDLE = null;
+
+function normalizeUiBundle(raw) {
+  const src = (raw && typeof raw === "object") ? raw : {};
+  const appName = String(src.app_name || DEFAULT_UI_BUNDLE.app_name).trim().slice(0, 80) || DEFAULT_UI_BUNDLE.app_name;
+  const appTagline = String(src.app_tagline || DEFAULT_UI_BUNDLE.app_tagline).trim().slice(0, 140) || DEFAULT_UI_BUNDLE.app_tagline;
+  const tabs = DEFAULT_UI_BUNDLE.tabs.map(t => (
+    t.index === 6 ? { ...t, header_title: appName, header_subtitle: appTagline } : { ...t }
+  ));
+  return {
+    bundle_version: Math.max(1, parseInt(src.bundle_version, 10) || 1),
+    app_name: appName,
+    app_tagline: appTagline,
+    about_title: String(src.about_title || DEFAULT_UI_BUNDLE.about_title).trim().slice(0, 80) || DEFAULT_UI_BUNDLE.about_title,
+    about_description: String(src.about_description || DEFAULT_UI_BUNDLE.about_description).trim().slice(0, 600) || DEFAULT_UI_BUNDLE.about_description,
+    admin_section_title: String(src.admin_section_title || DEFAULT_UI_BUNDLE.admin_section_title).trim().slice(0, 80) || DEFAULT_UI_BUNDLE.admin_section_title,
+    admin_section_desc: String(src.admin_section_desc || DEFAULT_UI_BUNDLE.admin_section_desc).trim().slice(0, 300) || DEFAULT_UI_BUNDLE.admin_section_desc,
+    admin_handle: String(src.admin_handle || DEFAULT_UI_BUNDLE.admin_handle).trim().slice(0, 80) || DEFAULT_UI_BUNDLE.admin_handle,
+    support_title: String(src.support_title || DEFAULT_UI_BUNDLE.support_title).trim().slice(0, 80) || DEFAULT_UI_BUNDLE.support_title,
+    support_subtitle: String(src.support_subtitle || DEFAULT_UI_BUNDLE.support_subtitle).trim().slice(0, 140) || DEFAULT_UI_BUNDLE.support_subtitle,
+    now_playing_preview_title: appName,
+    tabs,
+    feature_labels: { ...DEFAULT_UI_BUNDLE.feature_labels },
+    now_playing_legends: DEFAULT_UI_BUNDLE.now_playing_legends.slice(),
+  };
+}
+
+async function getUiBundleConfig(env) {
+  if (MEM_UI_BUNDLE) return MEM_UI_BUNDLE;
+  const raw = await sysGetRaw(env, "APP:UI_BUNDLE");
+  let merged = { ...DEFAULT_UI_BUNDLE };
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object") merged = { ...DEFAULT_UI_BUNDLE, ...parsed };
+    } catch {}
+  }
+  const norm = normalizeUiBundle(merged);
+  MEM_UI_BUNDLE = norm;
+  return norm;
+}
+
+async function saveUiBundleConfig(env, next) {
+  const cur = await getUiBundleConfig(env);
+  const norm = normalizeUiBundle({
+    ...cur,
+    ...(next && typeof next === "object" ? next : {}),
+    bundle_version: (cur.bundle_version || 1) + 1,
+  });
+  MEM_UI_BUNDLE = norm;
+  await sysPutRaw(env, "APP:UI_BUNDLE", JSON.stringify(norm), { bestEffort: false });
+  return norm;
+}
+
+// POST /ui-bundle: CHỈ trả Giao Diện + Thông Tin Ứng Dụng sau khi xác thực Key + Lớp 4 X-QT-Proof!
+// TUYỆT ĐỐI KHÔNG trả bất kỳ Discord API, Route, Header, Voice/DSP, Support Route hay Gemini Key nào!
+async function handleUserUiBundle(req, env) {
+  return handleEncryptedAppEndpoint(req, env, async (body, nonce, ts) => {
+    const l4 = await verifyAppLayer4Proof(req, env, body, nonce, ts, SERVER_MASTER_SECRET);
+    if (!l4.ok) {
+      return { valid: false, cracked: !!l4.cracked, session_expired: !l4.cracked, error: l4.error };
+    }
+    const ev = await evaluateLicenseForApp(req, env, body, false);
+    if (!ev.valid) return ev;
+
+    const uiBundle = await getUiBundleConfig(env);
+    const otaCfg = await getOtaRelease(env);
+    const otaManifest = await buildOtaClientManifest(req, otaCfg);
+
+    return {
+      valid: true,
+      ui_bundle: uiBundle,
+      allowed_features: ev.allowed_features || ["all"],
+      allowed_features_label: ev.allowed_features_label || formatAllowedFeaturesSummary(ev.allowed_features),
+      ota_update: otaManifest,
+    };
+  });
+}
+
+async function handleAdminUiBundleSave(req, env) {
+  const guard = await requireAdmin(req, env);
+  if (guard.res) return guard.res;
+  const body = await req.json().catch(() => ({}));
+  const uiBundle = await saveUiBundleConfig(env, body);
+  return json({ success: true, ui_bundle: uiBundle });
 }
 
 async function handleAdminOtaGet(req, env) {
   const guard = await requireAdmin(req, env);
   if (guard.res) return guard.res;
   const ota = await getOtaRelease(env);
+  const uiBundle = await getUiBundleConfig(env);
   const updatedCount = await getOtaUpdatedDevicesCount(env, ota.patch_revision || 1);
-  return json({ ok: true, ota, updated_devices_count: updatedCount });
+  return json({ ok: true, ota, ui_bundle: uiBundle, updated_devices_count: updatedCount });
 }
 
 async function handleAdminOtaSave(req, env) {
@@ -7255,6 +7446,7 @@ export default {
         case "/admin/tokens/clear":         return await handleAdminTokenClear(req, env);
         case "/admin/ota/get":              return await handleAdminOtaGet(req, env);
         case "/admin/ota/save":             return await handleAdminOtaSave(req, env);
+        case "/admin/ui-bundle/save":       return await handleAdminUiBundleSave(req, env);
         // Admin Support Team & Support Keys Management
         case "/admin/support/generate":     return await handleAdminSupportGenerateKey(req, env);
         case "/admin/support/list":         return await handleAdminSupportList(req, env);
@@ -7275,6 +7467,7 @@ export default {
         case "/game-asset":                 return await handleGameAssetUpload(req, env);
         case "/app-update/check":           return await handleAppUpdateCheck(req, env);
         case "/app-update/apply":           return await handleAppUpdateApply(req, env);
+        case "/ui-bundle":                  return await handleUserUiBundle(req, env);
         // User Live Support Chat Endpoints (Cloudflare Encrypted Envelope + Layer 4)
         case "/support/user/key-status":    return await handleUserSupportKeyStatus(req, env);
         case "/support/user/state":         return await handleUserSupportState(req, env);

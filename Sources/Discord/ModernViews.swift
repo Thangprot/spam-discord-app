@@ -17,6 +17,7 @@ struct MainTabView: View {
     @ObservedObject private var nowPlaying = NowPlayingHelper.shared
     @ObservedObject private var license = LicenseManager.shared
     @ObservedObject private var updater = LiveUpdateManager.shared
+    @ObservedObject private var uiVault = RemoteUIBundleVault.shared
     @State private var selectedTab: Int = 0
     @State private var loadedTabs: Set<Int> = [0]
 
@@ -56,7 +57,7 @@ struct MainTabView: View {
                         if license.isFeatureUnlocked(.spam) {
                             SpamView()
                         } else {
-                            FeatureLockedOverlayView(featureTitle: "Spam Tin Nhắn", icon: "paperplane.fill", color: .blue)
+                            FeatureLockedOverlayView(featureTitle: uiVault.tab(index: 0)?.locked_title ?? "", icon: uiVault.tab(index: 0)?.icon ?? "lock.fill", color: .blue)
                         }
                     }
                     .opacity(selectedTab == 0 ? 1 : 0)
@@ -68,7 +69,7 @@ struct MainTabView: View {
                         if license.isFeatureUnlocked(.tokens) {
                             TokenListView()
                         } else {
-                            FeatureLockedOverlayView(featureTitle: "Quản Lý Token", icon: "person.2.fill", color: .teal)
+                            FeatureLockedOverlayView(featureTitle: uiVault.tab(index: 1)?.locked_title ?? "", icon: uiVault.tab(index: 1)?.icon ?? "lock.fill", color: .teal)
                         }
                     }
                     .opacity(selectedTab == 1 ? 1 : 0)
@@ -80,7 +81,7 @@ struct MainTabView: View {
                         if license.isFeatureUnlocked(.voice) || license.isFeatureUnlocked(.music) || license.isFeatureUnlocked(.liveMic) {
                             VoiceRoomTabView()
                         } else {
-                            FeatureLockedOverlayView(featureTitle: "Voice • Xả Nhạc • Live Mic", icon: "waveform.circle.fill", color: .purple)
+                            FeatureLockedOverlayView(featureTitle: uiVault.tab(index: 2)?.locked_title ?? "", icon: uiVault.tab(index: 2)?.icon ?? "lock.fill", color: .purple)
                         }
                     }
                     .opacity(selectedTab == 2 ? 1 : 0)
@@ -92,7 +93,7 @@ struct MainTabView: View {
                         if license.isFeatureUnlocked(.fakeGame) {
                             FakeGameTabView()
                         } else {
-                            FeatureLockedOverlayView(featureTitle: "Fake Game Rich Presence", icon: "gamecontroller.fill", color: .green)
+                            FeatureLockedOverlayView(featureTitle: uiVault.tab(index: 3)?.locked_title ?? "", icon: uiVault.tab(index: 3)?.icon ?? "lock.fill", color: .green)
                         }
                     }
                     .opacity(selectedTab == 3 ? 1 : 0)
@@ -104,7 +105,7 @@ struct MainTabView: View {
                         if license.isFeatureUnlocked(.botNuke) || license.isFeatureUnlocked(.userNuke) {
                             NukeTabView()
                         } else {
-                            FeatureLockedOverlayView(featureTitle: "Bot Nuke & User Nuke", icon: "flame.fill", color: .red)
+                            FeatureLockedOverlayView(featureTitle: uiVault.tab(index: 4)?.locked_title ?? "", icon: uiVault.tab(index: 4)?.icon ?? "lock.fill", color: .red)
                         }
                     }
                     .opacity(selectedTab == 4 ? 1 : 0)
@@ -806,9 +807,6 @@ struct CrackedView: View {
                     }
 
                     Spacer(minLength: 20)
-                    Text("Quoc Thang Studio • v2.0")
-                        .font(.caption2)
-                        .foregroundStyle(.white.opacity(0.32))
                 }
             }
         }
@@ -939,6 +937,93 @@ struct LoadingView: View {
     }
 }
 
+struct CloudProvisioningView: View {
+    @EnvironmentObject var license: LicenseManager
+    @ObservedObject private var uiVault = RemoteUIBundleVault.shared
+
+    var body: some View {
+        ZStack {
+            LinearGradient(
+                colors: [Color(red: 0.06, green: 0.07, blue: 0.16), Color.black],
+                startPoint: .topLeading, endPoint: .bottomTrailing
+            )
+            .ignoresSafeArea()
+
+            VStack(spacing: 18) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 24, style: .continuous)
+                        .fill(StudioPalette.infoGradient)
+                        .frame(width: 78, height: 78)
+                        .shadow(color: Color.indigo.opacity(0.45), radius: 20, y: 8)
+                    Image(systemName: "icloud.and.arrow.down.fill")
+                        .font(.system(size: 32, weight: .bold))
+                        .foregroundColor(.white)
+                }
+
+                Text("Đang Tải Giao Diện Từ Máy Chủ")
+                    .font(.system(size: 18, weight: .heavy, design: .rounded))
+                    .foregroundStyle(.white)
+
+                VStack(spacing: 8) {
+                    ProgressView(value: max(0.08, uiVault.downloadProgress))
+                        .tint(.cyan)
+                        .frame(maxWidth: 250)
+
+                    Text(uiVault.downloadPhaseText.isEmpty ? "Đang xác thực & nạp giao diện..." : uiVault.downloadPhaseText)
+                        .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.white.opacity(0.78))
+                        .multilineTextAlignment(.center)
+                }
+                .padding(.horizontal, 28)
+
+                Text("Các API & chức năng sẽ tiếp tục được xác thực riêng theo quyền Key mỗi khi sử dụng.")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.48))
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 36)
+
+                if let err = uiVault.downloadError {
+                    VStack(spacing: 10) {
+                        Text("⚠️ \(err)")
+                            .font(.caption.bold())
+                            .foregroundStyle(.red)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 26)
+
+                        HStack(spacing: 10) {
+                            Button {
+                                Task { _ = await uiVault.provisionIfNeeded(force: true) }
+                            } label: {
+                                Label("Tải lại giao diện", systemImage: "arrow.clockwise")
+                                    .font(.caption.bold())
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 9)
+                                    .background(Color.indigo, in: Capsule())
+                            }
+
+                            Button {
+                                license.deactivate()
+                            } label: {
+                                Label("Đổi Key khác", systemImage: "key.fill")
+                                    .font(.caption.bold())
+                                    .foregroundColor(.white.opacity(0.9))
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 9)
+                                    .background(Color.white.opacity(0.14), in: Capsule())
+                            }
+                        }
+                    }
+                    .padding(.top, 6)
+                }
+            }
+        }
+        .task {
+            _ = await uiVault.provisionIfNeeded(force: false)
+        }
+    }
+}
+
 struct LockView: View {
     enum ActiveSheet: String, Identifiable {
         case cameraQR
@@ -981,15 +1066,15 @@ struct LockView: View {
                             if logoTapCount >= 7 { logoTapCount = 0; activeSheet = .adminInfo }
                         }
 
-                        Text("QUOC THANG STUDIO")
-                            .font(.system(size: 24, weight: .black, design: .rounded))
+                        Text("XÁC THỰC TRUY CẬP")
+                            .font(.system(size: 23, weight: .black, design: .rounded))
                             .foregroundStyle(.white)
                             .tracking(1.2)
 
-                        Text("KÍCH HOẠT LICENSE KEY ĐỂ TIẾP TỤC")
-                            .font(.system(size: 11, weight: .bold, design: .rounded))
+                        Text("NHẬP MÃ KEY ĐỂ TẢI GIAO DIỆN & THÔNG TIN")
+                            .font(.system(size: 10.5, weight: .bold, design: .rounded))
                             .foregroundStyle(.indigo.opacity(0.9))
-                            .tracking(1.6)
+                            .tracking(1.3)
                     }
 
                     VStack(spacing: 14) {
@@ -1154,9 +1239,11 @@ struct LockView: View {
                     }
 
                     Spacer(minLength: 20)
-                    Text("Quoc Thang Studio • v2.0")
+                    Text("Giao diện và dữ liệu chỉ được nạp từ máy chủ sau khi xác thực Key hợp lệ.")
                         .font(.caption2)
                         .foregroundStyle(.white.opacity(0.35))
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 30)
                 }
                 .padding(.vertical, 20)
             }
@@ -1303,8 +1390,22 @@ struct AboutView: View {
     @EnvironmentObject var license: LicenseManager
     @ObservedObject private var nowPlaying = NowPlayingHelper.shared
     @ObservedObject private var updater = LiveUpdateManager.shared
+    @ObservedObject private var uiVault = RemoteUIBundleVault.shared
     @State private var showFullKey = false
     @State private var copiedAdmin = false
+
+    private func legendColor(_ name: String) -> Color {
+        switch name.lowercased() {
+        case "red": return .red
+        case "indigo": return .indigo
+        case "green": return .green
+        case "blue": return .blue
+        case "orange": return .orange
+        case "purple": return .purple
+        case "cyan": return .cyan
+        default: return .indigo
+        }
+    }
 
     var body: some View {
         NavigationStack {
@@ -1316,9 +1417,9 @@ struct AboutView: View {
 
                 VStack(spacing: 0) {
                     StudioTopHeaderBar(
-                        icon: "sparkles",
-                        title: "Quoc Thang Studio",
-                        subtitle: "Cài đặt hệ thống & Cập nhật trực tiếp",
+                        icon: uiVault.tab(index: 6)?.icon ?? "sparkles",
+                        title: uiVault.appName,
+                        subtitle: uiVault.appTagline,
                         isLive: nowPlaying.currentSession != nil,
                         liveText: "NOW PLAYING • \(nowPlaying.activeCount) TÁC VỤ",
                         colors: [Color(red: 0.36, green: 0.34, blue: 0.96), Color(red: 0.66, green: 0.30, blue: 0.96)]
@@ -1561,11 +1662,9 @@ struct AboutView: View {
                 Text("PHÍM TƯƠNG TÁC TRÊN MÀN HÌNH KHÓA / AIRPODS")
                     .font(.system(size: 10, weight: .bold))
                     .foregroundStyle(.secondary)
-                nowPlayingLegendRow(icon: "flame.fill", color: .red, feature: "Xả Nhạc VIP", desc: "⏸ Câm/Sủa • ◀◀/▶▶ Đổi bài • Kéo thanh tua")
-                nowPlayingLegendRow(icon: "waveform", color: .indigo, feature: "Treo Voice", desc: "⏸ Tắt/Mở Mic • ◀◀ Bật/Tắt Cam • ▶▶ Go Live")
-                nowPlayingLegendRow(icon: "gamecontroller.fill", color: .green, feature: "Fake Game 24/7", desc: "⏸ Ẩn/Hiện Game • ◀◀/▶▶ Đổi Game mẫu")
-                nowPlayingLegendRow(icon: "paperplane.fill", color: .blue, feature: "Spam Tin Nhắn", desc: "⏸ Tạm dừng/Tiếp tục • ◀◀/▶▶ Chỉnh tốc độ")
-                nowPlayingLegendRow(icon: "bolt.shield.fill", color: .orange, feature: "Bot / User Nuke", desc: "Thanh tiến độ 0–100% • ⏸ Dừng tác vụ")
+                ForEach(Array(uiVault.nowPlayingLegends.enumerated()), id: \.offset) { _, row in
+                    nowPlayingLegendRow(icon: row.icon, color: legendColor(row.color), feature: row.feature, desc: row.desc)
+                }
             }
             .padding(11)
             .background(Color(UIColor.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -1684,10 +1783,10 @@ struct AboutView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 Image(systemName: "info.circle.fill").foregroundStyle(.blue)
-                Text("Giới Thiệu Ứng Dụng")
+                Text(uiVault.aboutTitle)
                     .font(.system(size: 15, weight: .bold, design: .rounded))
             }
-            Text("Quoc Thang Studio là bộ công cụ tiện ích Discord trên iOS với giao diện hiện đại, hỗ trợ chạy nền 24/7, phát Video/Fake Cam WebRTC 0% GPU và điều khiển đồng bộ trực tiếp trên Màn hình khóa / Dynamic Island của iPhone.")
+            Text(uiVault.aboutDescription)
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -1699,22 +1798,22 @@ struct AboutView: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
                 Image(systemName: "crown.fill").foregroundStyle(.orange)
-                Text("Hỗ Trợ & Dịch Vụ Admin")
+                Text(uiVault.adminSectionTitle)
                     .font(.system(size: 15, weight: .bold, design: .rounded))
             }
-            Text("Liên hệ Admin qua Discord để gia hạn bản quyền hoặc hỗ trợ kỹ thuật cho công cụ iOS / PC.")
+            Text(uiVault.adminSectionDesc)
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
             HStack(spacing: 10) {
                 Image(systemName: "message.fill").foregroundStyle(.indigo)
-                Text("@thaitu.thanhhoa")
+                Text(uiVault.adminHandle)
                     .font(.system(.subheadline, design: .monospaced).bold())
                     .foregroundStyle(.indigo)
                     .textSelection(.enabled)
                 Spacer()
                 Button {
-                    UIPasteboard.general.string = "@thaitu.thanhhoa"
+                    UIPasteboard.general.string = uiVault.adminHandle
                     copiedAdmin = true
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copiedAdmin = false }
                 } label: {
@@ -2035,8 +2134,8 @@ struct TokenListView: View {
 
                 VStack(spacing: 0) {
                     StudioTopHeaderBar(
-                        icon: "person.2.fill",
-                        title: "Quản Lý Token",
+                        icon: RemoteUIBundleVault.shared.tab(index: 1)?.icon ?? "person.2.fill",
+                        title: RemoteUIBundleVault.shared.tab(index: 1)?.header_title ?? "",
                         subtitle: "\(liveCount) live • \(app.selectedTokenIds.count) đang chọn",
                         isLive: app.isCheckingToken,
                         liveText: "ĐANG CHECK TOKEN...",
@@ -2339,8 +2438,8 @@ struct SpamView: View {
 
                 VStack(spacing: 0) {
                     StudioTopHeaderBar(
-                        icon: "paperplane.fill",
-                        title: "Spam Studio",
+                        icon: RemoteUIBundleVault.shared.tab(index: 0)?.icon ?? "paperplane.fill",
+                        title: RemoteUIBundleVault.shared.tab(index: 0)?.header_title ?? "",
                         subtitle: "\(app.selectedTokenIds.count) token • \(app.multiGuilds.count) server chung",
                         isLive: app.isSending,
                         liveText: app.isPausedSending ? "TẠM DỪNG • \(app.totalSent) TIN" : "ĐANG GỬI • \(app.totalSent) TIN",
@@ -2828,10 +2927,11 @@ struct NukeTabView: View {
                 )
 
                 VStack(spacing: 0) {
+                    let nukeBase = RemoteUIBundleVault.shared.tab(index: 4)?.header_title ?? ""
                     StudioTopHeaderBar(
-                        icon: "flame.fill",
-                        title: mode == .bot ? "Nuke Studio • Bot" : "Nuke Studio • User",
-                        subtitle: "Tự động đồng bộ tiến độ lên Màn hình khóa iPhone",
+                        icon: RemoteUIBundleVault.shared.tab(index: 4)?.icon ?? "flame.fill",
+                        title: mode == .bot ? "\(nukeBase) • Bot" : "\(nukeBase) • User",
+                        subtitle: RemoteUIBundleVault.shared.tab(index: 4)?.header_subtitle ?? "",
                         isLive: isRunningAny,
                         liveText: "ĐANG CHẠY • \(Int((bot.isNuking ? bot.phaseProgress : userNuke.phaseProgress) * 100))%",
                         colors: mode == .bot

@@ -1296,9 +1296,9 @@ struct FakeGameTabView: View {
 
                 VStack(spacing: 0) {
                     StudioTopHeaderBar(
-                        icon: "gamecontroller.fill",
-                        title: "Fake Game Studio",
-                        subtitle: "Tùy chỉnh Tên & Ảnh Game từ App Ảnh • Chạy nền 24/7",
+                        icon: RemoteUIBundleVault.shared.tab(index: 3)?.icon ?? "gamecontroller.fill",
+                        title: RemoteUIBundleVault.shared.tab(index: 3)?.header_title ?? "",
+                        subtitle: RemoteUIBundleVault.shared.tab(index: 3)?.header_subtitle ?? "",
                         isLive: fakeGame.isRunningStandalone,
                         liveText: "ĐANG CHƠI • \(fakeGame.formatElapsed(fakeGame.elapsedSeconds))",
                         colors: [Color(red: 0.08, green: 0.74, blue: 0.54), Color(red: 0.12, green: 0.62, blue: 0.96)]

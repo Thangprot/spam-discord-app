@@ -201,8 +201,56 @@ struct RemoteOtaApplyResponseDTO: Codable {
     let applied_revision: Int?
     let version_label: String?
     let ota_update: RemoteOtaManifestDTO?
+    let ui_bundle: RemoteUIBundleDTO?
     let game_presets: [RemoteGamePresetDTO]?
     let error: String?
+    let session_expired: Bool?
+}
+
+struct RemoteUITabDTO: Codable, Identifiable, Equatable {
+    let index: Int
+    let id: String
+    let title: String
+    let icon: String
+    let color_rgb: [Double]?
+    let header_title: String?
+    let header_subtitle: String?
+    let locked_title: String?
+}
+
+struct RemoteUILegendDTO: Codable, Equatable {
+    let icon: String
+    let color: String
+    let feature: String
+    let desc: String
+}
+
+struct RemoteUIBundleDTO: Codable, Equatable {
+    let bundle_version: Int?
+    let app_name: String?
+    let app_tagline: String?
+    let about_title: String?
+    let about_description: String?
+    let admin_section_title: String?
+    let admin_section_desc: String?
+    let admin_handle: String?
+    let support_title: String?
+    let support_subtitle: String?
+    let now_playing_preview_title: String?
+    let tabs: [RemoteUITabDTO]?
+    let feature_labels: [String: String]?
+    let now_playing_legends: [RemoteUILegendDTO]?
+}
+
+struct RemoteUIBundleResponseDTO: Codable {
+    let valid: Bool?
+    let ui_bundle: RemoteUIBundleDTO?
+    let allowed_features: [String]?
+    let allowed_features_label: String?
+    let ota_update: RemoteOtaManifestDTO?
+    let error: String?
+    let cracked: Bool?
+    let expired: Bool?
     let session_expired: Bool?
 }
 

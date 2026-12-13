@@ -165,24 +165,14 @@ final class UserSupportManager: ObservableObject {
     }
 
     var aiQuickPrompts: [String] {
-        if let list = RemoteFeatureVault.shared.supportConfig()?.ai_quick_prompts, !list.isEmpty {
-            return list
-        }
-        return [
-            "🔑 Kiểm tra chi tiết Key của tôi",
-            "🔓 Key tôi đang mở chức năng nào?",
-            "🎙️ Cách chỉnh Live Mic 1000dB & Vang",
-            "🎵 Hướng dẫn Treo Voice & Xả Nhạc",
-            "🎮 Cách dùng Fake Game & Ảnh đại diện",
-            "ℹ️ Thông tin app & Liên hệ Admin"
-        ]
+        RemoteFeatureVault.shared.supportConfig()?.ai_quick_prompts ?? []
     }
 
     private var aiWelcomeText: String {
         if let w = RemoteFeatureVault.shared.supportConfig()?.ai_welcome, !w.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return w
         }
-        return "Xin chào! Mình là Trợ Lý AI Support của Quoc Thang Studio 🤖\nMình có thể kiểm tra chi tiết Key của bạn, giải đáp thông tin app và hướng dẫn cách sử dụng mọi chức năng. Nếu cần mở khóa thêm tính năng hoặc gia hạn/Reset máy, hãy chuyển sang tab \"Nhân Viên Support\" nhé!"
+        return "Đang kết nối Trợ Lý AI từ máy chủ..."
     }
 
     func ensureAiWelcomeSeeded() {
@@ -732,8 +722,8 @@ struct UserSupportTabView: View {
 
                 VStack(spacing: 0) {
                     StudioTopHeaderBar(
-                        icon: "headphones.circle.fill",
-                        title: "Trung Tâm Hỗ Trợ",
+                        icon: RemoteUIBundleVault.shared.tab(index: 5)?.icon ?? "headphones.circle.fill",
+                        title: RemoteUIBundleVault.shared.supportTitle.isEmpty ? "Hỗ Trợ" : RemoteUIBundleVault.shared.supportTitle,
                         subtitle: headerSubtitleText,
                         isLive: support.currentTicket?.status == "active",
                         liveText: "ĐANG HỖ TRỢ • \(support.currentTicket?.assigned_agent_name ?? "SUPPORT")",

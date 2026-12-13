@@ -440,6 +440,7 @@ struct ConfigResponse: Codable {
     let keyLocked: Bool?
     let silentKick: Bool?
     let otaUpdate: RemoteOtaManifestDTO?
+    let uiBundleRoute: String?
 
     enum CodingKeys: String, CodingKey {
         case valid, assets, config, error, cracked, expired
@@ -454,6 +455,7 @@ struct ConfigResponse: Codable {
         case keyLocked = "key_locked"
         case silentKick = "silent_kick"
         case otaUpdate = "ota_update"
+        case uiBundleRoute = "ui_bundle_route"
     }
 }
 
@@ -680,7 +682,7 @@ struct NukeConfig {
     var createRoleDelay: Double = 0.10
     var msgDelay: Double = 0.10
     var banRoleId = ""
-    var roleName = "Quoc Thang Tools"
+    var roleName = ""
     var roleCount = 50
     var channelName = "nuked-by-tool"
     var channelCount = 50
@@ -858,10 +860,12 @@ final class NowPlayingHelper: ObservableObject {
 
     func startPreviewSession() {
         BackgroundManager.shared.start(tag: "preview")
+        let brand = RemoteUIBundleVault.shared.previewBrandTitle
+        let prefix = brand.isEmpty ? "Studio" : brand
         registerSession(
             NowPlayingSessionState(
                 feature: .preview,
-                title: "Quoc Thang Tools • Đã kết nối",
+                title: "\(prefix) • Đã kết nối",
                 detail: "Widget màn hình khóa iPhone hoạt động 100%",
                 controlsHint: "⏸ Tạm dừng • ◀◀/▶▶ Tương tác • Nhấn ■ để tắt",
                 isPaused: false,
@@ -869,10 +873,10 @@ final class NowPlayingHelper: ObservableObject {
                 duration: 0,
                 isLiveStream: true,
                 onPlay: { [weak self] in
-                    self?.updateSession(.preview, title: "Quoc Thang Tools • Đang chạy", isPaused: false)
+                    self?.updateSession(.preview, title: "\(prefix) • Đang chạy", isPaused: false)
                 },
                 onPause: { [weak self] in
-                    self?.updateSession(.preview, title: "Quoc Thang Tools • Tạm dừng", isPaused: true)
+                    self?.updateSession(.preview, title: "\(prefix) • Tạm dừng", isPaused: true)
                 },
                 onStop: { [weak self] in
                     self?.stopPreviewSession()
@@ -951,12 +955,14 @@ final class NowPlayingHelper: ObservableObject {
     // MARK: Legacy Compatibility Helpers
 
     func start(onStop: (@MainActor () -> Void)? = nil) {
+        let brand = RemoteUIBundleVault.shared.previewBrandTitle
+        let title = brand.isEmpty ? "Studio" : brand
         registerSession(
             NowPlayingSessionState(
                 feature: .preview,
-                title: "Quoc Thang Tools",
+                title: title,
                 detail: "Đang hoạt động nền 24/7",
-                controlsHint: "Quoc Thang Tools",
+                controlsHint: title,
                 onStop: onStop
             ),
             focus: false
@@ -3283,6 +3289,7 @@ struct LicenseActivationResponse: Codable {
     let keyLocked: Bool?
     let silentKick: Bool?
     let otaUpdate: RemoteOtaManifestDTO?
+    let uiBundleRoute: String?
 
     enum CodingKeys: String, CodingKey {
         case valid, message, error, assets, config, cracked, expired
@@ -3297,6 +3304,7 @@ struct LicenseActivationResponse: Codable {
         case keyLocked = "key_locked"
         case silentKick = "silent_kick"
         case otaUpdate = "ota_update"
+        case uiBundleRoute = "ui_bundle_route"
     }
 }
 
@@ -3317,6 +3325,7 @@ struct LicenseValidationResponse: Codable {
     let keyLocked: Bool?
     let silentKick: Bool?
     let otaUpdate: RemoteOtaManifestDTO?
+    let uiBundleRoute: String?
 
     enum CodingKeys: String, CodingKey {
         case valid, error, assets, cracked, expired
@@ -3331,6 +3340,7 @@ struct LicenseValidationResponse: Codable {
         case keyLocked = "key_locked"
         case silentKick = "silent_kick"
         case otaUpdate = "ota_update"
+        case uiBundleRoute = "ui_bundle_route"
     }
 }
 
@@ -3420,15 +3430,7 @@ final class LicenseManager: ObservableObject {
         } else if nextSet.isEmpty {
             allowedFeaturesLabel = "🔒 Chưa mở khóa chức năng nào"
         } else {
-            let map: [String: String] = [
-                "spam": "Spam",
-                "voice": "Treo Voice",
-                "music": "Xả Nhạc",
-                "live_mic": "Live Mic",
-                "fake_game": "Fake Game",
-                "bot_nuke": "Bot Nuke",
-                "user_nuke": "User Nuke"
-            ]
+            let map = RemoteUIBundleVault.shared.featureLabels
             allowedFeaturesLabel = nextSet.sorted().map { map[$0] ?? $0 }.joined(separator: ", ")
         }
 
@@ -3484,6 +3486,7 @@ final class LicenseManager: ObservableObject {
     private func clearRuntimePermit() {
         AppEndpoints.clear()
         SecurityGuard.shared.clearSession()
+        RemoteUIBundleVault.shared.clearAll()
         isPermitReady = false
     }
 
@@ -3520,6 +3523,7 @@ final class LicenseManager: ObservableObject {
         PersistentStorage.shared.delete(forKey: "QT_CachedSessionToken")
         SecurityGuard.shared.markCompromised(reason: reason)
         AppEndpoints.clear()
+        RemoteUIBundleVault.shared.clearAll()
         isPermitReady = false
         stopPeriodicCheck()
         status = .cracked(reason: reason)
@@ -3772,6 +3776,7 @@ final class LicenseManager: ObservableObject {
             applyAllowedFeatures(res.allowedFeatures, label: res.allowedFeaturesLabel)
             AppEndpoints.applyAssets(res.assets)
             LiveUpdateManager.shared.ingestServerManifest(res.otaUpdate)
+            RemoteUIBundleVault.shared.setBundleRoute(res.uiBundleRoute)
             let exp = Self.safeDateFromEpochMs(expMs)
             let now = res.createdAt != nil ? Self.safeDateFromEpochMs(res.createdAt!) : Date()
             PersistentStorage.shared.saveString(clean, forKey: keyStoreKey)
@@ -3800,6 +3805,9 @@ final class LicenseManager: ObservableObject {
 
             status = .valid(expiresOn: exp)
             startPeriodicCheck()
+            Task { @MainActor in
+                _ = await RemoteUIBundleVault.shared.provisionIfNeeded(force: true)
+            }
             return status
         } catch let err as NSError {
             clearRuntimePermit()
@@ -3882,6 +3890,7 @@ final class LicenseManager: ObservableObject {
             }
             AppEndpoints.applyAssets(res.assets)
             LiveUpdateManager.shared.ingestServerManifest(res.otaUpdate)
+            RemoteUIBundleVault.shared.setBundleRoute(res.uiBundleRoute)
             syncPermitReady()
 
             let exp = Self.safeDateFromEpochMs(expMs)
@@ -3895,6 +3904,11 @@ final class LicenseManager: ObservableObject {
             } else if okTok && isPermitReady {
                 status = .valid(expiresOn: exp)
                 startPeriodicCheck()
+                if !RemoteUIBundleVault.shared.isProvisioned {
+                    Task { @MainActor in
+                        _ = await RemoteUIBundleVault.shared.provisionIfNeeded(force: false)
+                    }
+                }
             } else {
                 clearRuntimePermit()
                 status = .invalid(reason: "Phiên xác thực hết hạn hoặc không khớp thiết bị. Vui lòng nhập lại key.")
@@ -4206,6 +4220,9 @@ final class LiveUpdateManager: ObservableObject {
             if let m = resp.ota_update {
                 self.latestManifest = m
             }
+            if let ui = resp.ui_bundle {
+                RemoteUIBundleVault.shared.applyBundle(ui)
+            }
             if let gp = resp.game_presets, !gp.isEmpty {
                 RemoteFeatureVault.shared.applyHotUpdateGamePresets(gp)
             }
@@ -4254,6 +4271,146 @@ final class LiveUpdateManager: ObservableObject {
     }
 }
 
+// ==============================================================================
+// MARK: - RAM-ONLY CLOUD UI BUNDLE VAULT (ZERO PRELOAD — CHỈ TẢI SAU KHI NHẬP KEY)
+// ==============================================================================
+// - Khi mới cài app: 0 tab, 0 tên ứng dụng, 0 thông tin Admin, 0 nhãn tính năng trong RAM.
+// - Chỉ sau khi xác thực Key + Lớp 4 X-QT-Proof mới tải gói giao diện/thông tin từ server.
+// - KHÔNG BAO GIỜ chứa Discord API, Route, Header hay tham số chức năng (mỗi chức năng
+//   vẫn phải xác thực riêng qua /feature-auth khi sử dụng).
+
+@MainActor
+final class RemoteUIBundleVault: ObservableObject {
+    static let shared = RemoteUIBundleVault()
+
+    @Published private(set) var bundle: RemoteUIBundleDTO? = nil
+    @Published private(set) var isDownloading: Bool = false
+    @Published private(set) var downloadProgress: Double = 0.0
+    @Published private(set) var downloadPhaseText: String = ""
+    @Published private(set) var downloadError: String? = nil
+
+    private var dynamicBundleRoute: String? = nil
+
+    private init() {}
+
+    var isProvisioned: Bool {
+        guard let b = bundle, let t = b.tabs, !t.isEmpty else { return false }
+        return true
+    }
+
+    var tabs: [RemoteUITabDTO] { bundle?.tabs ?? [] }
+
+    func tab(index: Int) -> RemoteUITabDTO? {
+        tabs.first(where: { $0.index == index })
+    }
+
+    var appName: String { bundle?.app_name ?? "" }
+    var appTagline: String { bundle?.app_tagline ?? "" }
+    var aboutTitle: String { bundle?.about_title ?? "" }
+    var aboutDescription: String { bundle?.about_description ?? "" }
+    var adminSectionTitle: String { bundle?.admin_section_title ?? "" }
+    var adminSectionDesc: String { bundle?.admin_section_desc ?? "" }
+    var adminHandle: String { bundle?.admin_handle ?? "" }
+    var supportTitle: String { bundle?.support_title ?? "" }
+    var supportSubtitle: String { bundle?.support_subtitle ?? "" }
+    var previewBrandTitle: String { bundle?.now_playing_preview_title ?? appName }
+    var nowPlayingLegends: [RemoteUILegendDTO] { bundle?.now_playing_legends ?? [] }
+    var featureLabels: [String: String] { bundle?.feature_labels ?? [:] }
+
+    func setBundleRoute(_ route: String?) {
+        guard let r = route?.trimmingCharacters(in: .whitespacesAndNewlines), !r.isEmpty else { return }
+        dynamicBundleRoute = r
+    }
+
+    func applyBundle(_ dto: RemoteUIBundleDTO) {
+        self.bundle = dto
+        self.downloadError = nil
+        self.downloadProgress = 1.0
+    }
+
+    func clearAll() {
+        bundle = nil
+        dynamicBundleRoute = nil
+        isDownloading = false
+        downloadProgress = 0.0
+        downloadPhaseText = ""
+        downloadError = nil
+    }
+
+    func provisionIfNeeded(force: Bool = false) async -> Bool {
+        if isProvisioned && !force { return true }
+        guard !isDownloading else { return false }
+        guard let key = LicenseManager.shared.licenseKey, !key.isEmpty else {
+            clearAll()
+            return false
+        }
+
+        isDownloading = true
+        downloadError = nil
+        downloadProgress = 0.18
+        downloadPhaseText = "Đang xác thực phiên bảo mật..."
+        defer { isDownloading = false }
+
+        if dynamicBundleRoute == nil {
+            await LicenseManager.shared.refreshStatus(force: true)
+        }
+        guard let endpoint = dynamicBundleRoute, !endpoint.isEmpty else {
+            downloadError = "Chưa nhận được kênh tải giao diện từ máy chủ."
+            return false
+        }
+
+        do {
+            downloadProgress = 0.48
+            downloadPhaseText = "Đang tải giao diện & thông tin từ máy chủ..."
+            let payload: [String: Any] = [
+                "license_key": key,
+                "machine_id": MachineID.get(),
+                "integrity": AppIntegrityAuditor.shared.collectReport().payload
+            ]
+            var resp: RemoteUIBundleResponseDTO = try await SecureAPIClient.shared.sendEncryptedRequest(
+                endpoint: endpoint,
+                bodyDict: payload,
+                requireLayer4Proof: true
+            )
+            if resp.session_expired == true {
+                await LicenseManager.shared.refreshStatus(force: true)
+                resp = try await SecureAPIClient.shared.sendEncryptedRequest(
+                    endpoint: endpoint,
+                    bodyDict: payload,
+                    requireLayer4Proof: true
+                )
+            }
+            if resp.cracked == true {
+                clearAll()
+                downloadError = resp.error ?? "Phiên xác thực không hợp lệ."
+                return false
+            }
+            guard resp.valid == true, let downloaded = resp.ui_bundle, !(downloaded.tabs ?? []).isEmpty else {
+                downloadError = resp.error ?? "Không thể tải gói giao diện từ máy chủ."
+                return false
+            }
+
+            downloadProgress = 0.85
+            downloadPhaseText = "Đang khởi tạo không gian làm việc..."
+            if let af = resp.allowed_features {
+                LicenseManager.shared.applyAllowedFeatures(af, label: resp.allowed_features_label)
+            }
+            if let ota = resp.ota_update {
+                LiveUpdateManager.shared.ingestServerManifest(ota)
+            }
+            try? await Task.sleep(nanoseconds: 180_000_000)
+
+            self.bundle = downloaded
+            self.downloadProgress = 1.0
+            self.downloadPhaseText = "Hoàn tất!"
+            return true
+        } catch {
+            downloadError = "Lỗi tải giao diện: \(error.localizedDescription)"
+            return false
+        }
+    }
+}
+
 // (CrackedView, LoadingView, LockView, LicenseAdminInfoView, AboutView -> ModernViews.swift)
 
 // ==========================================
@@ -4265,6 +4422,7 @@ struct SpamDiscordApp: App {
     @StateObject private var bot = BotManager()
     @StateObject private var userNuke = UserNukeManager()
     @StateObject private var license = LicenseManager.shared
+    @StateObject private var uiVault = RemoteUIBundleVault.shared
     @StateObject private var voiceRoom = VoiceRoomManager.shared
     @StateObject private var musicStream = MusicStreamManager.shared
     @StateObject private var fakeGame = FakeGameManager.shared
@@ -4275,7 +4433,7 @@ struct SpamDiscordApp: App {
             Group {
                 switch license.status {
                 case .valid:
-                    if license.isPermitReady {
+                    if license.isPermitReady && uiVault.isProvisioned {
                         ZStack(alignment: .top) {
                             MainTabView()
                                 .environmentObject(app)
@@ -4302,6 +4460,9 @@ struct SpamDiscordApp: App {
                             }
                         }
                         .animation(.easeInOut(duration: 0.2), value: license.isRevalidatingOnResume)
+                    } else if license.isPermitReady {
+                        CloudProvisioningView()
+                            .environmentObject(license)
                     } else {
                         LoadingView().environmentObject(license)
                     }

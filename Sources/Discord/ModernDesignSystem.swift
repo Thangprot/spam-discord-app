@@ -31,7 +31,7 @@ enum NowPlayingFeature: String, CaseIterable, Identifiable, Hashable {
         case .botNuke: return "Bot Nuke"
         case .userNuke: return "User Nuke"
         case .tokenCheck: return "Check Token"
-        case .preview: return "Quoc Thang Tools"
+        case .preview: return "Studio Audio"
         }
     }
 
@@ -221,16 +221,14 @@ struct ModernBottomTabBar: View {
     @ObservedObject private var support = UserSupportManager.shared
     @ObservedObject private var license = LicenseManager.shared
     @ObservedObject private var updater = LiveUpdateManager.shared
+    @ObservedObject private var uiVault = RemoteUIBundleVault.shared
 
-    private let items: [(index: Int, title: String, icon: String, activeColor: Color)] = [
-        (0, "Spam", "paperplane.fill", Color(red: 0.28, green: 0.39, blue: 0.98)),
-        (1, "Tokens", "person.2.fill", Color(red: 0.10, green: 0.72, blue: 0.56)),
-        (2, "Voice", "waveform.circle.fill", Color(red: 0.45, green: 0.34, blue: 0.96)),
-        (3, "Game", "gamecontroller.fill", Color(red: 0.08, green: 0.74, blue: 0.54)),
-        (4, "Nuke", "flame.fill", Color(red: 0.92, green: 0.24, blue: 0.28)),
-        (5, "Support", "headphones.circle.fill", Color(red: 0.08, green: 0.68, blue: 0.92)),
-        (6, "Info", "sparkles", Color(red: 0.56, green: 0.32, blue: 0.96))
-    ]
+    private func colorForTab(_ item: RemoteUITabDTO) -> Color {
+        if let rgb = item.color_rgb, rgb.count >= 3 {
+            return Color(red: rgb[0], green: rgb[1], blue: rgb[2])
+        }
+        return .indigo
+    }
 
     private func isTabLocked(_ index: Int) -> Bool {
         switch index {
@@ -245,9 +243,10 @@ struct ModernBottomTabBar: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            ForEach(items, id: \.index) { item in
+            ForEach(uiVault.tabs) { item in
                 let isSelected = (selectedTab == item.index)
                 let locked = isTabLocked(item.index)
+                let tint = colorForTab(item)
                 Button {
                     guard !locked else { return }
                     if let onSelect = onSelect {
@@ -260,7 +259,7 @@ struct ModernBottomTabBar: View {
                         ZStack(alignment: .topTrailing) {
                             Image(systemName: item.icon)
                                 .font(.system(size: isSelected ? 16.5 : 15.5, weight: isSelected ? .bold : .medium))
-                                .foregroundColor(locked ? .secondary.opacity(0.38) : (isSelected ? item.activeColor : .secondary))
+                                .foregroundColor(locked ? .secondary.opacity(0.38) : (isSelected ? tint : .secondary))
                                 .frame(height: 20)
 
                             if locked {
@@ -282,7 +281,7 @@ struct ModernBottomTabBar: View {
                         }
                         Text(item.title)
                             .font(.system(size: 9.0, weight: isSelected ? .bold : .medium, design: .rounded))
-                            .foregroundColor(locked ? .secondary.opacity(0.42) : (isSelected ? item.activeColor : .secondary))
+                            .foregroundColor(locked ? .secondary.opacity(0.42) : (isSelected ? tint : .secondary))
                             .lineLimit(1)
                             .minimumScaleFactor(0.7)
                     }
