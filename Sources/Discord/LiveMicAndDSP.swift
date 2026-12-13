@@ -98,6 +98,7 @@ enum VoiceChangerPreset: String, CaseIterable, Identifiable {
     case demon = "Ác Quỷ (Demon)"
     case megaphone = "Loa Phóng Thanh"
     case echoKaraoke = "Vang Phòng Thu"
+    case cavernRoar = "Vang Hút (Hang Động)"
 
     var id: String { rawValue }
 
@@ -112,6 +113,7 @@ enum VoiceChangerPreset: String, CaseIterable, Identifiable {
         case .demon: return "flame.fill"
         case .megaphone: return "megaphone.fill"
         case .echoKaraoke: return "music.mic"
+        case .cavernRoar: return "tornado"
         }
     }
 
@@ -126,6 +128,21 @@ enum VoiceChangerPreset: String, CaseIterable, Identifiable {
         case .demon: return -5.5
         case .megaphone: return 0
         case .echoKaraoke: return 0
+        case .cavernRoar: return 0
+        }
+    }
+}
+
+enum ReverbStyle: String, CaseIterable, Identifiable {
+    case studioHall = "Vang Phòng Thu"
+    case cavernRoar = "Vang Hút (Hang Động)"
+
+    var id: String { rawValue }
+
+    var icon: String {
+        switch self {
+        case .studioHall: return "music.mic"
+        case .cavernRoar: return "tornado"
         }
     }
 }
@@ -448,6 +465,41 @@ final class RealtimeAudioDSPProcessor {
     private var hallAp1L: [Float], hallAp1R: [Float]
     private var hApIdx0 = 0, hApIdx1 = 0
 
+    // Vang Hút Hang Động (Cavern/Tunnel Roar Reverb + 185.75ms / 118.15ms / 371.52ms Dual Feedback Loop)
+    private let cavCombLen0 = 279   // 5.81ms metallic tube resonator @ 48kHz
+    private let cavCombLen1 = 843   // 17.56ms
+    private let cavCombLen2 = 947   // 19.73ms
+    private let cavCombLen3 = 1114  // 23.21ms
+    private let cavCombLen4 = 1709  // 35.60ms
+    private let cavCombLen5 = 2267  // 47.23ms
+    private var cavC0: [Float], cavC1: [Float], cavC2: [Float], cavC3: [Float], cavC4: [Float], cavC5: [Float]
+    private var cavCIdx0 = 0, cavCIdx1 = 0, cavCIdx2 = 0, cavCIdx3 = 0, cavCIdx4 = 0, cavCIdx5 = 0
+    private var cavCLp0: Float = 0, cavCLp1: Float = 0, cavCLp2: Float = 0, cavCLp3: Float = 0, cavCLp4: Float = 0, cavCLp5: Float = 0
+    private var cavCHp0: Float = 0, cavCHp1: Float = 0, cavCHp2: Float = 0, cavCHp3: Float = 0, cavCHp4: Float = 0, cavCHp5: Float = 0
+    private var cavCHpP0: Float = 0, cavCHpP1: Float = 0, cavCHpP2: Float = 0, cavCHpP3: Float = 0, cavCHpP4: Float = 0, cavCHpP5: Float = 0
+
+    private let cavApLen0 = 193, cavApLen1 = 419, cavApLen2 = 677
+    private var cavAp0: [Float], cavAp1: [Float], cavAp2: [Float]
+    private var cavApIdx0 = 0, cavApIdx1 = 0, cavApIdx2 = 0
+
+    private let cavDelSize = 24000
+    private let cavTap1Len = 8916   // 185.75ms primary repeat
+    private let cavTap2Len = 5671   // 118.15ms cross-loop repeat
+    private let cavTap3Len = 17833  // 371.52ms 2nd harmonic repeat
+    private var cavDelBuf1: [Float], cavDelBuf2: [Float]
+    private var cavDelWIdx = 0
+    private var cavDLp1: Float = 0, cavDLp2: Float = 0
+    private var cavDHp1: Float = 0, cavDHpP1: Float = 0
+    private var cavDHp2: Float = 0, cavDHpP2: Float = 0
+    private var cavOutHp: Float = 0, cavOutHpP: Float = 0
+    private let cavHpLoopCoeff: Float
+    private let cavLpCombAlpha: Float
+    private let cavLpEchoAlpha: Float
+    private let cavOutHpCoeff: Float
+    // Wide zero-whistle 720 Hz (Q=0.65, +6.5 dB) Tunnel Warmth EQ strictly outside feedback loop
+    private let cavEqB0: Float, cavEqB1: Float, cavEqB2: Float, cavEqA1: Float, cavEqA2: Float
+    private var cavEqX1: Float = 0, cavEqX2: Float = 0, cavEqY1: Float = 0, cavEqY2: Float = 0
+
     // Live Mic Pre-Conditioner (2-pole 90Hz Plosive HPF + Smart Expander + Voice Chest Bass + Ear Presence + 5.8kHz De-Esser)
     private var micHp1State: Float = 0
     private var micHp1Prev: Float = 0
@@ -538,6 +590,31 @@ final class RealtimeAudioDSPProcessor {
         self.hallAp0R = [Float](repeating: 0, count: hallApLen0)
         self.hallAp1L = [Float](repeating: 0, count: hallApLen1)
         self.hallAp1R = [Float](repeating: 0, count: hallApLen1)
+        self.cavC0 = [Float](repeating: 0, count: cavCombLen0)
+        self.cavC1 = [Float](repeating: 0, count: cavCombLen1)
+        self.cavC2 = [Float](repeating: 0, count: cavCombLen2)
+        self.cavC3 = [Float](repeating: 0, count: cavCombLen3)
+        self.cavC4 = [Float](repeating: 0, count: cavCombLen4)
+        self.cavC5 = [Float](repeating: 0, count: cavCombLen5)
+        self.cavAp0 = [Float](repeating: 0, count: cavApLen0)
+        self.cavAp1 = [Float](repeating: 0, count: cavApLen1)
+        self.cavAp2 = [Float](repeating: 0, count: cavApLen2)
+        self.cavDelBuf1 = [Float](repeating: 0, count: cavDelSize)
+        self.cavDelBuf2 = [Float](repeating: 0, count: cavDelSize)
+        self.cavHpLoopCoeff = exp(-2.0 * Float.pi * 155.0 / fs)
+        self.cavLpCombAlpha = 1.0 - exp(-2.0 * Float.pi * 3200.0 / fs)
+        self.cavLpEchoAlpha = 1.0 - exp(-2.0 * Float.pi * 2700.0 / fs)
+        self.cavOutHpCoeff = exp(-2.0 * Float.pi * 80.0 / fs)
+        let eqW0: Float = 2.0 * Float.pi * 720.0 / fs
+        let eqQ: Float = 0.65
+        let eqA: Float = pow(10.0, 6.5 / 40.0)
+        let eqAlpha: Float = sin(eqW0) / (2.0 * eqQ)
+        let eqA0: Float = 1.0 + eqAlpha / eqA
+        self.cavEqB0 = (1.0 + eqAlpha * eqA) / eqA0
+        self.cavEqB1 = (-2.0 * cos(eqW0)) / eqA0
+        self.cavEqB2 = (1.0 - eqAlpha * eqA) / eqA0
+        self.cavEqA1 = (-2.0 * cos(eqW0)) / eqA0
+        self.cavEqA2 = (1.0 - eqAlpha / eqA) / eqA0
         self.laBufL = [Float](repeating: 0, count: laRingSize)
         self.laBufR = [Float](repeating: 0, count: laRingSize)
     }
@@ -656,13 +733,14 @@ final class RealtimeAudioDSPProcessor {
         return min(1.0, rawPeak / 1.25)
     }
 
-    /// Xử lý hiệu ứng Đổi Giọng + Đại Sảnh Siêu Vang (Schroeder 4-Comb Stereo Hall Reverb + Ping-Pong Echo 0%...200%) cho cả Giọng nói & Nhạc
+    /// Xử lý hiệu ứng Đổi Giọng + 2 Chế Độ Vang (Vang Phòng Thu Hall Reverb & Vang Hút Hang Động 0%...250%) cho cả Giọng nói & Nhạc
     func applyVoiceChanger(
         left: inout [Float],
         right: inout [Float],
         preset: VoiceChangerPreset,
         pitchOffsetSemitones: Float,
-        echoAmount: Float
+        echoAmount: Float,
+        reverbStyle: ReverbStyle = .studioHall
     ) {
         let totalSemis = preset.defaultPitchSemitones + pitchOffsetSemitones
         let needPitchShift = abs(totalSemis) > 0.08
@@ -756,10 +834,116 @@ final class RealtimeAudioDSPProcessor {
             }
         }
 
-        // Studio Concert Hall Reverb (4-Comb + 2-Allpass Stereo) + Ping-Pong Karaoke Echo (hỗ trợ kéo 0% ... 200% Siêu Vang!)
-        let clampedEcho = max(0.0, min(2.0, echoAmount.isFinite ? echoAmount : 0.0))
-        let effEcho = max(clampedEcho, preset == .echoKaraoke ? 0.95 : (preset == .demon ? 0.55 : 0.0))
-        if effEcho > 0.01 {
+        // 2 Chế độ Vang: Vang Hút Hang Động (Cavern Roar — giống mẫu video) & Vang Phòng Thu (Concert Hall + Ping-Pong Echo)
+        let useCavern = (reverbStyle == .cavernRoar || preset == .cavernRoar)
+        let clampedEcho = max(0.0, min(2.5, echoAmount.isFinite ? echoAmount : 0.0))
+        let effEcho: Float = max(
+            clampedEcho,
+            preset == .cavernRoar ? 1.75 : (preset == .echoKaraoke ? 0.95 : (preset == .demon ? 0.55 : 0.0))
+        )
+        if effEcho > 0.01 && useCavern {
+            // VANG HÚT HANG ĐỘNG (Cavern Tunnel Roar): 6-Comb Ống Cộng Hưởng (5.81ms..47.2ms) + 3-Allpass + Dual Feedback Delay 185.75ms / 118.15ms / 371.52ms
+            let norm: Float = min(2.5, effEcho) / 2.0 // 0.0 ... 1.25
+            let combFb: Float = min(0.945, 0.72 + norm * 0.21)
+            let loopFb: Float = min(0.915, 0.62 + norm * 0.28)
+            let wetGain: Float = min(2.05, 0.78 + norm * 1.05)
+            let hpC = cavHpLoopCoeff
+            let lpCombA = cavLpCombAlpha
+            let lpEchoA = cavLpEchoAlpha
+            let outHpC = cavOutHpCoeff
+            let eqB0 = cavEqB0, eqB1 = cavEqB1, eqB2 = cavEqB2, eqA1 = cavEqA1, eqA2 = cavEqA2
+            let dSize = cavDelSize
+            let tap1 = cavTap1Len
+            let tap2 = cavTap2Len
+            let tap3 = cavTap3Len
+
+            for i in 0..<960 {
+                let inL = left[i]
+                let inR = right[i]
+                let monoIn = 0.5 * (inL + inR)
+                let driveIn = tanh(monoIn * 1.48) * 0.48
+
+                // 6 bộ cộng hưởng ống kim loại / hang động song song (ổn định < 1 ở mọi tần số -> 0 hú rít!)
+                let co0 = cavC0[cavCIdx0]
+                cavCHp0 = hpC * (cavCHp0 + co0 - cavCHpP0); cavCHpP0 = co0
+                cavCLp0 += lpCombA * (cavCHp0 - cavCLp0)
+                cavC0[cavCIdx0] = tanh(driveIn + cavCLp0 * (combFb * 0.92))
+                cavCIdx0 += 1; if cavCIdx0 >= cavCombLen0 { cavCIdx0 = 0 }
+
+                let co1 = cavC1[cavCIdx1]
+                cavCHp1 = hpC * (cavCHp1 + co1 - cavCHpP1); cavCHpP1 = co1
+                cavCLp1 += lpCombA * (cavCHp1 - cavCLp1)
+                cavC1[cavCIdx1] = tanh(driveIn + cavCLp1 * (combFb * 0.96))
+                cavCIdx1 += 1; if cavCIdx1 >= cavCombLen1 { cavCIdx1 = 0 }
+
+                let co2 = cavC2[cavCIdx2]
+                cavCHp2 = hpC * (cavCHp2 + co2 - cavCHpP2); cavCHpP2 = co2
+                cavCLp2 += lpCombA * (cavCHp2 - cavCLp2)
+                cavC2[cavCIdx2] = tanh(driveIn + cavCLp2 * (combFb * 0.96))
+                cavCIdx2 += 1; if cavCIdx2 >= cavCombLen2 { cavCIdx2 = 0 }
+
+                let co3 = cavC3[cavCIdx3]
+                cavCHp3 = hpC * (cavCHp3 + co3 - cavCHpP3); cavCHpP3 = co3
+                cavCLp3 += lpCombA * (cavCHp3 - cavCLp3)
+                cavC3[cavCIdx3] = tanh(driveIn + cavCLp3 * (combFb * 0.97))
+                cavCIdx3 += 1; if cavCIdx3 >= cavCombLen3 { cavCIdx3 = 0 }
+
+                let co4 = cavC4[cavCIdx4]
+                cavCHp4 = hpC * (cavCHp4 + co4 - cavCHpP4); cavCHpP4 = co4
+                cavCLp4 += lpCombA * (cavCHp4 - cavCLp4)
+                cavC4[cavCIdx4] = tanh(driveIn + cavCLp4 * combFb)
+                cavCIdx4 += 1; if cavCIdx4 >= cavCombLen4 { cavCIdx4 = 0 }
+
+                let co5 = cavC5[cavCIdx5]
+                cavCHp5 = hpC * (cavCHp5 + co5 - cavCHpP5); cavCHpP5 = co5
+                cavCLp5 += lpCombA * (cavCHp5 - cavCLp5)
+                cavC5[cavCIdx5] = tanh(driveIn + cavCLp5 * combFb)
+                cavCIdx5 += 1; if cavCIdx5 >= cavCombLen5 { cavCIdx5 = 0 }
+
+                let cSum = co0 * 0.24 + (co1 + co2 + co3 + co4 + co5) * 0.19
+
+                // 3 tầng khuếch tán All-Pass nối tiếp làm dày tường vang hang động
+                let b0 = cavAp0[cavApIdx0]; let a0In = cSum + b0 * 0.50; cavAp0[cavApIdx0] = a0In; let a0Out = b0 - a0In * 0.50
+                cavApIdx0 += 1; if cavApIdx0 >= cavApLen0 { cavApIdx0 = 0 }
+
+                let b1 = cavAp1[cavApIdx1]; let a1In = a0Out + b1 * 0.50; cavAp1[cavApIdx1] = a1In; let a1Out = b1 - a1In * 0.50
+                cavApIdx1 += 1; if cavApIdx1 >= cavApLen1 { cavApIdx1 = 0 }
+
+                let b2 = cavAp2[cavApIdx2]; let a2In = a1Out + b2 * 0.50; cavAp2[cavApIdx2] = a2In; let apSig = b2 - a2In * 0.50
+                cavApIdx2 += 1; if cavApIdx2 >= cavApLen2 { cavApIdx2 = 0 }
+
+                // Vòng lặp nhịp kép 185.75ms + 118.15ms + hài bậc 2 371.52ms bão hòa mềm trong vòng lặp
+                let r1 = (cavDelWIdx - tap1 + dSize) % dSize
+                let r2 = (cavDelWIdx - tap2 + dSize) % dSize
+                let r3 = (cavDelWIdx - tap3 + dSize) % dSize
+                let t1 = cavDelBuf1[r1]
+                let t2 = cavDelBuf2[r2]
+                let t3 = cavDelBuf1[r3]
+
+                cavDHp1 = hpC * (cavDHp1 + t1 - cavDHpP1); cavDHpP1 = t1
+                cavDLp1 += lpEchoA * (cavDHp1 - cavDLp1)
+                cavDHp2 = hpC * (cavDHp2 + t2 - cavDHpP2); cavDHpP2 = t2
+                cavDLp2 += lpEchoA * (cavDHp2 - cavDLp2)
+
+                cavDelBuf1[cavDelWIdx] = tanh((apSig * 0.54 + driveIn * 0.45) + (cavDLp1 * 0.72 + cavDLp2 * 0.25) * loopFb)
+                cavDelBuf2[cavDelWIdx] = tanh((apSig * 0.46 + driveIn * 0.30) + (cavDLp2 * 0.65 + cavDLp1 * 0.32) * (loopFb * 0.94))
+                cavDelWIdx += 1; if cavDelWIdx >= dSize { cavDelWIdx = 0 }
+
+                let rawWet = apSig * 0.64 + cavDLp1 * 0.80 + cavDLp2 * 0.38 + t3 * 0.32
+                cavOutHp = outHpC * (cavOutHp + rawWet - cavOutHpP); cavOutHpP = rawWet
+
+                // Bộ lọc âm vòm ống 720Hz đặt ngoài vòng lặp (tạo chất vang gầm dày mà 0% hú rít)
+                let eqY = eqB0 * cavOutHp + eqB1 * cavEqX1 + eqB2 * cavEqX2 - eqA1 * cavEqY1 - eqA2 * cavEqY2
+                cavEqX2 = cavEqX1; cavEqX1 = cavOutHp
+                cavEqY2 = cavEqY1; cavEqY1 = eqY
+                let shapedWet = tanh(eqY * 1.22) * wetGain
+
+                // Tập trung lực tâm (92% Center Roar + 8% chiều sâu L/R nhẹ từ apSig/t2)
+                let sideHint = (cavDLp1 - cavDLp2) * 0.08 * wetGain
+                left[i] = inL * 0.88 + shapedWet + sideHint
+                right[i] = inR * 0.88 + shapedWet - sideHint
+            }
+        } else if effEcho > 0.01 {
             let delayL = echoDelayL
             let delayR = echoDelayR
             let normE = min(2.0, effEcho)
@@ -1121,6 +1305,7 @@ final class RealtimeMusicEngineState {
         var voicePreset: VoiceChangerPreset = .normal
         var pitchSemitones: Float = 0.0
         var echoAmount: Float = 0.0
+        var reverbStyle: ReverbStyle = .studioHall
         var earMode: StereoEarMode = .center
         var manualPan: Float = 0.0
         var decoder: AudioTrackDecoder? = nil
@@ -1214,6 +1399,7 @@ final class TreoRoomLiveMicParams {
     private var _voicePreset: VoiceChangerPreset = .normal
     private var _pitchSemis: Float = 0.0
     private var _echoAmt: Float = 0.0
+    private var _reverbStyle: ReverbStyle = .studioHall
     private var _earMode: StereoEarMode = .center
     private var _manualPan: Float = 0.0
 
@@ -1228,6 +1414,7 @@ final class TreoRoomLiveMicParams {
         let voicePreset: VoiceChangerPreset
         let pitchSemis: Float
         let echoAmt: Float
+        let reverbStyle: ReverbStyle
         let earMode: StereoEarMode
         let manualPan: Float
     }
@@ -1237,12 +1424,12 @@ final class TreoRoomLiveMicParams {
         var m = SnapshotMutable(
             micGainDb: _micGainDb, boostDb: _boostDb, bass: _bass, vocalClarity: _vocalClarity, noiseGate: _noiseGate,
             isMaxMode: _isMaxMode, isMuted: _isMuted, voicePreset: _voicePreset,
-            pitchSemis: _pitchSemis, echoAmt: _echoAmt, earMode: _earMode, manualPan: _manualPan
+            pitchSemis: _pitchSemis, echoAmt: _echoAmt, reverbStyle: _reverbStyle, earMode: _earMode, manualPan: _manualPan
         )
         block(&m)
         _micGainDb = m.micGainDb; _boostDb = m.boostDb; _bass = m.bass; _vocalClarity = m.vocalClarity; _noiseGate = m.noiseGate
         _isMaxMode = m.isMaxMode; _isMuted = m.isMuted; _voicePreset = m.voicePreset
-        _pitchSemis = m.pitchSemis; _echoAmt = m.echoAmt; _earMode = m.earMode; _manualPan = m.manualPan
+        _pitchSemis = m.pitchSemis; _echoAmt = m.echoAmt; _reverbStyle = m.reverbStyle; _earMode = m.earMode; _manualPan = m.manualPan
         lock.unlock()
     }
 
@@ -1257,6 +1444,7 @@ final class TreoRoomLiveMicParams {
         var voicePreset: VoiceChangerPreset
         var pitchSemis: Float
         var echoAmt: Float
+        var reverbStyle: ReverbStyle
         var earMode: StereoEarMode
         var manualPan: Float
     }
@@ -1266,7 +1454,7 @@ final class TreoRoomLiveMicParams {
         let s = Snapshot(
             micGainDb: _micGainDb, boostDb: _boostDb, bass: _bass, vocalClarity: _vocalClarity, noiseGate: _noiseGate,
             isMaxMode: _isMaxMode, isMuted: _isMuted, voicePreset: _voicePreset,
-            pitchSemis: _pitchSemis, echoAmt: _echoAmt, earMode: _earMode, manualPan: _manualPan
+            pitchSemis: _pitchSemis, echoAmt: _echoAmt, reverbStyle: _reverbStyle, earMode: _earMode, manualPan: _manualPan
         )
         lock.unlock()
         return s
@@ -1291,7 +1479,8 @@ final class TreoRoomLiveMicManager: ObservableObject {
     @Published var isMaxMode: Bool = false { didSet { syncParams() } }
     @Published var voicePreset: VoiceChangerPreset = .normal { didSet { syncParams() } }
     @Published var pitchSemitones: Float = 0.0 { didSet { syncParams() } }
-    @Published var echoAmount: Float = 0.35 { didSet { syncParams() } }      // 0.0 ... 2.0 (0% ... 200% Vang Đại Sảnh)
+    @Published var echoAmount: Float = 0.35 { didSet { syncParams() } }      // 0.0 ... 2.5 (0% ... 250% Vang)
+    @Published var reverbStyle: ReverbStyle = .studioHall { didSet { syncParams() } }
     @Published var earMode: StereoEarMode = .center { didSet { syncParams() } }
     @Published var manualPan: Float = 0.0 { didSet { syncParams() } }
     @Published var inputLevel: Float = 0.0
@@ -1312,7 +1501,7 @@ final class TreoRoomLiveMicManager: ObservableObject {
     private func syncParams() {
         let mg = micGainDb, bm = boostDb, ba = bassAmount, vc = vocalClarity
         let mx = isMaxMode, mt = isMuted, vp = voicePreset
-        let ps = pitchSemitones, ec = echoAmount, em = earMode, mp = manualPan
+        let ps = pitchSemitones, ec = echoAmount, rs = reverbStyle, em = earMode, mp = manualPan
         rtParams.update { s in
             s.micGainDb = mg
             s.boostDb = bm
@@ -1323,6 +1512,7 @@ final class TreoRoomLiveMicManager: ObservableObject {
             s.voicePreset = vp
             s.pitchSemis = ps
             s.echoAmt = ec
+            s.reverbStyle = rs
             s.earMode = em
             s.manualPan = mp
         }
@@ -1503,10 +1693,13 @@ final class TreoRoomLiveMicManager: ObservableObject {
                 let cfg = paramsRef.read()
                 let hasVoice = !cfg.isMuted && LiveMicCaptureEngine.shared.popFrame960(into: &mono, noiseGateThreshold: cfg.noiseGate)
 
-                let effEchoTail = max(cfg.echoAmt, cfg.voicePreset == .echoKaraoke ? 0.95 : (cfg.voicePreset == .demon ? 0.55 : 0.0))
+                let isCavern = (cfg.reverbStyle == .cavernRoar || cfg.voicePreset == .cavernRoar)
+                let effEchoTail = max(cfg.echoAmt, isCavern ? 1.75 : (cfg.voicePreset == .echoKaraoke ? 0.95 : (cfg.voicePreset == .demon ? 0.55 : 0.0)))
                 if hasVoice {
-                    // Giữ mở kênh đủ lâu (tới 2.8 giây khi kéo 200% Vang) để đuôi Hall Reverb & Echo ngân vang trọn vẹn trong phòng!
-                    holdoverFrames = max(20, Int(22.0 + min(2.0, effEchoTail) * 58.0))
+                    // Giữ mở kênh đủ lâu (tới 5.5 giây ở chế độ Vang Hút Hang Động) để đuôi vang gầm ngân trọn vẹn!
+                    holdoverFrames = isCavern
+                        ? max(80, Int(95.0 + min(2.5, effEchoTail) * 72.0))
+                        : max(20, Int(22.0 + min(2.5, effEchoTail) * 58.0))
                 } else if holdoverFrames > 0 {
                     holdoverFrames -= 1
                 }
@@ -1541,7 +1734,8 @@ final class TreoRoomLiveMicManager: ObservableObject {
                             right: &right,
                             preset: cfg.voicePreset,
                             pitchOffsetSemitones: cfg.pitchSemis,
-                            echoAmount: cfg.echoAmt
+                            echoAmount: cfg.echoAmt,
+                            reverbStyle: cfg.reverbStyle
                         )
                     }
                     let masterRes = dsp.applyMasterLoudnessAndStereoPan(
@@ -1711,6 +1905,12 @@ struct ParallelLiveMicDeckCard: View {
                                 let sel = (liveMic.voicePreset == vp)
                                 Button {
                                     liveMic.voicePreset = vp
+                                    if vp == .cavernRoar {
+                                        liveMic.reverbStyle = .cavernRoar
+                                        if liveMic.echoAmount < 1.5 { liveMic.echoAmount = 1.75 }
+                                    } else if vp == .echoKaraoke {
+                                        liveMic.reverbStyle = .studioHall
+                                    }
                                 } label: {
                                     HStack(spacing: 4) {
                                         Image(systemName: vp.icon).font(.system(size: 10, weight: .bold))
@@ -1831,13 +2031,14 @@ struct ParallelLiveMicDeckCard: View {
     private var voiceToneBassReverbSection: some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack {
-                Text("Độ Vang Giọng (Hall Reverb & Echo): \(Int(liveMic.echoAmount * 100))%")
+                Text("Kiểu Vang & Độ Vang: \(Int(liveMic.echoAmount * 100))%")
                     .font(.caption.bold())
-                    .foregroundColor(.indigo)
+                    .foregroundColor(liveMic.reverbStyle == .cavernRoar ? .orange : .indigo)
                 Spacer()
-                if liveMic.echoAmount != 0 || liveMic.pitchSemitones != 0 || liveMic.bassAmount != 45 {
+                if liveMic.echoAmount != 0 || liveMic.pitchSemitones != 0 || liveMic.bassAmount != 45 || liveMic.reverbStyle != .studioHall {
                     Button("Mặc định") {
                         liveMic.echoAmount = 0.35
+                        liveMic.reverbStyle = .studioHall
                         liveMic.pitchSemitones = 0
                         liveMic.bassAmount = 45
                     }
@@ -1845,18 +2046,41 @@ struct ParallelLiveMicDeckCard: View {
                     .foregroundColor(.purple)
                 }
             }
-            StudioSmoothSlider(value: $liveMic.echoAmount, range: 0.0...2.0, step: 0.05, tint: .indigo)
+
+            HStack(spacing: 6) {
+                ForEach(ReverbStyle.allCases) { rs in
+                    let sel = (liveMic.reverbStyle == rs)
+                    Button {
+                        liveMic.reverbStyle = rs
+                        if rs == .cavernRoar && liveMic.echoAmount < 1.2 {
+                            liveMic.echoAmount = 1.75
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: rs.icon).font(.system(size: 10, weight: .bold))
+                            Text(rs.rawValue).font(.system(size: 11, weight: .heavy, design: .rounded))
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                        .background(sel ? (rs == .cavernRoar ? Color.orange : Color.indigo) : Color(UIColor.secondarySystemGroupedBackground), in: Capsule())
+                        .foregroundColor(sel ? .white : .primary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            StudioSmoothSlider(value: $liveMic.echoAmount, range: 0.0...2.5, step: 0.05, tint: liveMic.reverbStyle == .cavernRoar ? .orange : .indigo)
             HStack(spacing: 5) {
-                ForEach([Float(0.0), Float(0.5), Float(1.0), Float(1.5), Float(2.0)], id: \.self) { ev in
-                    let sel = abs(liveMic.echoAmount - ev) < 0.04
+                ForEach([Float(0.0), Float(0.6), Float(1.2), Float(1.8), Float(2.5)], id: \.self) { ev in
+                    let sel = abs(liveMic.echoAmount - ev) < 0.05
                     Button {
                         liveMic.echoAmount = ev
                     } label: {
-                        Text(ev == 0 ? "0% Khô" : (ev == 2.0 ? "200% Đại Sảnh" : "\(Int(ev * 100))%"))
+                        Text(ev == 0 ? "0% Khô" : (ev == 2.5 ? "250% Siêu Hút" : "\(Int(ev * 100))%"))
                             .font(.system(size: 10, weight: .heavy, design: .rounded))
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 5)
-                            .background(sel ? Color.indigo : Color(UIColor.secondarySystemGroupedBackground), in: Capsule())
+                            .background(sel ? (liveMic.reverbStyle == .cavernRoar ? Color.orange : Color.indigo) : Color(UIColor.secondarySystemGroupedBackground), in: Capsule())
                             .foregroundColor(sel ? .white : .primary)
                     }
                     .buttonStyle(.plain)

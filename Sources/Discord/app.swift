@@ -7405,8 +7405,11 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
     @Published var pitchSemitones: Float = 0.0 { // -12 ... +12 bán cung
         didSet { rtState.update { $0.pitchSemitones = pitchSemitones } }
     }
-    @Published var echoAmount: Float = 0.0 { // 0.0 ... 1.0
+    @Published var echoAmount: Float = 0.0 { // 0.0 ... 2.5
         didSet { rtState.update { $0.echoAmount = echoAmount } }
+    }
+    @Published var reverbStyle: ReverbStyle = .studioHall {
+        didSet { rtState.update { $0.reverbStyle = reverbStyle } }
     }
     @Published var earMode: StereoEarMode = .center {
         didSet { rtState.update { $0.earMode = earMode } }
@@ -8129,6 +8132,7 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
         let curVoice = voicePreset
         let curPitch = pitchSemitones
         let curEcho = echoAmount
+        let curReverb = reverbStyle
         let curEar = earMode
         let curPan = manualPan
         let curDec = currentDecoder
@@ -8162,6 +8166,7 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
             s.voicePreset = curVoice
             s.pitchSemitones = curPitch
             s.echoAmount = curEcho
+            s.reverbStyle = curReverb
             s.earMode = curEar
             s.manualPan = curPan
             s.decoder = curDec
@@ -8295,13 +8300,16 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
                 var hasMicVoice = false
                 var activelySpeaking = false
                 var micPeakRaw: Float = 0
-                let effEchoTail = max(cfg.echoAmount, cfg.voicePreset == .echoKaraoke ? 0.95 : (cfg.voicePreset == .demon ? 0.55 : 0.0))
+                let isCavern = (cfg.reverbStyle == .cavernRoar || cfg.voicePreset == .cavernRoar)
+                let effEchoTail = max(cfg.echoAmount, isCavern ? 1.75 : (cfg.voicePreset == .echoKaraoke ? 0.95 : (cfg.voicePreset == .demon ? 0.55 : 0.0)))
                 if cfg.sourceMode == .liveMicOnly || cfg.sourceMode == .musicAndMic {
                     let voiced = !cfg.isMicMuted && LiveMicCaptureEngine.shared.popFrame960(into: &micMono, noiseGateThreshold: cfg.micNoiseGate)
                     activelySpeaking = voiced
                     if voiced {
-                        // Giữ mở kênh đủ lâu (tới 2.8 giây khi kéo 200% Vang) để đuôi Hall Reverb & Echo của giọng nói ngân trọn vẹn!
-                        micHoldoverFrames = max(20, Int(22.0 + min(2.0, effEchoTail) * 58.0))
+                        // Giữ mở kênh đủ lâu (tới 5.5 giây ở chế độ Vang Hút Hang Động) để đuôi vang gầm ngân trọn vẹn!
+                        micHoldoverFrames = isCavern
+                            ? max(80, Int(95.0 + min(2.5, effEchoTail) * 72.0))
+                            : max(20, Int(22.0 + min(2.5, effEchoTail) * 58.0))
                     } else if micHoldoverFrames > 0 {
                         micHoldoverFrames -= 1
                     }
@@ -8324,7 +8332,8 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
                                 right: &micR,
                                 preset: cfg.voicePreset,
                                 pitchOffsetSemitones: cfg.pitchSemitones,
-                                echoAmount: cfg.echoAmount
+                                echoAmount: cfg.echoAmount,
+                                reverbStyle: cfg.reverbStyle
                             )
                         }
                     } else {
@@ -8332,7 +8341,7 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
                     }
                 }
 
-                // 3. Hòa Trộn (Mix) + Vang Đại Sảnh Cho Cả Nhạc & Giọng Nói + Auto-Duck Mượt
+                // 3. Hòa Trộn (Mix) + Vang Đại Sảnh / Vang Hút Cho Cả Nhạc & Giọng Nói + Auto-Duck Mượt
                 var shouldSendSilence = false
                 switch cfg.sourceMode {
                 case .musicOnly:
@@ -8344,7 +8353,8 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
                                 right: &mixR,
                                 preset: cfg.voicePreset,
                                 pitchOffsetSemitones: cfg.pitchSemitones,
-                                echoAmount: cfg.echoAmount
+                                echoAmount: cfg.echoAmount,
+                                reverbStyle: cfg.reverbStyle
                             )
                         }
                     } else {
@@ -8366,7 +8376,8 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
                                 right: &musicR,
                                 preset: .normal,
                                 pitchOffsetSemitones: 0,
-                                echoAmount: cfg.echoAmount * 0.45
+                                echoAmount: cfg.echoAmount * 0.45,
+                                reverbStyle: cfg.reverbStyle
                             )
                         }
                         let targetDuck: Float = (cfg.autoDuckMusic && activelySpeaking) ? 0.34 : 1.0
@@ -9660,11 +9671,12 @@ struct VoiceRoomTabView: View {
                     Label("Chỉnh Giọng (Voice Changer)", systemImage: "person.wave.2.fill")
                         .font(.subheadline.weight(.semibold))
                     Spacer()
-                    if musicStream.voicePreset != .normal || musicStream.pitchSemitones != 0 || musicStream.echoAmount > 0 {
+                    if musicStream.voicePreset != .normal || musicStream.pitchSemitones != 0 || musicStream.echoAmount > 0 || musicStream.reverbStyle != .studioHall {
                         Button("Về Gốc") {
                             musicStream.voicePreset = .normal
                             musicStream.pitchSemitones = 0
                             musicStream.echoAmount = 0
+                            musicStream.reverbStyle = .studioHall
                         }
                         .font(.caption2.bold())
                         .foregroundColor(.purple)
@@ -9678,6 +9690,12 @@ struct VoiceRoomTabView: View {
                             Button {
                                 withAnimation(.easeInOut(duration: 0.18)) {
                                     musicStream.voicePreset = vp
+                                    if vp == .cavernRoar {
+                                        musicStream.reverbStyle = .cavernRoar
+                                        if musicStream.echoAmount < 1.5 { musicStream.echoAmount = 1.75 }
+                                    } else if vp == .echoKaraoke {
+                                        musicStream.reverbStyle = .studioHall
+                                    }
                                 }
                             } label: {
                                 HStack(spacing: 5) {
@@ -9727,23 +9745,46 @@ struct VoiceRoomTabView: View {
                     }
                 }
 
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 7) {
                     HStack {
-                        Text("Độ vang Đại Sảnh (Hall Reverb & Echo)")
+                        Text("Kiểu Vang & Độ Vang")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
                         Spacer()
                         Text("\(Int(musicStream.echoAmount * 100))%")
                             .font(.system(size: 12, weight: .bold, design: .monospaced))
-                            .foregroundColor(.indigo)
+                            .foregroundColor(musicStream.reverbStyle == .cavernRoar ? .orange : .indigo)
                     }
-                    StudioSmoothSlider(value: $musicStream.echoAmount, range: 0.0...2.0, step: 0.05, tint: .indigo)
+
+                    HStack(spacing: 6) {
+                        ForEach(ReverbStyle.allCases) { rs in
+                            let sel = (musicStream.reverbStyle == rs)
+                            Button {
+                                musicStream.reverbStyle = rs
+                                if rs == .cavernRoar && musicStream.echoAmount < 1.2 {
+                                    musicStream.echoAmount = 1.75
+                                }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: rs.icon).font(.system(size: 10.5, weight: .bold))
+                                    Text(rs.rawValue).font(.system(size: 11, weight: .heavy, design: .rounded))
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
+                                .background(sel ? (rs == .cavernRoar ? Color.orange : Color.indigo) : Color(UIColor.secondarySystemGroupedBackground), in: Capsule())
+                                .foregroundColor(sel ? .white : .primary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    StudioSmoothSlider(value: $musicStream.echoAmount, range: 0.0...2.5, step: 0.05, tint: musicStream.reverbStyle == .cavernRoar ? .orange : .indigo)
                     HStack(spacing: 5) {
-                        ForEach([Float(0.0), Float(0.5), Float(1.0), Float(1.5), Float(2.0)], id: \.self) { ev in
+                        ForEach([Float(0.0), Float(0.6), Float(1.2), Float(1.8), Float(2.5)], id: \.self) { ev in
                             presetChip(
-                                label: ev == 0 ? "0% Khô" : (ev == 2.0 ? "200% Đại Sảnh" : "\(Int(ev * 100))%"),
-                                isSelected: abs(musicStream.echoAmount - ev) < 0.04,
-                                color: .indigo
+                                label: ev == 0 ? "0% Khô" : (ev == 2.5 ? "250% Siêu Hút" : "\(Int(ev * 100))%"),
+                                isSelected: abs(musicStream.echoAmount - ev) < 0.05,
+                                color: musicStream.reverbStyle == .cavernRoar ? .orange : .indigo
                             ) { musicStream.echoAmount = ev }
                         }
                     }
