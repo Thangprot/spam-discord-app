@@ -190,11 +190,20 @@ final class SupportIntegrityAuditor {
     private var cachedSourceSig: String?
     private var cachedCodeSeal: String?
     private var anchoredServerSec: Double = 0
-    private var anchoredUptimeSec: TimeInterval = 0
+    private var anchoredMonotonicSec: Double = 0
 
     private init() {
         _ = computeSourceSignature()
         _ = computeSupportCodeSeal()
+    }
+
+    private static func continuousClockSec() -> Double {
+        var info = mach_timebase_info_data_t(numer: 0, denom: 0)
+        mach_timebase_info(&info)
+        guard info.denom > 0 else { return ProcessInfo.processInfo.systemUptime }
+        let ticks = mach_continuous_time()
+        let nanos = (Double(ticks) * Double(info.numer)) / Double(info.denom)
+        return nanos / 1_000_000_000.0
     }
 
     func anchorServerClock(_ serverTsMs: Double?) {
@@ -202,31 +211,33 @@ final class SupportIntegrityAuditor {
         let sec = raw > 100_000_000_000 ? (raw / 1000.0) : raw
         lock.lock()
         anchoredServerSec = sec
-        anchoredUptimeSec = ProcessInfo.processInfo.systemUptime
+        anchoredMonotonicSec = Self.continuousClockSec()
         lock.unlock()
     }
 
     func trustedNowSec() -> Double {
         lock.lock()
         let srv = anchoredServerSec
-        let up = anchoredUptimeSec
+        let mono = anchoredMonotonicSec
         lock.unlock()
+        let wall = Date().timeIntervalSince1970
         if srv > 0 {
-            let delta = max(0, ProcessInfo.processInfo.systemUptime - up)
-            return srv + delta
+            let delta = max(0, Self.continuousClockSec() - mono)
+            // Luôn lấy giá trị lớn hơn giữa giờ máy và giờ Cloudflare neo theo mach_continuous_time (không bị dừng khi tắt màn hình!)
+            return max(wall, srv + delta)
         }
-        return Date().timeIntervalSince1970
+        return wall
     }
 
     func detectClockTamper() -> Bool {
+        // Chỉ phát hiện trường hợp cố tình TUA NGƯỢC đồng hồ máy về quá khứ > 10 phút so với giờ Cloudflare đã neo
         lock.lock()
         let srv = anchoredServerSec
-        let up = anchoredUptimeSec
+        let mono = anchoredMonotonicSec
         lock.unlock()
         guard srv > 0 else { return false }
-        let expected = srv + max(0, ProcessInfo.processInfo.systemUptime - up)
-        let drift = abs(Date().timeIntervalSince1970 - expected)
-        return drift > 240.0
+        let expected = srv + max(0, Self.continuousClockSec() - mono)
+        return Date().timeIntervalSince1970 < (expected - 600.0)
     }
 
     func isDebuggerAttached() -> Bool {
@@ -242,17 +253,21 @@ final class SupportIntegrityAuditor {
     }
 
     func detectSuspiciousDylibs() -> [String] {
-        // Sideload-safe: KHÔNG chặn substrate / ellekit / libhooker / livecontainer / altstore
+        // Sideload-safe: Bỏ qua toàn bộ framework hệ thống chính chủ của Apple (/System/Library/, /usr/lib/)
+        // (tránh nhầm Apple PrivateFramework như RevealCore.framework) và KHÔNG chặn substrate/ellekit/libhooker/livecontainer/altstore!
         let blacklist = [
             "frida", "fridagadget", "cycript",
             "sslkillswitch", "flexdecrypt", "bfdecrypt",
-            "snoop-it", "objection", "reveal", "proxyman", "mitmproxy"
+            "snoop-it", "objection", "revealserver", "libreveal"
         ]
         var found: [String] = []
         let count = _dyld_image_count()
         for i in 0..<count {
             if let cName = _dyld_get_image_name(i) {
                 let lower = String(cString: cName).lowercased()
+                if lower.hasPrefix("/system/library/") || lower.hasPrefix("/usr/lib/") {
+                    continue
+                }
                 for bad in blacklist where lower.contains(bad) {
                     found.append(URL(fileURLWithPath: lower).lastPathComponent)
                     break
