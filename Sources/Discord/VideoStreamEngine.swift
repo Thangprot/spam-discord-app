@@ -1034,7 +1034,7 @@ final class DiscordWebRtcClient {
 // MARK: - DISCORD GO-LIVE STREAM MEDIA SESSION (WEBRTC DTLS-SRTP + DAVE E2EE)
 // ==============================================================================
 
-final class DiscordStreamMediaSession: NSObject, URLSessionWebSocketDelegate {
+final class DiscordStreamMediaSession: NSObject {
     let rtcServerId: String
     let streamKey: String
     let userId: String
@@ -1043,8 +1043,7 @@ final class DiscordStreamMediaSession: NSObject, URLSessionWebSocketDelegate {
     let endpoint: String
     let username: String
 
-    private var wsTask: URLSessionWebSocketTask?
-    private var urlSession: URLSession?
+    private var voiceWs: DiscordVoiceWebSocket?
     private var listenTask: Task<Void, Never>?
     private var heartbeatTask: Task<Void, Never>?
     private var webrtcMonitorTask: Task<Void, Never>?
@@ -1122,53 +1121,55 @@ final class DiscordStreamMediaSession: NSObject, URLSessionWebSocketDelegate {
         webrtcClient?.close()
         webrtcClient = nil
 
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 30
-        config.timeoutIntervalForResource = 604800
-        let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
-        self.urlSession = session
+        voiceWs?.close()
+        voiceWs = nil
+        listenTask?.cancel()
 
-        let ws = session.webSocketTask(with: vUrl)
-        ws.maximumMessageSize = 32 * 1024 * 1024
-        self.wsTask = ws
-        ws.resume()
+        let wsHeaders = RemoteFeatureVault.shared.webSocketHandshakeHeaders(scope: .voice)
+        let ws = DiscordVoiceWebSocket(url: vUrl, headers: wsHeaders)
+        self.voiceWs = ws
+        ws.connect()
         log("Bắt tay Stream Gateway v8 (WebRTC): \(vUrl.absoluteString)")
 
-        listenTask = Task { [weak self] in
-            guard let self = self else { return }
-            do {
-                while !Task.isCancelled && !self.isStopped {
-                    let msg = try await ws.receive()
-                    switch msg {
-                    case .string(let text):
-                        await self.handleJSON(text)
-                    case .data(let data):
-                        await self.handleBinary(data)
-                    @unknown default:
-                        break
+        listenTask = Task { [weak self, weak ws] in
+            guard let self = self, let activeWs = ws else { return }
+            for await ev in activeWs.events {
+                if Task.isCancelled || self.isStopped || self.voiceWs !== activeWs { break }
+                switch ev {
+                case .text(let text):
+                    await self.handleJSON(text)
+                case .binary(let data):
+                    await self.handleBinary(data)
+                case .info(let msg):
+                    self.log(msg)
+                case .closed(let code, let reason):
+                    if !self.isStopped && self.voiceWs === activeWs {
+                        self.log("Stream WS đóng [Mã \(code)]: \(reason)")
                     }
-                }
-            } catch {
-                if !Task.isCancelled && !self.isStopped {
-                    self.log("Stream WS ngắt: \(error.localizedDescription)")
+                    return
+                case .failed(let errMsg):
+                    if !self.isStopped && self.voiceWs === activeWs {
+                        self.log("Stream WS ngắt: \(errMsg)")
+                    }
+                    return
                 }
             }
         }
     }
 
     private func sendJSON(_ payload: [String: Any]) async {
-        guard let ws = wsTask, !isStopped else { return }
+        guard let ws = voiceWs, !isStopped else { return }
         if let data = try? JSONSerialization.data(withJSONObject: payload),
            let str = String(data: data, encoding: .utf8) {
-            try? await ws.send(.string(str))
+            ws.sendText(str)
         }
     }
 
     private func sendBinary(op: UInt8, payload: Data) async {
-        guard let ws = wsTask, !isStopped else { return }
+        guard let ws = voiceWs, !isStopped else { return }
         var frame = Data([op])
         frame.append(payload)
-        try? await ws.send(.data(frame))
+        ws.sendBinary(frame)
     }
 
     private func handleJSON(_ text: String) async {
@@ -1555,19 +1556,13 @@ final class DiscordStreamMediaSession: NSObject, URLSessionWebSocketDelegate {
         rtc.sendOpus(mediaPayload)
     }
 
-    func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
-        let reasonStr = reason.flatMap { String(data: $0, encoding: .utf8) } ?? ""
-        log("Stream WS đóng [Mã \(closeCode.rawValue)]: \(reasonStr)")
-    }
-
     func stop() {
         isStopped = true
         isReady = false
         heartbeatTask?.cancel(); heartbeatTask = nil
         webrtcMonitorTask?.cancel(); webrtcMonitorTask = nil
         listenTask?.cancel(); listenTask = nil
-        wsTask?.cancel(with: .goingAway, reason: nil); wsTask = nil
-        urlSession?.invalidateAndCancel(); urlSession = nil
+        voiceWs?.close(); voiceWs = nil
         daveSession?.destroy(); daveSession = nil
         webrtcClient?.close(); webrtcClient = nil
     }

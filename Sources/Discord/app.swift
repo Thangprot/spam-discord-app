@@ -4787,14 +4787,324 @@ func fetchGuildIdForChannel(token: String, channelId: String, scope: FeatureScop
     return nil
 }
 
-/// Chuẩn hóa Voice Endpoint (GIỮ NGUYÊN :port như :2053, :2083, :8443 để tránh lỗi 4006)
+/// Chuẩn hóa Voice Endpoint: bỏ cổng mặc định :443 / :80 (tránh CFNetwork gửi "Host: ...:443" gây lỗi bad response trên edge Discord Media),
+/// đồng thời GIỮ NGUYÊN các cổng riêng (như :2053, :2083, :8443) để tránh lỗi 4006.
 func cleanVoiceEndpoint(_ endpoint: String) -> String {
     var ep = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
     if ep.hasPrefix("wss://") { ep = String(ep.dropFirst(6)) }
     if ep.hasPrefix("ws://") { ep = String(ep.dropFirst(5)) }
     if let slash = ep.firstIndex(of: "/") { ep = String(ep[..<slash]) }
+    if ep.hasSuffix(":443") { ep = String(ep.dropLast(4)) }
     if ep.hasSuffix(":80") { ep = String(ep.dropLast(3)) }
     return ep.trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+enum DiscordVoiceWSEvent: Sendable {
+    case text(String)
+    case binary(Data)
+    case info(String)
+    case closed(Int, String)
+    case failed(String)
+}
+
+/// WebSocket 2 lớp dành riêng cho Discord Voice/Stream Gateway v8:
+/// - Lớp 1 (Chính): Network.framework NWConnection + NWProtocolWebSocket (HTTP/1.1 thuần qua TLS, không permessage-deflate, không dính HTTP/2 ALPN, đầy đủ Origin + User-Agent).
+/// - Lớp 2 (Dự phòng tức thì): Tự chuyển sang URLSessionWebSocketTask(with: URLRequest) đầy đủ header nếu NWConnection gặp lỗi proxy/mạng trước khung đầu tiên.
+final class DiscordVoiceWebSocket: NSObject, URLSessionWebSocketDelegate, @unchecked Sendable {
+    let events: AsyncStream<DiscordVoiceWSEvent>
+    private let continuation: AsyncStream<DiscordVoiceWSEvent>.Continuation
+
+    private let url: URL
+    private let headers: [(name: String, value: String)]
+    private let queue = DispatchQueue(label: "QT.VoiceWS.NW", qos: .userInitiated)
+    private let lock = NSLock()
+
+    private var nwConn: NWConnection?
+    private var urlSession: URLSession?
+    private var urlTask: URLSessionWebSocketTask?
+    private var urlReceiveTask: Task<Void, Never>?
+
+    private var isClosed = false
+    private var receivedAnyFrame = false
+    private var didFallbackToURLSession = false
+    private var didFinishTerminal = false
+
+    init(url: URL, headers: [(name: String, value: String)]) {
+        self.url = url
+        self.headers = headers
+        var capturedCont: AsyncStream<DiscordVoiceWSEvent>.Continuation!
+        self.events = AsyncStream<DiscordVoiceWSEvent> { capturedCont = $0 }
+        self.continuation = capturedCont
+        super.init()
+    }
+
+    func connect() {
+        lock.lock()
+        let closed = isClosed
+        lock.unlock()
+        guard !closed else { return }
+        startNWConnection()
+    }
+
+    private func startNWConnection() {
+        let params: NWParameters = (url.scheme?.lowercased() == "ws") ? .tcp : .tls
+        let wsOpts = NWProtocolWebSocket.Options()
+        wsOpts.autoReplyPing = true
+        wsOpts.maximumMessageSize = 32 * 1024 * 1024
+        if !headers.isEmpty {
+            wsOpts.setAdditionalHeaders(headers)
+        }
+        params.defaultProtocolStack.applicationProtocols.insert(wsOpts, at: 0)
+
+        let conn = NWConnection(to: .url(url), using: params)
+        lock.lock()
+        guard !isClosed else { lock.unlock(); conn.cancel(); return }
+        self.nwConn = conn
+        lock.unlock()
+
+        conn.stateUpdateHandler = { [weak self, weak conn] state in
+            guard let self = self, let c = conn else { return }
+            self.lock.lock()
+            let active = !self.isClosed && (self.nwConn === c)
+            self.lock.unlock()
+            guard active else { return }
+
+            switch state {
+            case .ready:
+                self.receiveNextNWMessage(conn: c)
+            case .waiting(let err):
+                self.handleNWFailure(conn: c, reason: "NW waiting: \(err.localizedDescription)")
+            case .failed(let err):
+                self.handleNWFailure(conn: c, reason: "NW failed: \(err.localizedDescription)")
+            default:
+                break
+            }
+        }
+        conn.start(queue: queue)
+    }
+
+    private func handleNWFailure(conn: NWConnection, reason: String) {
+        lock.lock()
+        guard !isClosed, nwConn === conn else { lock.unlock(); return }
+        let shouldFallback = !receivedAnyFrame && !didFallbackToURLSession
+        if shouldFallback {
+            didFallbackToURLSession = true
+        }
+        nwConn = nil
+        let emitError = !shouldFallback && !didFinishTerminal
+        if emitError { didFinishTerminal = true }
+        lock.unlock()
+
+        conn.stateUpdateHandler = nil
+        conn.cancel()
+
+        if shouldFallback {
+            continuation.yield(.info("🔄 Chuyển dự phòng URLSession WebSocket (\(reason))..."))
+            startURLSessionFallback()
+        } else if emitError {
+            continuation.yield(.failed(reason))
+            continuation.finish()
+        }
+    }
+
+    private func receiveNextNWMessage(conn: NWConnection) {
+        conn.receiveMessage { [weak self, weak conn] content, context, _, error in
+            guard let self = self, let c = conn else { return }
+            self.lock.lock()
+            let active = !self.isClosed && (self.nwConn === c)
+            self.lock.unlock()
+            guard active else { return }
+
+            if let err = error {
+                self.handleNWFailure(conn: c, reason: err.localizedDescription)
+                return
+            }
+
+            if let ctx = context,
+               let meta = ctx.protocolMetadata(definition: NWProtocolWebSocket.definition) as? NWProtocolWebSocket.Metadata {
+                switch meta.opcode {
+                case .text:
+                    self.markFrameReceived()
+                    if let data = content, let text = String(data: data, encoding: .utf8) {
+                        self.continuation.yield(.text(text))
+                    }
+                case .binary:
+                    self.markFrameReceived()
+                    if let data = content {
+                        self.continuation.yield(.binary(data))
+                    }
+                case .close:
+                    var codeInt = 1000
+                    switch meta.closeCode {
+                    case .protocolCode(let p): codeInt = Int(p.rawValue)
+                    case .applicationCode(let a): codeInt = Int(a)
+                    case .privateCode(let p): codeInt = Int(p)
+                    @unknown default: codeInt = 1000
+                    }
+                    let reasonStr = content.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                    self.lock.lock()
+                    let shouldEmit = !self.isClosed && !self.didFinishTerminal
+                    self.didFinishTerminal = true
+                    self.nwConn = nil
+                    self.lock.unlock()
+                    c.stateUpdateHandler = nil
+                    c.cancel()
+                    if shouldEmit {
+                        self.continuation.yield(.closed(codeInt, reasonStr))
+                        self.continuation.finish()
+                    }
+                    return
+                default:
+                    break
+                }
+            } else if let data = content, !data.isEmpty {
+                self.markFrameReceived()
+                if let text = String(data: data, encoding: .utf8) {
+                    self.continuation.yield(.text(text))
+                }
+            }
+
+            self.lock.lock()
+            let keepGoing = !self.isClosed && (self.nwConn === c)
+            self.lock.unlock()
+            if keepGoing {
+                self.receiveNextNWMessage(conn: c)
+            }
+        }
+    }
+
+    private func startURLSessionFallback() {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 20
+        cfg.timeoutIntervalForResource = 604800
+        cfg.httpShouldUsePipelining = false
+        let sess = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 20
+        for (k, v) in headers {
+            req.setValue(v, forHTTPHeaderField: k)
+        }
+        let task = sess.webSocketTask(with: req)
+        task.maximumMessageSize = 32 * 1024 * 1024
+
+        lock.lock()
+        guard !isClosed else { lock.unlock(); sess.invalidateAndCancel(); return }
+        self.urlSession = sess
+        self.urlTask = task
+        lock.unlock()
+
+        task.resume()
+        let rTask = Task { [weak self, weak task] in
+            guard let self = self, let t = task else { return }
+            do {
+                while !Task.isCancelled {
+                    let msg = try await t.receive()
+                    self.markFrameReceived()
+                    switch msg {
+                    case .string(let s):
+                        self.continuation.yield(.text(s))
+                    case .data(let d):
+                        self.continuation.yield(.binary(d))
+                    @unknown default:
+                        break
+                    }
+                }
+            } catch {
+                self.lock.lock()
+                let shouldEmit = !self.isClosed && (self.urlTask === t) && !self.didFinishTerminal
+                if shouldEmit { self.didFinishTerminal = true }
+                self.lock.unlock()
+                if shouldEmit {
+                    let httpCode = (t.response as? HTTPURLResponse)?.statusCode
+                    let detail = httpCode != nil ? "HTTP \(httpCode!): \(error.localizedDescription)" : error.localizedDescription
+                    self.continuation.yield(.failed(detail))
+                    self.continuation.finish()
+                }
+            }
+        }
+        lock.lock()
+        self.urlReceiveTask = rTask
+        lock.unlock()
+    }
+
+    private func markFrameReceived() {
+        lock.lock()
+        receivedAnyFrame = true
+        lock.unlock()
+    }
+
+    func sendText(_ text: String) {
+        guard let data = text.data(using: .utf8) else { return }
+        lock.lock()
+        let closed = isClosed
+        let conn = nwConn
+        let task = urlTask
+        lock.unlock()
+        guard !closed else { return }
+
+        if let conn = conn {
+            let meta = NWProtocolWebSocket.Metadata(opcode: .text)
+            let ctx = NWConnection.ContentContext(identifier: "wsText", metadata: [meta])
+            conn.send(content: data, contentContext: ctx, isComplete: true, completion: .contentProcessed { _ in })
+        } else if let task = task {
+            Task { try? await task.send(.string(text)) }
+        }
+    }
+
+    func sendBinary(_ data: Data) {
+        lock.lock()
+        let closed = isClosed
+        let conn = nwConn
+        let task = urlTask
+        lock.unlock()
+        guard !closed else { return }
+
+        if let conn = conn {
+            let meta = NWProtocolWebSocket.Metadata(opcode: .binary)
+            let ctx = NWConnection.ContentContext(identifier: "wsBinary", metadata: [meta])
+            conn.send(content: data, contentContext: ctx, isComplete: true, completion: .contentProcessed { _ in })
+        } else if let task = task {
+            Task { try? await task.send(.data(data)) }
+        }
+    }
+
+    func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+        let reasonStr = reason.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        lock.lock()
+        let shouldEmit = !isClosed && (urlTask === webSocketTask) && !didFinishTerminal
+        if shouldEmit { didFinishTerminal = true }
+        lock.unlock()
+        if shouldEmit {
+            continuation.yield(.closed(closeCode.rawValue, reasonStr))
+            continuation.finish()
+        }
+    }
+
+    func close() {
+        lock.lock()
+        let wasClosed = isClosed
+        isClosed = true
+        didFinishTerminal = true
+        let conn = nwConn; nwConn = nil
+        let task = urlTask; urlTask = nil
+        let sess = urlSession; urlSession = nil
+        let rTask = urlReceiveTask; urlReceiveTask = nil
+        lock.unlock()
+
+        if !wasClosed {
+            continuation.finish()
+        }
+        conn?.stateUpdateHandler = nil
+        conn?.cancel()
+        rTask?.cancel()
+        task?.cancel(with: .goingAway, reason: nil)
+        sess?.invalidateAndCancel()
+    }
+
+    deinit {
+        close()
+    }
 }
 
 /// Trích xuất User ID snowflake trực tiếp từ Token Discord (phần Base64 đầu tiên)
@@ -5578,14 +5888,14 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
     private var customGameActivity: [String: Any]? = nil
 
     private var wsTask: URLSessionWebSocketTask?
-    private var voiceWsTask: URLSessionWebSocketTask?
+    private var voiceWs: DiscordVoiceWebSocket?
     private var gatewaySession: URLSession?
-    private var voiceGatewaySession: URLSession?
     private var heartbeatTask: Task<Void, Never>?
     private var voiceHeartbeatTask: Task<Void, Never>?
     private var udpKeepAliveTask: Task<Void, Never>?
     private var listenTask: Task<Void, Never>?
     private var voiceListenTask: Task<Void, Never>?
+    private var voiceEndpointRetryCount = 0
 
     private var currentGuildId: String?
     private var currentChannelId: String?
@@ -5721,21 +6031,57 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
         }
     }
 
-    private func scheduleVoiceChannelRejoin(delaySec: Double = 2.2) {
+    private func sendVoiceLeaveOnly() {
+        guard let ws = wsTask, let gid = currentGuildId else { return }
+        let payload: [String: Any] = [
+            "op": 4,
+            "d": [
+                "guild_id": gid,
+                "channel_id": NSNull(),
+                "self_mute": false,
+                "self_deaf": false,
+                "self_video": false
+            ]
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: payload),
+           let str = String(data: data, encoding: .utf8) {
+            Task { try? await ws.send(.string(str)) }
+        }
+    }
+
+    private func scheduleVoiceChannelRejoin(delaySec: Double = 1.2, forceFreshVoiceServer: Bool = false) {
         guard !isManuallyStopped else { return }
         voiceReconnectTask?.cancel()
         voiceReconnectTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(max(1.0, delaySec) * 1_000_000_000))
+            try? await Task.sleep(nanoseconds: UInt64(max(0.4, delaySec) * 1_000_000_000))
             guard let self = self, !Task.isCancelled, !self.isManuallyStopped else { return }
             if !RemoteFeatureVault.shared.hasValidPermit(for: self.scope) {
                 _ = await LicenseManager.shared.authorizeFeature(self.scope)
             }
             guard !self.isManuallyStopped else { return }
+            self.activeVoiceToken = nil
+            self.activeVoiceSessionId = nil
+            self.hasSentVoiceIdentify = false
+            self.hasSentSelectProtocol = false
+
+            // Nếu đã có endpoint/token hợp lệ và chưa thử lại -> kết nối thẳng Voice Gateway luôn (không chờ!)
+            if !forceFreshVoiceServer && self.voiceEndpointRetryCount < 1,
+               let ep = self.voiceEndpoint, !ep.isEmpty,
+               let vtok = self.voiceToken, !vtok.isEmpty,
+               let sid = self.voiceSessionId, !sid.isEmpty {
+                self.voiceEndpointRetryCount += 1
+                self.tryConnectVoiceGateway()
+                return
+            }
+
             if self.wsTask != nil && self.isConnected {
-                self.activeVoiceToken = nil
-                self.activeVoiceSessionId = nil
-                self.hasSentVoiceIdentify = false
-                self.hasSentSelectProtocol = false
+                // Bắt buộc rời kênh (channel_id: null) 350ms rồi vào lại để Discord cấp VOICE_SERVER_UPDATE mới!
+                self.voiceEndpointRetryCount = 0
+                self.voiceToken = nil
+                self.voiceEndpoint = nil
+                self.sendVoiceLeaveOnly()
+                try? await Task.sleep(nanoseconds: 350_000_000)
+                guard !Task.isCancelled, !self.isManuallyStopped else { return }
                 self.sendVoiceStateUpdate()
             } else {
                 self.scheduleMainGatewayReconnect(delaySec: 1.2)
@@ -5763,7 +6109,12 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
         let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
         self.gatewaySession = session
 
-        let ws = session.webSocketTask(with: url)
+        var gwReq = URLRequest(url: url)
+        gwReq.timeoutInterval = 30
+        for (k, v) in RemoteFeatureVault.shared.webSocketHandshakeHeaders(scope: scope) {
+            gwReq.setValue(v, forHTTPHeaderField: k)
+        }
+        let ws = session.webSocketTask(with: gwReq)
         // Cố định buffer để tránh lỗi "Message too long" khi tài khoản có nhiều server
         ws.maximumMessageSize = 64 * 1024 * 1024
         self.wsTask = ws
@@ -6057,7 +6408,8 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
             return
         }
 
-        voiceWsTask?.cancel(with: .goingAway, reason: nil)
+        voiceWs?.close()
+        voiceWs = nil
         voiceListenTask?.cancel()
         voiceHeartbeatTask?.cancel()
         udpKeepAliveTask?.cancel()
@@ -6065,58 +6417,60 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
         webrtcMonitorTask = nil
         webrtcClient?.close()
         webrtcClient = nil
-        voiceGatewaySession?.invalidateAndCancel()
 
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 30
-        config.timeoutIntervalForResource = 604800 // Không tự cắt Voice WebSocket sau 30 giây
-        let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
-        self.voiceGatewaySession = session
-
-        let vWs = session.webSocketTask(with: vUrl)
-        vWs.maximumMessageSize = 32 * 1024 * 1024
-        self.voiceWsTask = vWs
-        vWs.resume()
+        let wsHeaders = RemoteFeatureVault.shared.webSocketHandshakeHeaders(scope: scope)
+        let vWs = DiscordVoiceWebSocket(url: vUrl, headers: wsHeaders)
+        self.voiceWs = vWs
+        vWs.connect()
         log("Đang bắt tay Voice Gateway v8 (DAVE E2EE): \(vUrl.absoluteString)...")
 
-        voiceListenTask = Task { [weak self] in
-            guard let self = self else { return }
-            do {
-                while !Task.isCancelled {
-                    let msg = try await vWs.receive()
-                    switch msg {
-                    case .string(let s):
-                        await self.handleVoiceMessage(s, guildId: gid, sessionId: sid, voiceToken: vtok)
-                    case .data(let d):
-                        await self.handleVoiceBinaryMessage(d)
-                    @unknown default:
-                        break
+        voiceListenTask = Task { [weak self, weak vWs] in
+            guard let self = self, let activeWs = vWs else { return }
+            for await ev in activeWs.events {
+                if Task.isCancelled || self.isManuallyStopped || self.voiceWs !== activeWs { break }
+                switch ev {
+                case .text(let s):
+                    self.voiceEndpointRetryCount = 0
+                    await self.handleVoiceMessage(s, guildId: gid, sessionId: sid, voiceToken: vtok)
+                case .binary(let d):
+                    await self.handleVoiceBinaryMessage(d)
+                case .info(let msg):
+                    self.log(msg)
+                case .closed(let code, let reason):
+                    if !self.isManuallyStopped && self.voiceWs === activeWs {
+                        self.isVoiceConnecting = false
+                        DispatchQueue.main.async { self.isVoiceUDPReady = false }
+                        self.log("Voice WebSocket đóng [Mã \(code)]: \(reason) — đang tự nối lại...")
+                        let needFresh = (code == 4006 || code == 4009 || code == 4014 || code == 4015)
+                        self.scheduleVoiceChannelRejoin(delaySec: 1.0, forceFreshVoiceServer: needFresh)
                     }
-                }
-            } catch {
-                if !Task.isCancelled && !self.isManuallyStopped && self.voiceWsTask === vWs {
-                    self.isVoiceConnecting = false
-                    DispatchQueue.main.async { self.isVoiceUDPReady = false }
-                    self.log("Voice Gateway WS ngắt (\(error.localizedDescription)) — đang tự vào lại phòng...")
-                    self.scheduleVoiceChannelRejoin(delaySec: 2.2)
+                    return
+                case .failed(let errMsg):
+                    if !self.isManuallyStopped && self.voiceWs === activeWs {
+                        self.isVoiceConnecting = false
+                        DispatchQueue.main.async { self.isVoiceUDPReady = false }
+                        self.log("Voice Gateway WS ngắt (\(errMsg)) — đang tự vào lại phòng...")
+                        self.scheduleVoiceChannelRejoin(delaySec: 1.0, forceFreshVoiceServer: true)
+                    }
+                    return
                 }
             }
         }
     }
 
     private func sendVoiceJSON(_ payload: [String: Any]) async {
-        guard let ws = voiceWsTask else { return }
+        guard let ws = voiceWs else { return }
         if let data = try? JSONSerialization.data(withJSONObject: payload),
            let str = String(data: data, encoding: .utf8) {
-            try? await ws.send(.string(str))
+            ws.sendText(str)
         }
     }
 
     private func sendVoiceBinary(op: UInt8, payload: Data) async {
-        guard let ws = voiceWsTask else { return }
+        guard let ws = voiceWs else { return }
         var frame = Data([op])
         frame.append(payload)
-        try? await ws.send(.data(frame))
+        ws.sendBinary(frame)
     }
 
     private func handleVoiceMessage(_ text: String, guildId: String, sessionId: String, voiceToken: String) async {
@@ -6556,7 +6910,7 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
         voiceHeartbeatTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: UInt64(intervalSec * 1_000_000_000))
-                guard let self = self, self.voiceWsTask != nil else { break }
+                guard let self = self, self.voiceWs != nil else { break }
                 let nowMs = Int(Date().timeIntervalSince1970 * 1000)
                 await self.sendVoiceJSON([
                     "op": 3,
@@ -6869,7 +7223,7 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
     }
 
     private func sendSpeaking(_ speaking: Bool) {
-        guard let ws = voiceWsTask, ssrc != 0 else { return }
+        guard let ws = voiceWs, ssrc != 0 else { return }
         let payload: [String: Any] = [
             "op": 5,
             "d": [
@@ -6880,7 +7234,7 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
         ]
         if let data = try? JSONSerialization.data(withJSONObject: payload),
            let str = String(data: data, encoding: .utf8) {
-            Task { try? await ws.send(.string(str)) }
+            ws.sendText(str)
         }
     }
 
@@ -7048,8 +7402,8 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
         webrtcMonitorTask?.cancel(); webrtcMonitorTask = nil
         webrtcClient?.close(); webrtcClient = nil
         voiceListenTask?.cancel(); voiceListenTask = nil
-        voiceWsTask?.cancel(with: .goingAway, reason: nil); voiceWsTask = nil
-        voiceGatewaySession?.invalidateAndCancel(); voiceGatewaySession = nil
+        voiceWs?.close(); voiceWs = nil
+        voiceEndpointRetryCount = 0
         daveSession?.destroy(); daveSession = nil
         pendingExternalSenderData = nil
         useXChaCha20Mode = false

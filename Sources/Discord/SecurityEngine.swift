@@ -676,6 +676,18 @@ final class RemoteFeatureVault {
         return URL(string: "\(scheme)\(cleanHost)\(query)")
     }
 
+    func webSocketHandshakeHeaders(scope: FeatureScope) -> [(name: String, value: String)] {
+        guard let cfg = validConfig(for: scope), let h = cfg.headers else { return [] }
+        var out: [(name: String, value: String)] = []
+        if let k = h.origin, let v = cfg.origin, !v.isEmpty {
+            out.append((k, v))
+        }
+        if let k = h.user_agent, let v = (cfg.user_agent_mobile ?? cfg.user_agent_desktop), !v.isEmpty {
+            out.append((k, v))
+        }
+        return out
+    }
+
     func gatewayIdentifyProperties(scope: FeatureScope) -> [String: String] {
         guard let v = voiceConfig(scope: scope),
               let os = v.gw_os, let br = v.gw_browser, let dev = v.gw_device else { return [:] }
