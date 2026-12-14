@@ -165,10 +165,16 @@ struct RemoteSupportConfigDTO: Codable {
 struct RemoteOtaNativeLinksDTO: Codable, Equatable {
     let ota_itms_url: String?
     let trollstore_url: String?
-    let sidestore_url: String?
-    let altstore_url: String?
-    let feather_url: String?
-    let direct_ipa_url: String?
+}
+
+struct RemoteOtaIpaCompatDTO: Codable, Equatable {
+    let ipa_bundle_id: String?
+    let ipa_team_id: String?
+    let ipa_profile_type: String?
+    let ipa_is_signed: Bool?
+    let can_overwrite_in_place: Bool?
+    let recommended_method: String?
+    let conflict_reason: String?
 }
 
 struct RemoteOtaManifestDTO: Codable, Equatable {
@@ -187,6 +193,7 @@ struct RemoteOtaManifestDTO: Codable, Equatable {
     let check_route: String?
     let apply_route: String?
     let native_links: RemoteOtaNativeLinksDTO?
+    let ipa_compat: RemoteOtaIpaCompatDTO?
 }
 
 struct RemoteOtaCheckResponseDTO: Codable {

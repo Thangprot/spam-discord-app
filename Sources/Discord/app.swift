@@ -530,7 +530,8 @@ final class ConfigAPIClient {
             bodyDict: [
                 "license_key": key,
                 "machine_id": MachineID.get(),
-                "integrity": report.payload
+                "integrity": report.payload,
+                "install_info": InstalledAppSignatureInfo.current().payload
             ]
         )
     }
@@ -3466,7 +3467,8 @@ final class LicenseAPIClient {
             bodyDict: [
                 "license_key": key,
                 "machine_id": machineID(),
-                "integrity": report.payload
+                "integrity": report.payload,
+                "install_info": InstalledAppSignatureInfo.current().payload
             ]
         )
     }
@@ -3478,7 +3480,8 @@ final class LicenseAPIClient {
             bodyDict: [
                 "license_key": key,
                 "machine_id": machineID(),
-                "integrity": report.payload
+                "integrity": report.payload,
+                "install_info": InstalledAppSignatureInfo.current().payload
             ]
         )
     }
@@ -4108,12 +4111,88 @@ final class LicenseManager: ObservableObject {
 // MARK: - LIVE OTA & IN-APP HOTFIX ENGINE (CẬP NHẬT TRỰC TIẾP KHÔNG CẦN XÓA APP)
 // ==============================================================================
 
+struct InstalledAppSignatureInfo {
+    let bundleId: String
+    let displayName: String
+    let shortVersion: String
+    let buildVersion: String
+    let teamId: String
+    let signType: String // "enterprise" | "adhoc" | "development" | "trollstore" | "signed"
+
+    var payload: [String: Any] {
+        [
+            "bundle_id": bundleId,
+            "display_name": displayName,
+            "short_version": shortVersion,
+            "build_version": buildVersion,
+            "team_id": teamId,
+            "sign_type": signType
+        ]
+    }
+
+    static func current() -> InstalledAppSignatureInfo {
+        let info = Bundle.main.infoDictionary ?? [:]
+        let bid = Bundle.main.bundleIdentifier ?? (info["CFBundleIdentifier"] as? String) ?? ""
+        let disp = (info["CFBundleDisplayName"] as? String) ?? (info["CFBundleName"] as? String) ?? ""
+        let sver = (info["CFBundleShortVersionString"] as? String) ?? "1.0"
+        let bver = (info["CFBundleVersion"] as? String) ?? "1"
+
+        var teamId = ""
+        var signType = "trollstore"
+
+        if let provURL = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision"),
+           let data = try? Data(contentsOf: provURL),
+           let raw = String(data: data, encoding: .isoLatin1),
+           let startRange = raw.range(of: "<plist"),
+           let endRange = raw.range(of: "</plist>"),
+           startRange.lowerBound < endRange.upperBound {
+            let xmlSlice = String(raw[startRange.lowerBound..<endRange.upperBound])
+            if let xmlData = xmlSlice.data(using: .utf8),
+               let plist = try? PropertyListSerialization.propertyList(from: xmlData, options: [], format: nil) as? [String: Any] {
+                if let teams = plist["TeamIdentifier"] as? [String], let first = teams.first {
+                    teamId = first.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                let ent = plist["Entitlements"] as? [String: Any] ?? [:]
+                let provisionsAll = (plist["ProvisionsAllDevices"] as? Bool) == true
+                let getTaskAllow = (ent["get-task-allow"] as? Bool) == true
+                let hasDevices = (plist["ProvisionedDevices"] as? [String]) != nil
+                if provisionsAll {
+                    signType = "enterprise"
+                } else if getTaskAllow {
+                    signType = "development"
+                } else if hasDevices {
+                    signType = "adhoc"
+                } else {
+                    signType = "signed"
+                }
+            } else {
+                signType = "signed"
+            }
+        }
+
+        return InstalledAppSignatureInfo(
+            bundleId: bid,
+            displayName: disp,
+            shortVersion: sver,
+            buildVersion: bver,
+            teamId: teamId,
+            signType: signType
+        )
+    }
+}
+
 @MainActor
 final class LiveUpdateManager: ObservableObject {
     static let shared = LiveUpdateManager()
 
-    static let builtInCoreBuild: Int = 200
-    static let builtInCoreVersion: String = "v2.0"
+    static var builtInCoreBuild: Int {
+        if let raw = Bundle.main.infoDictionary?["CFBundleVersion"] as? String,
+           let parsed = Int(raw), parsed >= 200 {
+            return parsed
+        }
+        return 200
+    }
+    static let builtInCoreVersion: String = "v2.1"
 
     private let patchRevKey = "QT_OTA_InstalledPatchRev"
     private let verLabelKey = "QT_OTA_InstalledVersionLabel"
@@ -4147,7 +4226,10 @@ final class LiveUpdateManager: ObservableObject {
     }
 
     var hasNativeCoreUpdate: Bool {
-        guard let m = latestManifest, m.enabled != false, m.native_links != nil else { return false }
+        guard let m = latestManifest, m.enabled != false else { return false }
+        let hasDirectLink = !(m.native_links?.ota_itms_url?.isEmpty ?? true)
+            || !(m.native_links?.trollstore_url?.isEmpty ?? true)
+        guard hasDirectLink || m.ipa_compat != nil else { return false }
         return (m.native_build_number ?? Self.builtInCoreBuild) > Self.builtInCoreBuild
     }
 
@@ -4235,7 +4317,8 @@ final class LiveUpdateManager: ObservableObject {
                     "machine_id": MachineID.get(),
                     "current_patch_revision": installedPatchRevision,
                     "current_core_build": Self.builtInCoreBuild,
-                    "integrity": AppIntegrityAuditor.shared.collectReport().payload
+                    "integrity": AppIntegrityAuditor.shared.collectReport().payload,
+                    "install_info": InstalledAppSignatureInfo.current().payload
                 ]
                 var resp: RemoteOtaCheckResponseDTO = try await SecureAPIClient.shared.sendEncryptedRequest(
                     endpoint: route,
@@ -4294,7 +4377,8 @@ final class LiveUpdateManager: ObservableObject {
                 "machine_id": MachineID.get(),
                 "current_patch_revision": installedPatchRevision,
                 "current_core_build": Self.builtInCoreBuild,
-                "integrity": AppIntegrityAuditor.shared.collectReport().payload
+                "integrity": AppIntegrityAuditor.shared.collectReport().payload,
+                "install_info": InstalledAppSignatureInfo.current().payload
             ]
             updateProgress = 0.38
             var resp: RemoteOtaApplyResponseDTO = try await SecureAPIClient.shared.sendEncryptedRequest(
@@ -4363,10 +4447,16 @@ final class LiveUpdateManager: ObservableObject {
         }
     }
 
+    /// CHỈ cho phép cài đè trực tiếp (itms-services:// hoặc apple-magnifier://) — TUYỆT ĐỐI KHÔNG mở link tải file .IPA về Safari/máy!
     func openInPlaceInstallURL(_ rawUrl: String?) {
         guard let s = rawUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
               !s.isEmpty,
-              let url = URL(string: s) else { return }
+              let url = URL(string: s),
+              let scheme = url.scheme?.lowercased(),
+              (scheme == "itms-services" || scheme == "apple-magnifier") else {
+            errorMessage = "Hệ thống chỉ hỗ trợ cài đè trực tiếp, không cho phép tải file .IPA về máy."
+            return
+        }
         UIApplication.shared.open(url, options: [:], completionHandler: nil)
     }
 }
@@ -4465,7 +4555,8 @@ final class RemoteUIBundleVault: ObservableObject {
             let payload: [String: Any] = [
                 "license_key": key,
                 "machine_id": MachineID.get(),
-                "integrity": AppIntegrityAuditor.shared.collectReport().payload
+                "integrity": AppIntegrityAuditor.shared.collectReport().payload,
+                "install_info": InstalledAppSignatureInfo.current().payload
             ]
             var resp: RemoteUIBundleResponseDTO = try await SecureAPIClient.shared.sendEncryptedRequest(
                 endpoint: endpoint,

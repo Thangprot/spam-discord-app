@@ -2701,20 +2701,21 @@ function renderAdminDashboardPage(csrfToken) {
 
     <div class="card">
       <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:6px;">
-        <h2>📦 Nhập File .IPA Cho Toàn Bộ Người Dùng Cập Nhật (Cài Đè Không Xóa App)</h2>
+        <h2>📦 Nhập File .IPA Cho Toàn Bộ Người Dùng Cập Nhật (Chỉ Cài Đè Trực Tiếp — Chặn Tải IPA)</h2>
         <span class="badge b-ok" id="otaStorageModeBadge">Cloudflare Storage</span>
       </div>
-      <p class="desc">Chọn trực tiếp file <code>.ipa</code> mới từ máy tính / điện thoại để tải lên Cloudflare. Sau khi phát hành, <b>toàn bộ người dùng</b> sẽ nhận thông báo cập nhật và cài đè trực tiếp (iOS OTA / TrollStore / SideStore / AltStore / Feather / ESign) mà <b>giữ nguyên 100% Key &amp; Token</b>!</p>
+      <p class="desc">Chọn file <code>.ipa</code> <b>đã ký cùng chứng chỉ P12/Enterprise (cùng Team ID &amp; Bundle ID)</b> với bản cài ban đầu. Toàn bộ người dùng chỉ được bấm <b>Cài Đè Trực Tiếp</b> (khóa hoàn toàn nút tải file <code>.ipa</code> về máy &amp; chặn Safari/trình duyệt tải lén). Hệ thống tự đọc <code>Info.plist</code> &amp; <code>embedded.mobileprovision</code> để khớp 100% <code>manifest.plist</code>, chống lỗi <i>"có cùng ID gói / đã được cài đặt"</i>!</p>
 
       <div id="otaUploadedIpaBox" style="margin-bottom:12px;"></div>
 
       <div style="padding:14px;border-radius:14px;background:rgba(14,165,233,0.08);border:1.5px dashed rgba(56,189,248,0.45);margin-bottom:12px;">
-        <label style="color:#38bdf8;margin-bottom:8px;">📂 CHỌN FILE .IPA TỪ MÁY ĐỂ PHÁT HÀNH CHO ALL NGƯỜI DÙNG</label>
-        <input type="file" id="otaIpaFileInput" accept=".ipa,application/octet-stream" style="margin-bottom:10px;padding:10px;background:rgba(2,6,23,0.6);border-radius:10px;border:1px solid var(--border);width:100%;color:#e2e8f0;">
+        <label style="color:#38bdf8;margin-bottom:8px;">📂 CHỌN FILE .IPA TỪ MÁY ĐỂ PHÁT HÀNH CÀI ĐÈ CHO ALL NGƯỜI DÙNG</label>
+        <input type="file" id="otaIpaFileInput" accept=".ipa,application/octet-stream" onchange="previewSelectedAdminIpa()" style="margin-bottom:10px;padding:10px;background:rgba(2,6,23,0.6);border-radius:10px;border:1px solid var(--border);width:100%;color:#e2e8f0;">
+        <div id="otaSelectedIpaInspectBox" style="display:none;margin-bottom:10px;"></div>
         <div class="toggle-row" style="margin-bottom:10px;padding:8px 10px;">
           <div>
             <div style="font-size:12.5px;font-weight:700;color:#34d399;">🚀 Tự động tăng mã Build &amp; Phát hành ngay cho tất cả người dùng sau khi upload xong</div>
-            <div style="font-size:11px;color:var(--muted);">Tự động tăng Core Build +1 và Revision +1 để toàn bộ máy hiện thông báo có bản cập nhật mới ngay lập tức.</div>
+            <div style="font-size:11px;color:var(--muted);">Tự động khớp Bundle ID, tên app &amp; phiên bản từ file .IPA vào manifest.plist để cài đè 1 chạm không mất Key &amp; Token.</div>
           </div>
           <input type="checkbox" id="otaAutoPublishUpload" checked>
         </div>
@@ -3301,21 +3302,269 @@ function renderAdminDashboardPage(csrfToken) {
     }
   }
 
+  function renderIpaSignSummaryHtml(info) {
+    if (!info) return '';
+    const bid = info.ipa_bundle_id || '';
+    const disp = info.ipa_display_name || '';
+    const sver = info.ipa_short_version || '';
+    const bver = info.ipa_build_version || '';
+    const team = info.ipa_team_id || '';
+    const ptype = info.ipa_profile_type || '';
+    const signed = info.ipa_is_signed;
+    let badge = '';
+    if (signed === false || ptype === 'unsigned') {
+      badge = '<div style="margin-top:6px;padding:8px 10px;border-radius:8px;background:rgba(239,68,68,0.16);border:1px solid rgba(248,113,113,0.5);font-size:11.5px;color:#fecaca;">'
+        + '⚠️ <b>FILE .IPA NÀY CHƯA ĐƯỢC KÝ CHỨNG CHỈ (Unsigned)!</b><br>'
+        + 'iOS OTA (<code>itms-services://</code>) <b>KHÔNG THỂ</b> cài đè file chưa ký (sẽ báo lỗi <i>"có cùng ID gói / không thể cài đặt"</i>). '
+        + 'Hãy ký file <code>.ipa</code> bằng <b>CÙNG chứng chỉ P12/Enterprise</b> với bản cài ban đầu (trùng Team ID &amp; Bundle ID) rồi tải lên lại! (Chỉ máy cài bằng TrollStore mới cài đè được file chưa ký.)</div>';
+    } else if (ptype === 'enterprise') {
+      badge = '<div style="margin-top:6px;font-size:11.5px;color:#34d399;">🟢 <b>Đã ký Enterprise OTA</b>'
+        + (team ? ' • Team ID: <code>' + escHtml(team) + '</code>' : '')
+        + (bid ? ' • Bundle ID: <code>' + escHtml(bid) + '</code>' : '')
+        + (disp ? ' • Tên App: <b>' + escHtml(disp) + '</b>' : '')
+        + (sver ? ' • v' + escHtml(sver) + (bver ? ' (' + escHtml(bver) + ')' : '') : '')
+        + '</div>';
+    } else if (signed === true) {
+      const lbl = ptype === 'adhoc' ? 'Ad-Hoc (theo UDID)' : (ptype === 'development' ? 'Development (cá nhân)' : 'Đã ký');
+      badge = '<div style="margin-top:6px;font-size:11.5px;color:#fbbf24;">🟡 <b>Chứng chỉ ' + lbl + '</b>'
+        + (team ? ' • Team ID: <code>' + escHtml(team) + '</code>' : '')
+        + (bid ? ' • Bundle ID: <code>' + escHtml(bid) + '</code>' : '')
+        + (disp ? ' • Tên App: <b>' + escHtml(disp) + '</b>' : '')
+        + (sver ? ' • v' + escHtml(sver) + (bver ? ' (' + escHtml(bver) + ')' : '') : '')
+        + (ptype === 'development' ? ' — Lưu ý: iOS OTA chỉ cài đè được khi bản cũ trên máy dùng CÙNG chứng chỉ/Team ID!' : '')
+        + '</div>';
+    }
+    return badge;
+  }
+
   function renderUploadedIpaBox(meta) {
     const box = document.getElementById('otaUploadedIpaBox');
     if (!box) return;
     if (!meta || !meta.upload_id) {
-      box.innerHTML = '<div style="padding:10px 12px;border-radius:10px;background:rgba(15,23,42,0.5);border:1px solid var(--border);font-size:12px;color:var(--muted);">ℹ️ Chưa có file <code>.ipa</code> nào được tải trực tiếp lên Cloudflare. Hãy chọn file <code>Discord.ipa</code> ở khung bên dưới để phát hành cho toàn bộ người dùng.</div>';
+      box.innerHTML = '<div style="padding:10px 12px;border-radius:10px;background:rgba(15,23,42,0.5);border:1px solid var(--border);font-size:12px;color:var(--muted);">ℹ️ Chưa có file <code>.ipa</code> nào được tải trực tiếp lên Cloudflare. Hãy chọn file <code>Discord.ipa</code> đã ký chứng chỉ ở khung bên dưới để phát hành cài đè cho toàn bộ người dùng.</div>';
       return;
     }
     const mb = (Number(meta.total_size || 0) / 1048576).toFixed(2);
     const dt = meta.uploaded_at ? new Date(meta.uploaded_at).toLocaleString('vi-VN') : '';
-    box.innerHTML = '<div style="padding:12px;border-radius:12px;background:rgba(16,185,129,0.12);border:1px solid rgba(52,211,153,0.45);display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;">'
-      + '<div>'
-      + '<div style="font-size:13.5px;font-weight:800;color:#34d399;">✅ Đang Lưu File .IPA Trên Cloudflare Cho All Users</div>'
+    const isUnsigned = meta.ipa_is_signed === false || meta.ipa_profile_type === 'unsigned';
+    box.innerHTML = '<div style="padding:12px;border-radius:12px;background:' + (isUnsigned ? 'rgba(239,68,68,0.10)' : 'rgba(16,185,129,0.12)') + ';border:1px solid ' + (isUnsigned ? 'rgba(248,113,113,0.45)' : 'rgba(52,211,153,0.45)') + ';display:flex;align-items:flex-start;justify-content:space-between;flex-wrap:wrap;gap:10px;">'
+      + '<div style="flex:1;min-width:240px;">'
+      + '<div style="font-size:13.5px;font-weight:800;color:' + (isUnsigned ? '#fca5a5' : '#34d399') + ';">' + (isUnsigned ? '⚠️ File .IPA Trên Cloudflare Chưa Ký Chứng Chỉ' : '✅ Đang Lưu File .IPA Cài Đè Trực Tiếp (Chặn Tải File)') + '</div>'
       + '<div style="font-size:12px;color:#e2e8f0;margin-top:3px;">📦 <b>' + escHtml(meta.filename || 'Discord.ipa') + '</b> • ' + mb + ' MB • ' + (meta.total_chunks || 1) + ' phần (' + escHtml((meta.storage_mode || 'kv').toUpperCase()) + ')' + (dt ? ' • ' + dt : '') + '</div>'
+      + renderIpaSignSummaryHtml(meta)
       + '</div>'
       + '<button type="button" class="btn-sm btn-red" onclick="deleteAdminUploadedIpa()">🗑️ Xóa File .IPA</button>'
+      + '</div>';
+  }
+
+  function parseBplistTopLevelStrings(u8) {
+    const out = {};
+    if (!u8 || u8.length < 40) return out;
+    const magic = String.fromCharCode(u8[0],u8[1],u8[2],u8[3],u8[4],u8[5]);
+    if (magic !== 'bplist') return out;
+    const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+    const tr = u8.length - 32;
+    const offsetSize = u8[tr + 6];
+    const objRefSize = u8[tr + 7];
+    const numObjects = Number(dv.getBigUint64(tr + 8, false));
+    const topObject = Number(dv.getBigUint64(tr + 16, false));
+    const offsetTableOffset = Number(dv.getBigUint64(tr + 24, false));
+    if (!offsetSize || !objRefSize || numObjects <= 0 || offsetTableOffset >= tr) return out;
+    const readUint = (pos, sz) => {
+      let v = 0;
+      for (let i = 0; i < sz; i++) v = (v * 256) + u8[pos + i];
+      return v;
+    };
+    const getOffset = (idx) => readUint(offsetTableOffset + idx * offsetSize, offsetSize);
+    const readLen = (pos, info) => {
+      if (info < 15) return { len: info, next: pos };
+      const mk = u8[pos];
+      const sz = 1 << (mk & 0x0f);
+      return { len: readUint(pos + 1, sz), next: pos + 1 + sz };
+    };
+    const decodeStringObj = (idx) => {
+      if (idx >= numObjects) return null;
+      const off = getOffset(idx);
+      const marker = u8[off];
+      const type = (marker & 0xf0) >> 4;
+      const info = marker & 0x0f;
+      if (type === 0x5) {
+        const r = readLen(off + 1, info);
+        return new TextDecoder('latin1').decode(u8.subarray(r.next, r.next + r.len));
+      }
+      if (type === 0x6) {
+        const r = readLen(off + 1, info);
+        let s = '';
+        for (let i = 0; i < r.len; i++) {
+          const cp = (u8[r.next + i * 2] << 8) | u8[r.next + i * 2 + 1];
+          s += String.fromCharCode(cp);
+        }
+        return s;
+      }
+      return null;
+    };
+    const topOff = getOffset(topObject);
+    if (((u8[topOff] & 0xf0) >> 4) !== 0xd) return out;
+    const r = readLen(topOff + 1, u8[topOff] & 0x0f);
+    const count = r.len;
+    const keysStart = r.next;
+    const valsStart = keysStart + count * objRefSize;
+    for (let i = 0; i < count; i++) {
+      const kIdx = readUint(keysStart + i * objRefSize, objRefSize);
+      const vIdx = readUint(valsStart + i * objRefSize, objRefSize);
+      const kStr = decodeStringObj(kIdx);
+      if (kStr) {
+        const vStr = decodeStringObj(vIdx);
+        if (vStr !== null) out[kStr] = vStr;
+      }
+    }
+    return out;
+  }
+
+  function parseXmlPlistStrings(xmlText) {
+    const out = {};
+    const rx = /<key>([^<]+)<\\/key>\\s*<string>([^<]*)<\\/string>/g;
+    let m;
+    while ((m = rx.exec(xmlText)) !== null) {
+      out[m[1].trim()] = m[2].trim();
+    }
+    return out;
+  }
+
+  async function extractZipEntryBytes(file, entry) {
+    const lhBuf = new Uint8Array(await file.slice(entry.localOffset, entry.localOffset + 30).arrayBuffer());
+    const dv = new DataView(lhBuf.buffer);
+    if (dv.getUint32(0, true) !== 0x04034b50) return null;
+    const fnLen = dv.getUint16(26, true);
+    const exLen = dv.getUint16(28, true);
+    const dataStart = entry.localOffset + 30 + fnLen + exLen;
+    const compBytes = new Uint8Array(await file.slice(dataStart, dataStart + entry.compSize).arrayBuffer());
+    if (entry.method === 0) return compBytes;
+    if (entry.method === 8 && typeof DecompressionStream === 'function') {
+      const ds = new DecompressionStream('deflate-raw');
+      const w = ds.writable.getWriter();
+      w.write(compBytes);
+      w.close();
+      const ab = await new Response(ds.readable).arrayBuffer();
+      return new Uint8Array(ab);
+    }
+    return null;
+  }
+
+  async function inspectIpaFileInBrowser(file) {
+    const res = {
+      ipa_bundle_id: '',
+      ipa_display_name: '',
+      ipa_short_version: '',
+      ipa_build_version: '',
+      ipa_is_signed: false,
+      ipa_team_id: '',
+      ipa_team_name: '',
+      ipa_profile_type: 'unsigned',
+    };
+    try {
+      const tailLen = Math.min(file.size, 65557);
+      const tail = new Uint8Array(await file.slice(file.size - tailLen, file.size).arrayBuffer());
+      let eocdPos = -1;
+      for (let i = tail.length - 22; i >= 0; i--) {
+        if (tail[i] === 0x50 && tail[i+1] === 0x4b && tail[i+2] === 0x05 && tail[i+3] === 0x06) {
+          eocdPos = i;
+          break;
+        }
+      }
+      if (eocdPos < 0) return res;
+      const tdv = new DataView(tail.buffer, tail.byteOffset + eocdPos, 22);
+      const cdSize = tdv.getUint32(12, true);
+      const cdOff = tdv.getUint32(16, true);
+      if (cdSize === 0 || cdOff + cdSize > file.size) return res;
+
+      const cd = new Uint8Array(await file.slice(cdOff, cdOff + cdSize).arrayBuffer());
+      const cdv = new DataView(cd.buffer);
+      let pos = 0;
+      let infoEntry = null;
+      let provEntry = null;
+      let hasCodeSig = false;
+      const dec = new TextDecoder('utf-8');
+
+      while (pos + 46 <= cd.length) {
+        if (cdv.getUint32(pos, true) !== 0x02014b50) break;
+        const method = cdv.getUint16(pos + 10, true);
+        const compSize = cdv.getUint32(pos + 20, true);
+        const fnLen = cdv.getUint16(pos + 28, true);
+        const exLen = cdv.getUint16(pos + 30, true);
+        const cmLen = cdv.getUint16(pos + 32, true);
+        const localOffset = cdv.getUint32(pos + 42, true);
+        const name = dec.decode(cd.subarray(pos + 46, pos + 46 + fnLen));
+        pos += 46 + fnLen + exLen + cmLen;
+
+        if (/^Payload\\/[^\\/]+\\.app\\/Info\\.plist$/i.test(name)) {
+          infoEntry = { method, compSize, localOffset };
+        } else if (/^Payload\\/[^\\/]+\\.app\\/embedded\\.mobileprovision$/i.test(name)) {
+          provEntry = { method, compSize, localOffset };
+        } else if (/^Payload\\/[^\\/]+\\.app\\/_CodeSignature\\/CodeResources$/i.test(name)) {
+          hasCodeSig = true;
+        }
+      }
+
+      if (infoEntry) {
+        const plistBytes = await extractZipEntryBytes(file, infoEntry);
+        if (plistBytes && plistBytes.length > 8) {
+          let dict = {};
+          if (plistBytes[0] === 0x62 && plistBytes[1] === 0x70 && plistBytes[2] === 0x6c) {
+            dict = parseBplistTopLevelStrings(plistBytes);
+          } else {
+            dict = parseXmlPlistStrings(dec.decode(plistBytes));
+          }
+          res.ipa_bundle_id = String(dict.CFBundleIdentifier || '').trim();
+          res.ipa_display_name = String(dict.CFBundleDisplayName || dict.CFBundleName || '').trim();
+          res.ipa_short_version = String(dict.CFBundleShortVersionString || '').trim();
+          res.ipa_build_version = String(dict.CFBundleVersion || '').trim();
+        }
+      }
+
+      if (provEntry) {
+        const provBytes = await extractZipEntryBytes(file, provEntry);
+        if (provBytes && provBytes.length > 32) {
+          const rawStr = new TextDecoder('latin1').decode(provBytes);
+          const pStart = rawStr.indexOf('<plist');
+          const pEnd = rawStr.indexOf('</plist>');
+          if (pStart >= 0 && pEnd > pStart) {
+            const xml = rawStr.slice(pStart, pEnd + 8);
+            const teamMatch = xml.match(/<key>TeamIdentifier<\\/key>\\s*<array>\\s*<string>([^<]+)<\\/string>/);
+            if (teamMatch) res.ipa_team_id = teamMatch[1].trim();
+            const teamNameMatch = xml.match(/<key>TeamName<\\/key>\\s*<string>([^<]+)<\\/string>/);
+            if (teamNameMatch) res.ipa_team_name = teamNameMatch[1].trim();
+            const isEnterprise = /<key>ProvisionsAllDevices<\\/key>\\s*<true\\s*\\/>/.test(xml);
+            const isDevTaskAllow = /<key>get-task-allow<\\/key>\\s*<true\\s*\\/>/.test(xml);
+            const hasDevices = /<key>ProvisionedDevices<\\/key>/.test(xml);
+            if (isEnterprise) res.ipa_profile_type = 'enterprise';
+            else if (isDevTaskAllow) res.ipa_profile_type = 'development';
+            else if (hasDevices) res.ipa_profile_type = 'adhoc';
+            else res.ipa_profile_type = 'signed';
+          }
+        }
+      }
+
+      res.ipa_is_signed = !!(hasCodeSig && provEntry);
+      if (!res.ipa_is_signed) res.ipa_profile_type = 'unsigned';
+    } catch (e) {}
+    return res;
+  }
+
+  window.__lastSelectedIpaInspect = null;
+  async function previewSelectedAdminIpa() {
+    const input = document.getElementById('otaIpaFileInput');
+    const box = document.getElementById('otaSelectedIpaInspectBox');
+    const file = input && input.files && input.files[0];
+    window.__lastSelectedIpaInspect = null;
+    if (!file || !box) { if (box) box.style.display = 'none'; return; }
+    box.style.display = 'block';
+    box.innerHTML = '<div style="font-size:12px;color:#38bdf8;">🔎 Đang đọc Info.plist &amp; chứng chỉ ký trong file .IPA...</div>';
+    const info = await inspectIpaFileInBrowser(file);
+    window.__lastSelectedIpaInspect = info;
+    box.innerHTML = '<div style="padding:10px 12px;border-radius:10px;background:rgba(2,6,23,0.65);border:1px solid var(--border);font-size:12px;">'
+      + '<div style="font-weight:700;color:#e2e8f0;">📋 Thông tin đọc trực tiếp từ <code>' + escHtml(file.name) + '</code>:</div>'
+      + renderIpaSignSummaryHtml(info)
       + '</div>';
   }
 
@@ -3413,6 +3662,7 @@ function renderAdminDashboardPage(csrfToken) {
       progPct.textContent = '98%';
       progPhase.textContent = 'Đang xác nhận & kích hoạt bản cập nhật cho toàn bộ người dùng...';
 
+      const ipaInspect = window.__lastSelectedIpaInspect || await inspectIpaFileInBrowser(file);
       const autoPublish = document.getElementById('otaAutoPublishUpload').checked;
       const changelog = document.getElementById('otaChangelog').value
         .split(/\\r?\\n/).map(x => x.replace(/^[-•*]\\s*/, '').trim()).filter(Boolean);
@@ -3427,7 +3677,8 @@ function renderAdminDashboardPage(csrfToken) {
         release_title: document.getElementById('otaReleaseTitle').value.trim(),
         changelog,
         force_update: document.getElementById('otaForceUpdate').checked,
-        native_build_number: parseInt(document.getElementById('otaNativeBuild').value, 10) || 200
+        native_build_number: parseInt(document.getElementById('otaNativeBuild').value, 10) || 200,
+        ipa_inspect: ipaInspect
       });
       if (!fin.success) {
         throw new Error(fin.error || 'Lỗi hoàn tất upload file .IPA');
@@ -4897,7 +5148,7 @@ async function handleActivate(req, env) {
     const ev = await evaluateLicenseForApp(req, env, body, true);
     if (!ev.valid) return ev;
     const otaCfg = await getOtaRelease(env);
-    const otaManifest = await buildOtaClientManifest(req, otaCfg);
+    const otaManifest = await buildOtaClientManifest(req, otaCfg, body.install_info);
     return {
       valid: true,
       restricted_mode: !!ev.restricted_mode,
@@ -4923,7 +5174,7 @@ async function handleConfig(req, env) {
     const ev = await evaluateLicenseForApp(req, env, body, true);
     if (!ev.valid) return ev;
     const otaCfg = await getOtaRelease(env);
-    const otaManifest = await buildOtaClientManifest(req, otaCfg);
+    const otaManifest = await buildOtaClientManifest(req, otaCfg, body.install_info);
     return {
       valid: true,
       restricted_mode: !!ev.restricted_mode,
@@ -7899,7 +8150,7 @@ const DEFAULT_OTA_RELEASE = {
   ipa_download_url: "",
   uploaded_ipa: null,
   bundle_id: "com.quocthang.discord",
-  app_title: "Quoc Thang Studio",
+  app_title: "Discord",
   released_at: 0,
   hotfix: {
     client_build_number: 305000,
@@ -7951,15 +8202,24 @@ function normalizeOtaRelease(raw) {
   const cleanIpa = rawIpa.startsWith("https://") ? rawIpa.slice(0, 600) : "";
   let cleanUploadedIpa = null;
   if (src.uploaded_ipa && typeof src.uploaded_ipa === "object" && src.uploaded_ipa.upload_id) {
+    const up = src.uploaded_ipa;
     cleanUploadedIpa = {
-      upload_id: String(src.uploaded_ipa.upload_id).replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64),
-      filename: String(src.uploaded_ipa.filename || "Discord.ipa").replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 120) || "Discord.ipa",
-      total_size: Math.max(0, Number(src.uploaded_ipa.total_size || 0)),
-      total_chunks: Math.max(1, parseInt(src.uploaded_ipa.total_chunks, 10) || 1),
-      chunk_size: Math.max(65536, parseInt(src.uploaded_ipa.chunk_size, 10) || (6 * 1024 * 1024)),
-      storage_mode: String(src.uploaded_ipa.storage_mode || "kv"),
-      r2_key: String(src.uploaded_ipa.r2_key || ""),
-      uploaded_at: Number(src.uploaded_ipa.uploaded_at || 0),
+      upload_id: String(up.upload_id).replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64),
+      filename: String(up.filename || "Discord.ipa").replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 120) || "Discord.ipa",
+      total_size: Math.max(0, Number(up.total_size || 0)),
+      total_chunks: Math.max(1, parseInt(up.total_chunks, 10) || 1),
+      chunk_size: Math.max(65536, parseInt(up.chunk_size, 10) || (6 * 1024 * 1024)),
+      storage_mode: String(up.storage_mode || "kv"),
+      r2_key: String(up.r2_key || ""),
+      uploaded_at: Number(up.uploaded_at || 0),
+      ipa_bundle_id: String(up.ipa_bundle_id || "").trim().slice(0, 120),
+      ipa_display_name: String(up.ipa_display_name || "").trim().slice(0, 80),
+      ipa_short_version: String(up.ipa_short_version || "").trim().slice(0, 32),
+      ipa_build_version: String(up.ipa_build_version || "").trim().slice(0, 32),
+      ipa_is_signed: typeof up.ipa_is_signed === "boolean" ? up.ipa_is_signed : null,
+      ipa_team_id: String(up.ipa_team_id || "").trim().slice(0, 32),
+      ipa_team_name: String(up.ipa_team_name || "").trim().slice(0, 100),
+      ipa_profile_type: String(up.ipa_profile_type || "").trim().slice(0, 24),
     };
   }
 
@@ -7978,7 +8238,7 @@ function normalizeOtaRelease(raw) {
     ipa_download_url: cleanIpa,
     uploaded_ipa: cleanUploadedIpa,
     bundle_id: String(src.bundle_id || "com.quocthang.discord").trim().slice(0, 80) || "com.quocthang.discord",
-    app_title: String(src.app_title || "Quoc Thang Studio").trim().slice(0, 80) || "Quoc Thang Studio",
+    app_title: String(src.app_title || "Discord").trim().slice(0, 80) || "Discord",
     released_at: Number(src.released_at) || 0,
     hotfix: {
       client_build_number: Math.max(100000, parseInt(hfSrc.client_build_number, 10) || 305000),
@@ -8142,39 +8402,175 @@ async function readUploadedIpaChunk(env, meta, chunkIdx) {
   return null;
 }
 
-function buildNativeInstallLinks(manifestUrl, ipaUrl) {
-  const encIpa = encodeURIComponent(ipaUrl);
+// Chặn tuyệt đối trình duyệt web & công cụ tải file .IPA về máy:
+// CHỈ cho phép daemon cài đặt trực tiếp của hệ thống Apple iOS OTA (itunesstored / appstored / CFNetwork / Darwin) hoặc TrollStore (khi mode === "ts")!
+function isAllowedIosOtaInstallerRequest(req, mode) {
+  const ua = String(req.headers.get("User-Agent") || "");
+  const uaLower = ua.toLowerCase();
+  const accept = String(req.headers.get("Accept") || "").toLowerCase();
+  const secFetchMode = String(req.headers.get("Sec-Fetch-Mode") || "").toLowerCase();
+  const secFetchDest = String(req.headers.get("Sec-Fetch-Dest") || "").toLowerCase();
+
+  if (secFetchMode === "navigate" || secFetchDest === "document") return false;
+  if (accept.includes("text/html") && !uaLower.includes("itunesstored") && !uaLower.includes("appstored")) return false;
+
+  const blockedAgents = [
+    "mozilla/", "safari/", "chrome/", "crios/", "fxios/", "edg/", "opr/",
+    "curl/", "wget/", "python", "postman", "insomnia", "aria2", "axios",
+    "node-fetch", "undici", "okhttp", "go-http-client", "libwww", "powershell",
+    "httpie", "idm", "fdm", "adm", "download"
+  ];
+  for (const bad of blockedAgents) {
+    if (uaLower.includes(bad)) return false;
+  }
+
+  const allowedDaemons = [
+    "itunesstored", "appstored", "com.apple.appstored",
+    "cfnetwork", "darwin/", "mobileasset", "installd", "applecoremedia"
+  ];
+  if (mode === "ts") {
+    allowedDaemons.push("trollstore", "apple-magnifier");
+  }
+  return allowedDaemons.some(tok => uaLower.includes(tok));
+}
+
+function evaluateOtaInstallCompatibility(otaCfg, installInfo) {
+  const up = (otaCfg && otaCfg.uploaded_ipa && typeof otaCfg.uploaded_ipa === "object") ? otaCfg.uploaded_ipa : null;
+  const info = (installInfo && typeof installInfo === "object") ? installInfo : {};
+
+  const installedBundleId = String(info.bundle_id || "").trim();
+  const installedTeamId = String(info.team_id || "").trim();
+  const installedSignType = String(info.sign_type || "").trim().toLowerCase();
+
+  const ipaBundleId = String((up && up.ipa_bundle_id) || otaCfg.bundle_id || "com.quocthang.discord").trim();
+  const ipaTeamId = String((up && up.ipa_team_id) || "").trim();
+  const ipaProfileType = String((up && up.ipa_profile_type) || "").trim().toLowerCase();
+  const ipaIsSigned = (up && typeof up.ipa_is_signed === "boolean") ? up.ipa_is_signed : null;
+
+  // Trường hợp 1: Máy cài bằng TrollStore -> TrollStore cài đè trực tiếp 1 chạm (không dùng itms-services để tránh báo lỗi "có cùng ID gói"!)
+  if (installedSignType === "trollstore") {
+    return {
+      ipa_bundle_id: ipaBundleId,
+      ipa_team_id: ipaTeamId,
+      ipa_profile_type: ipaProfileType || (ipaIsSigned === false ? "unsigned" : ""),
+      ipa_is_signed: ipaIsSigned,
+      can_overwrite_in_place: true,
+      recommended_method: "trollstore",
+      conflict_reason: "",
+    };
+  }
+
+  // Trường hợp 2: File .IPA trên server chưa ký chứng chỉ (raw unsigned từ GitHub Actions)
+  if (ipaIsSigned === false || ipaProfileType === "unsigned") {
+    return {
+      ipa_bundle_id: ipaBundleId,
+      ipa_team_id: "",
+      ipa_profile_type: "unsigned",
+      ipa_is_signed: false,
+      can_overwrite_in_place: false,
+      recommended_method: "incompatible",
+      conflict_reason: "Bản cập nhật .IPA trên máy chủ chưa được ký chứng chỉ Enterprise/P12. iOS OTA không thể cài đè file chưa ký — vui lòng chờ Admin ký chứng chỉ trùng với bản gốc rồi tải lên lại!",
+    };
+  }
+
+  // Trường hợp 3: Bundle ID khác nhau
+  if (installedBundleId && ipaBundleId && installedBundleId !== ipaBundleId) {
+    return {
+      ipa_bundle_id: ipaBundleId,
+      ipa_team_id: ipaTeamId,
+      ipa_profile_type: ipaProfileType,
+      ipa_is_signed: ipaIsSigned,
+      can_overwrite_in_place: false,
+      recommended_method: "incompatible",
+      conflict_reason: `Khác ID gói (Bundle ID): máy đang cài "${installedBundleId}" nhưng bản cập nhật là "${ipaBundleId}". Admin cần giữ đúng Bundle ID "${installedBundleId}" khi ký .IPA để cài đè giữ nguyên dữ liệu.`,
+    };
+  }
+
+  // Trường hợp 4: Team ID chứng chỉ ký khác nhau -> iOS CHẮC CHẮN báo lỗi "có cùng ID gói và không thể cài đặt"
+  if (installedTeamId && ipaTeamId && installedTeamId !== ipaTeamId) {
+    return {
+      ipa_bundle_id: ipaBundleId,
+      ipa_team_id: ipaTeamId,
+      ipa_profile_type: ipaProfileType,
+      ipa_is_signed: ipaIsSigned,
+      can_overwrite_in_place: false,
+      recommended_method: "incompatible",
+      conflict_reason: `Khác chứng chỉ ký (Team ID): bản đang cài trên máy dùng chứng chỉ ${installedTeamId}, bản mới ký bằng chứng chỉ ${ipaTeamId}. iOS chặn cài đè khác chứng chỉ (lỗi "có cùng ID gói"). Admin cần ký .IPA mới bằng CÙNG chứng chỉ ${installedTeamId} để cài đè 1 chạm không cần xóa app!`,
+    };
+  }
+
+  // Trường hợp 5: Bản đang cài là chứng chỉ Development (Sideloadly / AltStore / Apple ID cá nhân) nhưng bản mới là Enterprise OTA
+  if (installedSignType === "development" && ipaProfileType === "enterprise") {
+    return {
+      ipa_bundle_id: ipaBundleId,
+      ipa_team_id: ipaTeamId,
+      ipa_profile_type: ipaProfileType,
+      ipa_is_signed: ipaIsSigned,
+      can_overwrite_in_place: false,
+      recommended_method: "incompatible",
+      conflict_reason: "Bản đang cài trên iPhone dùng chứng chỉ Cá Nhân (Sideloadly/AltStore), nên iOS OTA Enterprise không thể cài đè trực tiếp (sẽ báo 'có cùng ID gói'). Hãy cài bản Enterprise OTA 1 lần đầu tiên để từ các bản sau cài đè 1 chạm giữ nguyên Key & Token.",
+    };
+  }
+
   return {
-    ota_itms_url: `itms-services://?action=download-manifest&url=${encodeURIComponent(manifestUrl)}`,
-    trollstore_url: `apple-magnifier://install?url=${encIpa}`,
-    sidestore_url: `sidestore://install?url=${encIpa}`,
-    altstore_url: `altstore://install?url=${encIpa}`,
-    feather_url: `feather://install?url=${encIpa}`,
-    direct_ipa_url: ipaUrl,
+    ipa_bundle_id: ipaBundleId,
+    ipa_team_id: ipaTeamId,
+    ipa_profile_type: ipaProfileType,
+    ipa_is_signed: ipaIsSigned,
+    can_overwrite_in_place: true,
+    recommended_method: "ios_ota",
+    conflict_reason: "",
   };
 }
 
-async function buildOtaClientManifest(req, otaCfg) {
+// TUYỆT ĐỐI KHÔNG TRẢ direct_ipa_url / sidestore / altstore / feather để người dùng KHÔNG THỂ tải file .IPA về máy!
+function buildNativeInstallLinks(manifestUrl, trollstoreIpaUrl, compat) {
+  const method = (compat && compat.recommended_method) || "ios_ota";
+  if (method === "trollstore" && trollstoreIpaUrl) {
+    return {
+      ota_itms_url: null,
+      trollstore_url: `apple-magnifier://install?url=${encodeURIComponent(trollstoreIpaUrl)}`,
+    };
+  }
+  if (method === "incompatible") {
+    return {
+      ota_itms_url: null,
+      trollstore_url: null,
+    };
+  }
+  return {
+    ota_itms_url: manifestUrl ? `itms-services://?action=download-manifest&url=${encodeURIComponent(manifestUrl)}` : null,
+    trollstore_url: null,
+  };
+}
+
+async function buildOtaClientManifest(req, otaCfg, installInfo = null) {
   const cfg = otaCfg || DEFAULT_OTA_RELEASE;
   let nativeLinks = null;
+  let ipaCompat = null;
   const hasUploadedIpa = !!(cfg.uploaded_ipa && cfg.uploaded_ipa.upload_id && cfg.uploaded_ipa.total_size > 0);
   const hasExternalIpa = !!(cfg.ipa_download_url && cfg.ipa_download_url.startsWith("https://"));
 
   if (cfg.enabled !== false && (hasUploadedIpa || hasExternalIpa)) {
+    ipaCompat = evaluateOtaInstallCompatibility(cfg, installInfo);
     const origin = new URL(req.url).origin;
-    const expSec = Math.floor(nowMs() / 1000) + 7200;
+    const expSec = Math.floor(nowMs() / 1000) + 900; // Token ngắn hạn 15 phút chống share/tải lậu .IPA
     const rev = cfg.patch_revision || 1;
     if (hasExternalIpa) {
       const sig = await hmacSign(`OTA_MANIFEST:${expSec}:${rev}:${cfg.ipa_download_url}`, SERVER_MASTER_SECRET);
       const manifestUrl = `${origin}/ota/manifest.plist?t=${expSec}.${rev}.${sig}`;
-      nativeLinks = buildNativeInstallLinks(manifestUrl, cfg.ipa_download_url);
+      const tsUrl = ipaCompat.recommended_method === "trollstore" ? cfg.ipa_download_url : null;
+      nativeLinks = buildNativeInstallLinks(manifestUrl, tsUrl, ipaCompat);
     } else {
       const uid = cfg.uploaded_ipa.upload_id;
-      const ipaSig = await hmacSign(`OTA_APP_IPA:${expSec}:${rev}:${uid}`, SERVER_MASTER_SECRET);
-      const ipaUrl = `${origin}/ota/app.ipa?t=${expSec}.${rev}.${uid}.${ipaSig}`;
       const manSig = await hmacSign(`OTA_MANIFEST_UPLOADED:${expSec}:${rev}:${uid}`, SERVER_MASTER_SECRET);
       const manifestUrl = `${origin}/ota/manifest.plist?u=${expSec}.${rev}.${uid}.${manSig}`;
-      nativeLinks = buildNativeInstallLinks(manifestUrl, ipaUrl);
+      let tsUrl = null;
+      if (ipaCompat.recommended_method === "trollstore") {
+        const tsSig = await hmacSign(`OTA_APP_IPA:ts:${expSec}:${rev}:${uid}`, SERVER_MASTER_SECRET);
+        tsUrl = `${origin}/ota/app.ipa?m=ts&t=${expSec}.${rev}.${uid}.${tsSig}`;
+      }
+      nativeLinks = buildNativeInstallLinks(manifestUrl, tsUrl, ipaCompat);
     }
   }
   return {
@@ -8193,6 +8589,7 @@ async function buildOtaClientManifest(req, otaCfg) {
     check_route: "/app-update/check",
     apply_route: "/app-update/apply",
     native_links: nativeLinks,
+    ipa_compat: ipaCompat,
   };
 }
 
@@ -8206,7 +8603,9 @@ function escapeXmlStr(s) {
 }
 
 function buildAppleOtaManifestXml(ipaUrl, bundleId, versionStr, title) {
-  const cleanVer = String(versionStr || "2.0").replace(/^[vV]/, "") || "2.0";
+  const cleanVer = String(versionStr || "2.1").replace(/^[vV]/, "") || "2.1";
+  const cleanBundleId = String(bundleId || "com.quocthang.discord").trim() || "com.quocthang.discord";
+  const cleanTitle = String(title || "Discord").trim() || "Discord";
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -8226,13 +8625,13 @@ function buildAppleOtaManifestXml(ipaUrl, bundleId, versionStr, title) {
       <key>metadata</key>
       <dict>
         <key>bundle-identifier</key>
-        <string>${escapeXmlStr(bundleId || "com.quocthang.discord")}</string>
+        <string>${escapeXmlStr(cleanBundleId)}</string>
         <key>bundle-version</key>
         <string>${escapeXmlStr(cleanVer)}</string>
         <key>kind</key>
         <string>software</string>
         <key>title</key>
-        <string>${escapeXmlStr(title || "Quoc Thang Studio")}</string>
+        <string>${escapeXmlStr(cleanTitle)}</string>
       </dict>
     </dict>
   </array>
@@ -8240,8 +8639,16 @@ function buildAppleOtaManifestXml(ipaUrl, bundleId, versionStr, title) {
 </plist>`;
 }
 
-// GET /ota/manifest.plist?t=<exp>.<rev>.<hmac> HOẶC ?u=<exp>.<rev>.<uploadId>.<hmac>: Phục vụ Apple Wireless OTA Manifest cài đè trực tiếp không xóa app cũ!
+// GET /ota/manifest.plist?t=<exp>.<rev>.<hmac> HOẶC ?u=<exp>.<rev>.<uploadId>.<hmac>:
+// CHỈ phục vụ Apple iOS OTA daemon (chặn Safari/Chrome/curl xem manifest hay trích xuất link .IPA!)
 async function handleServeOtaAppleManifest(req, env) {
+  if (!isAllowedIosOtaInstallerRequest(req, "ota")) {
+    return new Response("Truy cập bị từ chối: Chỉ cho phép cài đè trực tiếp qua hệ thống iOS OTA.", {
+      status: 403,
+      headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" },
+    });
+  }
+
   const url = new URL(req.url);
   const origin = url.origin;
   const otaCfg = await getOtaRelease(env);
@@ -8261,12 +8668,20 @@ async function handleServeOtaAppleManifest(req, env) {
     const expected = await hmacSign(`OTA_MANIFEST_UPLOADED:${expSec}:${rev}:${uid}`, SERVER_MASTER_SECRET);
     if (!(await timingSafeEqualStr(sig, expected))) return new Response("Invalid OTA signature", { status: 403 });
 
-    const ipaSig = await hmacSign(`OTA_APP_IPA:${expSec}:${rev}:${uid}`, SERVER_MASTER_SECRET);
-    const ipaUrl = `${origin}/ota/app.ipa?t=${expSec}.${rev}.${uid}.${ipaSig}`;
-    const xml = buildAppleOtaManifestXml(ipaUrl, otaCfg.bundle_id, otaCfg.version_label, otaCfg.app_title);
+    const ipaSig = await hmacSign(`OTA_APP_IPA:ota:${expSec}:${rev}:${uid}`, SERVER_MASTER_SECRET);
+    const ipaUrl = `${origin}/ota/app.ipa?m=ota&t=${expSec}.${rev}.${uid}.${ipaSig}`;
+    const up = otaCfg.uploaded_ipa;
+    const bundleId = up.ipa_bundle_id || otaCfg.bundle_id || "com.quocthang.discord";
+    const verStr = up.ipa_short_version || otaCfg.version_label || "2.1";
+    const appTitle = up.ipa_display_name || otaCfg.app_title || "Discord";
+    const xml = buildAppleOtaManifestXml(ipaUrl, bundleId, verStr, appTitle);
     return new Response(xml, {
       status: 200,
-      headers: { "Content-Type": "application/xml; charset=utf-8", "Cache-Control": "no-store" },
+      headers: {
+        "Content-Type": "text/xml; charset=utf-8",
+        "Cache-Control": "no-store, no-cache, must-revalidate",
+        "X-Robots-Tag": "noindex, nofollow",
+      },
     });
   }
 
@@ -8292,24 +8707,37 @@ async function handleServeOtaAppleManifest(req, env) {
   return new Response(xml, {
     status: 200,
     headers: {
-      "Content-Type": "application/xml; charset=utf-8",
-      "Cache-Control": "no-store",
+      "Content-Type": "text/xml; charset=utf-8",
+      "Cache-Control": "no-store, no-cache, must-revalidate",
+      "X-Robots-Tag": "noindex, nofollow",
     },
   });
 }
 
-// GET / HEAD /ota/app.ipa?t=<exp>.<rev>.<uploadId>.<hmac>: Phục vụ file .IPA Admin đã upload (hỗ trợ đầy đủ HEAD, Content-Length & 206 Partial Content Range cho iOS OTA / TrollStore!)
+// GET / HEAD /ota/app.ipa?m=ota|ts&t=<exp>.<rev>.<uploadId>.<hmac>:
+// CHỈ phục vụ tiến trình cài đè nội bộ iOS (itunesstored/appstored hoặc TrollStore) — CHẶN 100% trình duyệt & công cụ tải file về máy!
 async function handleServeUploadedOtaIpa(req, env) {
   const url = new URL(req.url);
+  const mode = String(url.searchParams.get("m") || "ota").trim().toLowerCase();
+  if (mode !== "ota" && mode !== "ts") {
+    return new Response("Invalid install mode", { status: 403 });
+  }
+  if (!isAllowedIosOtaInstallerRequest(req, mode)) {
+    return new Response("Không cho phép tải file .IPA về máy — Chỉ hỗ trợ cài đè trực tiếp trong ứng dụng!", {
+      status: 403,
+      headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" },
+    });
+  }
+
   const token = String(url.searchParams.get("t") || "").trim();
   const parts = token.split(".");
   if (parts.length !== 4) return new Response("Invalid IPA token", { status: 403 });
   const [expStr, revStr, uid, sig] = parts;
   const expSec = parseInt(expStr, 10) || 0;
   const rev = parseInt(revStr, 10) || 0;
-  if (Math.floor(nowMs() / 1000) > expSec) return new Response("IPA download link expired", { status: 403 });
+  if (Math.floor(nowMs() / 1000) > expSec) return new Response("IPA install link expired", { status: 403 });
 
-  const expected = await hmacSign(`OTA_APP_IPA:${expSec}:${rev}:${uid}`, SERVER_MASTER_SECRET);
+  const expected = await hmacSign(`OTA_APP_IPA:${mode}:${expSec}:${rev}:${uid}`, SERVER_MASTER_SECRET);
   if (!(await timingSafeEqualStr(sig, expected))) return new Response("Invalid IPA signature", { status: 403 });
 
   const otaCfg = await getOtaRelease(env);
@@ -8319,7 +8747,6 @@ async function handleServeUploadedOtaIpa(req, env) {
   }
 
   const totalSize = Number(meta.total_size);
-  const safeName = String(meta.filename || "Discord.ipa").replace(/[^A-Za-z0-9._-]/g, "_") || "Discord.ipa";
   const rangeHdr = req.headers.get("Range") || "";
   let rangeStart = 0;
   let rangeEnd = totalSize - 1;
@@ -8350,10 +8777,12 @@ async function handleServeUploadedOtaIpa(req, env) {
   const sliceLen = rangeEnd - rangeStart + 1;
   const headers = new Headers({
     "Content-Type": "application/octet-stream",
-    "Content-Disposition": `attachment; filename="${safeName}"`,
+    "Content-Disposition": "inline",
+    "X-Content-Type-Options": "nosniff",
+    "X-Robots-Tag": "noindex, nofollow",
     "Accept-Ranges": "bytes",
     "Content-Length": String(sliceLen),
-    "Cache-Control": "no-store",
+    "Cache-Control": "no-store, no-cache, must-revalidate",
   });
   if (isPartial) {
     headers.set("Content-Range", `bytes ${rangeStart}-${rangeEnd}/${totalSize}`);
@@ -8542,6 +8971,7 @@ async function handleAdminOtaIpaFinish(req, env, ctx) {
   const cur = await getOtaRelease(env);
   const oldMeta = cur.uploaded_ipa;
 
+  const insp = (body.ipa_inspect && typeof body.ipa_inspect === "object") ? body.ipa_inspect : {};
   const newMeta = {
     upload_id: sess.upload_id,
     filename: sess.filename,
@@ -8551,11 +8981,21 @@ async function handleAdminOtaIpaFinish(req, env, ctx) {
     storage_mode: sess.storage_mode,
     r2_key: sess.r2_key || "",
     uploaded_at: nowMs(),
+    ipa_bundle_id: String(insp.ipa_bundle_id || "").trim().slice(0, 120),
+    ipa_display_name: String(insp.ipa_display_name || "").trim().slice(0, 80),
+    ipa_short_version: String(insp.ipa_short_version || "").trim().slice(0, 32),
+    ipa_build_version: String(insp.ipa_build_version || "").trim().slice(0, 32),
+    ipa_is_signed: typeof insp.ipa_is_signed === "boolean" ? insp.ipa_is_signed : null,
+    ipa_team_id: String(insp.ipa_team_id || "").trim().slice(0, 32),
+    ipa_team_name: String(insp.ipa_team_name || "").trim().slice(0, 100),
+    ipa_profile_type: String(insp.ipa_profile_type || "").trim().slice(0, 24),
   };
 
   const autoPublish = body.auto_publish !== false;
   const reqBuild = parseInt(body.native_build_number, 10) || cur.native_build_number || 200;
-  const nextBuild = autoPublish ? Math.max(201, Math.max(cur.native_build_number || 200, reqBuild) + 1) : reqBuild;
+  const parsedIpaBuild = parseInt(newMeta.ipa_build_version, 10) || 0;
+  const baseBuild = Math.max(cur.native_build_number || 200, reqBuild, parsedIpaBuild >= 200 ? parsedIpaBuild : 0);
+  const nextBuild = autoPublish ? Math.max(201, parsedIpaBuild > (cur.native_build_number || 200) ? parsedIpaBuild : (baseBuild + 1)) : baseBuild;
 
   const nextOta = await saveOtaRelease(env, {
     ...cur,
@@ -8565,6 +9005,8 @@ async function handleAdminOtaIpaFinish(req, env, ctx) {
     changelog: Array.isArray(body.changelog) && body.changelog.length ? body.changelog : cur.changelog,
     force_update: body.force_update !== undefined ? !!body.force_update : cur.force_update,
     native_build_number: nextBuild,
+    bundle_id: newMeta.ipa_bundle_id || cur.bundle_id || "com.quocthang.discord",
+    app_title: newMeta.ipa_display_name || cur.app_title || "Discord",
     ipa_download_url: "", // Ưu tiên dùng file .IPA vừa upload trực tiếp lên Cloudflare!
     uploaded_ipa: newMeta,
   }, autoPublish);
@@ -8601,7 +9043,7 @@ async function handleAppUpdateCheck(req, env) {
     const auth = await verifyCustomerSupportAccess(req, env, body, nonce, ts);
     if (!auth.ok) return { valid: false, ...auth };
     const otaCfg = await getOtaRelease(env);
-    const manifest = await buildOtaClientManifest(req, otaCfg);
+    const manifest = await buildOtaClientManifest(req, otaCfg, body.install_info);
     return {
       valid: true,
       ota_update: manifest,
@@ -8614,7 +9056,7 @@ async function handleAppUpdateApply(req, env) {
     const auth = await verifyCustomerSupportAccess(req, env, body, nonce, ts);
     if (!auth.ok) return { valid: false, ...auth };
     const otaCfg = await getOtaRelease(env);
-    const manifest = await buildOtaClientManifest(req, otaCfg);
+    const manifest = await buildOtaClientManifest(req, otaCfg, body.install_info);
     const patchedGameCfg = applyLivePatchToFunctionalConfig(REMOTE_FUNCTIONAL_CONFIG, otaCfg);
     const uiBundle = await getUiBundleConfig(env);
     await recordOtaDeviceUpdated(env, auth.machineId, otaCfg.patch_revision || 1);
@@ -8741,7 +9183,7 @@ async function handleUserUiBundle(req, env) {
 
     const uiBundle = await getUiBundleConfig(env);
     const otaCfg = await getOtaRelease(env);
-    const otaManifest = await buildOtaClientManifest(req, otaCfg);
+    const otaManifest = await buildOtaClientManifest(req, otaCfg, body.install_info);
 
     return {
       valid: true,

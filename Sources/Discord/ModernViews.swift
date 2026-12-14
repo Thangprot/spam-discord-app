@@ -1874,8 +1874,11 @@ struct LiveUpdateSheetView: View {
                         livePatchActionCard
                     }
 
-                    if updater.hasNativeCoreUpdate, let links = updater.latestManifest?.native_links {
-                        nativeInPlaceUpgradeCard(links: links)
+                    if updater.hasNativeCoreUpdate {
+                        nativeInPlaceUpgradeCard(
+                            links: updater.latestManifest?.native_links,
+                            compat: updater.latestManifest?.ipa_compat
+                        )
                     }
                 }
                 .padding(16)
@@ -2025,35 +2028,49 @@ struct LiveUpdateSheetView: View {
         .studioCard()
     }
 
-    private func nativeInPlaceUpgradeCard(links: RemoteOtaNativeLinksDTO) -> some View {
-        VStack(alignment: .leading, spacing: 11) {
+    private func nativeInPlaceUpgradeCard(links: RemoteOtaNativeLinksDTO?, compat: RemoteOtaIpaCompatDTO?) -> some View {
+        let canOverwrite = (compat?.can_overwrite_in_place != false)
+        let otaUrl = links?.ota_itms_url ?? ""
+        let tsUrl = links?.trollstore_url ?? ""
+
+        return VStack(alignment: .leading, spacing: 11) {
             Label("Cài Đè Bản Core Mới (Giữ Nguyên Dữ Liệu)", systemImage: "arrow.down.app.fill")
                 .font(.system(size: 15, weight: .bold, design: .rounded))
                 .foregroundColor(.cyan)
 
-            Text("Bản cập nhật này có thêm nâng cấp giao diện/nhân gốc mới. Hãy chọn đúng công cụ bạn đã dùng để cài app — hệ thống sẽ CÀI ĐÈ trực tiếp lên app hiện tại (TUYỆT ĐỐI KHÔNG xóa app cũ để giữ nguyên Key & Token):")
+            Text("Bản cập nhật này có nâng cấp nhân gốc mới. Hệ thống chỉ hỗ trợ CÀI ĐÈ TRỰC TIẾP lên ứng dụng hiện tại để giữ nguyên 100% License Key & Token (không cho phép tải file .IPA về máy):")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
-            if let ota = links.ota_itms_url, !ota.isEmpty {
-                installLinkButton(title: "📲 Cài Đè Trực Tiếp Chuẩn iOS OTA", color: .blue, urlStr: ota)
-            }
-            if let ts = links.trollstore_url, !ts.isEmpty {
-                installLinkButton(title: "⚡ Cài Đè 1-Chạm Qua TrollStore", color: .indigo, urlStr: ts)
-            }
-            HStack(spacing: 8) {
-                if let ss = links.sidestore_url, !ss.isEmpty {
-                    installLinkButton(title: "SideStore", color: .purple, urlStr: ss)
+            if !canOverwrite, let reason = compat?.conflict_reason, !reason.isEmpty {
+                HStack(alignment: .top, spacing: 9) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundColor(.orange)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Không thể cài đè trực tiếp trên bản cài hiện tại")
+                            .font(.caption.bold())
+                            .foregroundColor(.orange)
+                        Text(reason)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
                 }
-                if let alt = links.altstore_url, !alt.isEmpty {
-                    installLinkButton(title: "AltStore", color: .teal, urlStr: alt)
-                }
-                if let fea = links.feather_url, !fea.isEmpty {
-                    installLinkButton(title: "Feather", color: .pink, urlStr: fea)
-                }
+                .padding(10)
+                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            } else if !otaUrl.isEmpty {
+                installLinkButton(title: "📲 Cài Đè Trực Tiếp Chuẩn iOS OTA", color: .blue, urlStr: otaUrl)
+            } else if !tsUrl.isEmpty {
+                installLinkButton(title: "⚡ Cài Đè Trực Tiếp 1-Chạm (TrollStore)", color: .indigo, urlStr: tsUrl)
             }
-            if let rawIpa = links.direct_ipa_url, !rawIpa.isEmpty {
-                installLinkButton(title: "⬇️ Tải File IPA Để Ký Đè (ESign / Sideloadly)", color: .orange, urlStr: rawIpa)
+
+            HStack(spacing: 6) {
+                Image(systemName: "lock.shield.fill")
+                    .font(.caption2)
+                    .foregroundColor(.green)
+                Text("Cài đè bảo mật trực tiếp • Khóa hoàn toàn tải file .IPA về thiết bị")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
             }
         }
         .studioCard()
