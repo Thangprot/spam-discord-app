@@ -186,16 +186,7 @@ struct RemoteOtaManifestDTO: Codable, Equatable {
     let min_spam_delay_ms: Int?
     let check_route: String?
     let apply_route: String?
-    let ipa_link_route: String?
     let native_links: RemoteOtaNativeLinksDTO?
-}
-
-struct RemoteDirectIpaLinkResponseDTO: Codable, Equatable {
-    let valid: Bool?
-    let ipa_filename: String?
-    let native_links: RemoteOtaNativeLinksDTO?
-    let error: String?
-    let session_expired: Bool?
 }
 
 struct RemoteOtaCheckResponseDTO: Codable {

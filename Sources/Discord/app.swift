@@ -4018,7 +4018,6 @@ final class LiveUpdateManager: ObservableObject {
     private let patchRevKey = "QT_OTA_InstalledPatchRev"
     private let verLabelKey = "QT_OTA_InstalledVersionLabel"
     private let dismissedBannerKey = "QT_OTA_DismissedBanner"
-    private let savedIpaLinkKey = "QT_OTA_LastDirectIpaURL"
 
     @Published var latestManifest: RemoteOtaManifestDTO? = nil
     @Published var installedPatchRevision: Int
@@ -4034,24 +4033,12 @@ final class LiveUpdateManager: ObservableObject {
     @Published var showUpdateSheet: Bool = false
     @Published var dismissedAnnouncement: String
 
-    // Cập nhật bằng file .IPA trực tiếp (chọn từ máy hoặc dán link .ipa)
-    @Published var customIpaLinkInput: String = ""
-    @Published var isPreparingIpaLink: Bool = false
-    @Published var customIpaNativeLinks: RemoteOtaNativeLinksDTO? = nil
-    @Published var customIpaFileName: String = ""
-    @Published var customIpaStatusMsg: String? = nil
-    @Published var customIpaError: String? = nil
-    @Published var importedLocalIpaURL: URL? = nil
-    @Published var importedLocalIpaSummary: String = ""
-    @Published var showIpaShareSheet: Bool = false
-
     private init() {
         let savedRev = UserDefaults.standard.integer(forKey: patchRevKey)
         self.installedPatchRevision = max(1, savedRev)
         let savedVer = UserDefaults.standard.string(forKey: verLabelKey) ?? ""
         self.installedVersionLabel = savedVer.isEmpty ? Self.builtInCoreVersion : savedVer
         self.dismissedAnnouncement = UserDefaults.standard.string(forKey: dismissedBannerKey) ?? ""
-        self.customIpaLinkInput = UserDefaults.standard.string(forKey: savedIpaLinkKey) ?? ""
     }
 
     var hasLivePatchUpdate: Bool {
@@ -4281,120 +4268,6 @@ final class LiveUpdateManager: ObservableObject {
               !s.isEmpty,
               let url = URL(string: s) else { return }
         UIApplication.shared.open(url, options: [:], completionHandler: nil)
-    }
-
-    /// Nhập trực tiếp file .IPA có sẵn từ máy (ứng dụng Tệp / iCloud) để cài đè bằng TrollStore / ESign / Feather / SideStore
-    func importLocalIpaFile(_ pickedURL: URL) {
-        customIpaError = nil
-        customIpaStatusMsg = nil
-
-        let scoped = pickedURL.startAccessingSecurityScopedResource()
-        defer { if scoped { pickedURL.stopAccessingSecurityScopedResource() } }
-
-        let fileName = pickedURL.lastPathComponent
-        guard fileName.lowercased().hasSuffix(".ipa") else {
-            customIpaError = "Vui lòng chọn đúng file có đuôi .ipa (hiện tại: \(fileName))."
-            return
-        }
-
-        let fm = FileManager.default
-        do {
-            let attrs = try fm.attributesOfItem(atPath: pickedURL.path)
-            let fileSize = (attrs[.size] as? NSNumber)?.int64Value ?? 0
-            guard fileSize >= 4096 else {
-                customIpaError = "File .ipa quá nhỏ hoặc bị hỏng."
-                return
-            }
-
-            let fh = try FileHandle(forReadingFrom: pickedURL)
-            defer { try? fh.close() }
-            guard let magic = try fh.read(upToCount: 4),
-                  magic.count == 4,
-                  magic[0] == 0x50, magic[1] == 0x4B, magic[2] == 0x03, magic[3] == 0x04 else {
-                customIpaError = "File không đúng cấu trúc gói ứng dụng iOS (.ipa hợp lệ)."
-                return
-            }
-
-            let outDir = fm.temporaryDirectory.appendingPathComponent("QTImportedIPA", isDirectory: true)
-            try? fm.createDirectory(at: outDir, withIntermediateDirectories: true)
-            let destURL = outDir.appendingPathComponent(fileName)
-            if fm.fileExists(atPath: destURL.path) {
-                try? fm.removeItem(at: destURL)
-            }
-            try fm.copyItem(at: pickedURL, to: destURL)
-
-            let mbStr = String(format: "%.1f MB", Double(fileSize) / 1_048_576.0)
-            importedLocalIpaURL = destURL
-            importedLocalIpaSummary = "\(fileName) (\(mbStr))"
-            customIpaStatusMsg = "✅ Đã nạp file \(fileName) (\(mbStr)) — chọn TrollStore / ESign / Feather / SideStore để cài đè giữ nguyên Key & Token!"
-            UINotificationFeedbackGenerator().notificationOccurred(.success)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-                self?.showIpaShareSheet = true
-            }
-        } catch {
-            customIpaError = "Không đọc được file .ipa: \(error.localizedDescription)"
-        }
-    }
-
-    /// Nhập link trực tiếp file .IPA (HTTPS) -> Cloudflare ký Apple OTA manifest.plist & tạo link cài đè 1 chạm!
-    func prepareDirectIpaLink() async {
-        guard !isPreparingIpaLink else { return }
-        let cleanUrl = customIpaLinkInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanUrl.isEmpty else {
-            customIpaError = "Vui lòng dán link tải trực tiếp file .ipa."
-            return
-        }
-        guard let key = LicenseManager.shared.licenseKey, !key.isEmpty else {
-            customIpaError = "Vui lòng kích hoạt License Key trước khi cập nhật."
-            return
-        }
-
-        UserDefaults.standard.set(cleanUrl, forKey: savedIpaLinkKey)
-        isPreparingIpaLink = true
-        customIpaError = nil
-        customIpaStatusMsg = nil
-        customIpaNativeLinks = nil
-        defer { isPreparingIpaLink = false }
-
-        if latestManifest?.ipa_link_route == nil {
-            await LicenseManager.shared.refreshStatus(force: true)
-        }
-        guard let route = latestManifest?.ipa_link_route, !route.isEmpty else {
-            customIpaError = "Máy chủ chưa mở kênh cài đè .ipa. Hãy deploy lại Worker Cloudflare mới nhất!"
-            return
-        }
-
-        do {
-            let payload: [String: Any] = [
-                "license_key": key,
-                "machine_id": MachineID.get(),
-                "ipa_url": cleanUrl,
-                "integrity": AppIntegrityAuditor.shared.collectReport().payload
-            ]
-            var resp: RemoteDirectIpaLinkResponseDTO = try await SecureAPIClient.shared.sendEncryptedRequest(
-                endpoint: route,
-                bodyDict: payload,
-                requireLayer4Proof: true
-            )
-            if resp.session_expired == true {
-                await LicenseManager.shared.refreshStatus(force: true)
-                resp = try await SecureAPIClient.shared.sendEncryptedRequest(
-                    endpoint: route,
-                    bodyDict: payload,
-                    requireLayer4Proof: true
-                )
-            }
-            guard resp.valid == true, let links = resp.native_links else {
-                customIpaError = resp.error ?? "Link file .ipa không hợp lệ."
-                return
-            }
-            customIpaFileName = resp.ipa_filename ?? "Discord.ipa"
-            customIpaNativeLinks = links
-            customIpaStatusMsg = "✅ Đã tạo bộ link cài đè cho \(customIpaFileName) — chọn công cụ cài app của bạn ở bên dưới!"
-            UINotificationFeedbackGenerator().notificationOccurred(.success)
-        } catch {
-            customIpaError = "Lỗi kết nối máy chủ: \(error.localizedDescription)"
-        }
     }
 }
 

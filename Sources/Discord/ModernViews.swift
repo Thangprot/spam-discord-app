@@ -1605,26 +1605,6 @@ struct AboutView: View {
                     .font(.caption2.bold())
                     .foregroundColor(.red)
             }
-
-            Button {
-                updater.showUpdateSheet = true
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "arrow.down.app.fill")
-                        .font(.system(size: 13.5, weight: .bold))
-                    Text("Cập Nhật Bằng File .IPA (Chọn File Hoặc Dán Link)")
-                        .font(.system(size: 12.5, weight: .bold, design: .rounded))
-                    Spacer()
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(.secondary)
-                }
-                .foregroundColor(.cyan)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 10)
-                .background(Color.cyan.opacity(0.11), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-            }
-            .buttonStyle(.plain)
         }
         .studioCard()
     }
@@ -1882,14 +1862,12 @@ struct AboutView: View {
 struct LiveUpdateSheetView: View {
     @ObservedObject private var updater = LiveUpdateManager.shared
     @Environment(\.dismiss) private var dismiss
-    @State private var showIpaFilePicker: Bool = false
 
     var body: some View {
         NavigationStack {
             ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 16) {
                     headerHeroCard
-                    directIpaUpdateCard
                     changelogCard
 
                     if updater.hasLivePatchUpdate || !updater.hasNativeCoreUpdate {
@@ -1902,7 +1880,6 @@ struct LiveUpdateSheetView: View {
                 }
                 .padding(16)
             }
-            .scrollDismissesKeyboard(.interactively)
             .background(Color(UIColor.systemGroupedBackground))
             .navigationTitle("Cập Nhật Ứng Dụng")
             .navigationBarTitleDisplayMode(.inline)
@@ -1916,163 +1893,7 @@ struct LiveUpdateSheetView: View {
                     }
                 }
             }
-            .sheet(isPresented: $updater.showIpaShareSheet) {
-                if let fileURL = updater.importedLocalIpaURL {
-                    ActivityShareSheetView(items: [fileURL])
-                }
-            }
         }
-    }
-
-    private var directIpaUpdateCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
-                Image(systemName: "arrow.down.app.fill")
-                    .font(.system(size: 16, weight: .bold))
-                    .foregroundColor(.cyan)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Cập Nhật Bằng File .IPA")
-                        .font(.system(size: 15, weight: .bold, design: .rounded))
-                    Text("Chọn file .ipa từ ứng dụng Tệp hoặc dán link .ipa trực tiếp để cài đè giữ nguyên dữ liệu")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            // Cách 1: Chọn trực tiếp file .IPA có sẵn trên iPhone (ứng dụng Tệp / iCloud)
-            Button {
-                showIpaFilePicker = true
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "folder.badge.plus")
-                        .font(.system(size: 15, weight: .bold))
-                    Text("CHỌN FILE .IPA TỪ MÁY (TỆP / ICLOUD)")
-                        .font(.system(size: 13, weight: .black, design: .rounded))
-                }
-                .foregroundColor(.white)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 13)
-                .background(
-                    LinearGradient(colors: [.cyan, .indigo], startPoint: .leading, endPoint: .trailing),
-                    in: RoundedRectangle(cornerRadius: 13, style: .continuous)
-                )
-            }
-            .buttonStyle(.plain)
-            .sheet(isPresented: $showIpaFilePicker) {
-                DocumentPicker(contentTypes: [.item]) { picked in
-                    updater.importLocalIpaFile(picked)
-                }
-            }
-
-            if updater.importedLocalIpaURL != nil {
-                Button {
-                    updater.showIpaShareSheet = true
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "square.and.arrow.up")
-                        Text("Mở \(updater.importedLocalIpaSummary) bằng TrollStore / ESign / Feather")
-                            .font(.caption.bold())
-                            .lineLimit(1)
-                    }
-                    .foregroundColor(.green)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 10)
-                    .padding(.horizontal, 10)
-                    .background(Color.green.opacity(0.14), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                }
-                .buttonStyle(.plain)
-            }
-
-            Divider()
-
-            // Cách 2: Hoặc dán link tải trực tiếp file .IPA để cài đè 1 chạm (OTA / TrollStore / Feather / SideStore / AltStore)
-            Text("HOẶC DÁN LINK FILE .IPA TRỰC TIẾP:")
-                .font(.system(size: 10.5, weight: .bold))
-                .foregroundStyle(.secondary)
-
-            HStack(spacing: 6) {
-                TextField("Dán link trực tiếp file .ipa...", text: $updater.customIpaLinkInput)
-                    .font(.system(size: 12.5, design: .monospaced))
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
-                    .padding(10)
-                    .background(Color(UIColor.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-
-                Button {
-                    if let clip = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines), !clip.isEmpty {
-                        updater.customIpaLinkInput = clip
-                    }
-                } label: {
-                    Text("Dán")
-                        .font(.caption.bold())
-                        .foregroundColor(.cyan)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 10)
-                        .background(Color.cyan.opacity(0.14), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                }
-                .buttonStyle(.plain)
-            }
-
-            Button {
-                KeyboardVisibilityMonitor.dismiss(haptic: false)
-                Task { await updater.prepareDirectIpaLink() }
-            } label: {
-                HStack(spacing: 7) {
-                    if updater.isPreparingIpaLink {
-                        ProgressView().scaleEffect(0.8).tint(.white)
-                    } else {
-                        Image(systemName: "bolt.fill")
-                    }
-                    Text(updater.isPreparingIpaLink ? "ĐANG TẠO LINK CÀI ĐÈ..." : "TẠO LINK CÀI ĐÈ 1-CHẠM TỪ LINK .IPA")
-                        .font(.system(size: 12.5, weight: .heavy, design: .rounded))
-                }
-                .foregroundColor(.white)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 11)
-                .background(Color.indigo.opacity(0.92), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            }
-            .buttonStyle(.plain)
-            .disabled(updater.isPreparingIpaLink)
-
-            if let ok = updater.customIpaStatusMsg {
-                Text(ok)
-                    .font(.caption.bold())
-                    .foregroundColor(.green)
-            }
-            if let err = updater.customIpaError {
-                Text("⚠️ \(err)")
-                    .font(.caption.bold())
-                    .foregroundColor(.red)
-            }
-
-            if let links = updater.customIpaNativeLinks {
-                VStack(alignment: .leading, spacing: 7) {
-                    if let ota = links.ota_itms_url, !ota.isEmpty {
-                        installLinkButton(title: "📲 Cài Đè Trực Tiếp Chuẩn iOS OTA", color: .blue, urlStr: ota)
-                    }
-                    if let ts = links.trollstore_url, !ts.isEmpty {
-                        installLinkButton(title: "⚡ Cài Đè 1-Chạm Qua TrollStore", color: .indigo, urlStr: ts)
-                    }
-                    HStack(spacing: 6) {
-                        if let ss = links.sidestore_url, !ss.isEmpty {
-                            installLinkButton(title: "SideStore", color: .purple, urlStr: ss)
-                        }
-                        if let alt = links.altstore_url, !alt.isEmpty {
-                            installLinkButton(title: "AltStore", color: .teal, urlStr: alt)
-                        }
-                        if let fea = links.feather_url, !fea.isEmpty {
-                            installLinkButton(title: "Feather", color: .pink, urlStr: fea)
-                        }
-                    }
-                    if let raw = links.direct_ipa_url, !raw.isEmpty {
-                        installLinkButton(title: "⬇️ Tải File \(updater.customIpaFileName)", color: .orange, urlStr: raw)
-                    }
-                }
-                .padding(10)
-                .background(Color.green.opacity(0.07), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            }
-        }
-        .studioCard()
     }
 
     private var headerHeroCard: some View {
@@ -2251,16 +2072,6 @@ struct LiveUpdateSheetView: View {
         }
         .buttonStyle(.plain)
     }
-}
-
-struct ActivityShareSheetView: UIViewControllerRepresentable {
-    let items: [Any]
-
-    func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: items, applicationActivities: nil)
-    }
-
-    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
 
 // ==============================================================================

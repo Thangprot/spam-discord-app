@@ -939,6 +939,7 @@ async function ensureD1(env) {
       db.prepare("CREATE TABLE IF NOT EXISTS support_keys (key TEXT PRIMARY KEY, data TEXT NOT NULL, created_at INTEGER DEFAULT 0)"),
       db.prepare("CREATE TABLE IF NOT EXISTS support_tickets (ticket_id TEXT PRIMARY KEY, user_key TEXT NOT NULL, status TEXT NOT NULL, assigned_agent_key TEXT DEFAULT '', assigned_agent_name TEXT DEFAULT '', updated_at INTEGER DEFAULT 0, created_at INTEGER DEFAULT 0, data TEXT NOT NULL)"),
       db.prepare("CREATE TABLE IF NOT EXISTS support_messages (msg_id TEXT PRIMARY KEY, ticket_id TEXT NOT NULL, seq INTEGER DEFAULT 0, created_at INTEGER DEFAULT 0, data TEXT NOT NULL)"),
+      db.prepare("CREATE TABLE IF NOT EXISTS ota_ipa_chunks (upload_id TEXT NOT NULL, chunk_idx INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (upload_id, chunk_idx))"),
     ]);
     D1_INIT_SET.add(db);
   }
@@ -2699,16 +2700,44 @@ function renderAdminDashboardPage(csrfToken) {
     </div>
 
     <div class="card">
-      <h2>📲 Nâng Cấp Cài Đè Bản Core Native IPA (Tùy Chọn — Cài Đè Trực Tiếp Không Xóa App Cũ)</h2>
-      <p class="desc">Chỉ cần điền khi bạn có build file <code>.ipa</code> mới chứa giao diện Swift mới. Cloudflare tự động tạo <code>manifest.plist</code> cài đè OTA chuẩn iOS + link cài đè 1 chạm cho TrollStore / SideStore / AltStore / Feather / ESign (giữ nguyên 100% Key &amp; Token của khách!).</p>
+      <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:6px;">
+        <h2>📦 Nhập File .IPA Cho Toàn Bộ Người Dùng Cập Nhật (Cài Đè Không Xóa App)</h2>
+        <span class="badge b-ok" id="otaStorageModeBadge">Cloudflare Storage</span>
+      </div>
+      <p class="desc">Chọn trực tiếp file <code>.ipa</code> mới từ máy tính / điện thoại để tải lên Cloudflare. Sau khi phát hành, <b>toàn bộ người dùng</b> sẽ nhận thông báo cập nhật và cài đè trực tiếp (iOS OTA / TrollStore / SideStore / AltStore / Feather / ESign) mà <b>giữ nguyên 100% Key &amp; Token</b>!</p>
+
+      <div id="otaUploadedIpaBox" style="margin-bottom:12px;"></div>
+
+      <div style="padding:14px;border-radius:14px;background:rgba(14,165,233,0.08);border:1.5px dashed rgba(56,189,248,0.45);margin-bottom:12px;">
+        <label style="color:#38bdf8;margin-bottom:8px;">📂 CHỌN FILE .IPA TỪ MÁY ĐỂ PHÁT HÀNH CHO ALL NGƯỜI DÙNG</label>
+        <input type="file" id="otaIpaFileInput" accept=".ipa,application/octet-stream" style="margin-bottom:10px;padding:10px;background:rgba(2,6,23,0.6);border-radius:10px;border:1px solid var(--border);width:100%;color:#e2e8f0;">
+        <div class="toggle-row" style="margin-bottom:10px;padding:8px 10px;">
+          <div>
+            <div style="font-size:12.5px;font-weight:700;color:#34d399;">🚀 Tự động tăng mã Build &amp; Phát hành ngay cho tất cả người dùng sau khi upload xong</div>
+            <div style="font-size:11px;color:var(--muted);">Tự động tăng Core Build +1 và Revision +1 để toàn bộ máy hiện thông báo có bản cập nhật mới ngay lập tức.</div>
+          </div>
+          <input type="checkbox" id="otaAutoPublishUpload" checked>
+        </div>
+        <div id="otaUploadProgressBox" style="display:none;margin-bottom:10px;padding:10px;border-radius:10px;background:rgba(2,6,23,0.65);border:1px solid rgba(56,189,248,0.3);">
+          <div style="display:flex;justify-content:space-between;font-size:12px;font-weight:700;color:#38bdf8;margin-bottom:6px;">
+            <span id="otaUploadPhaseTxt">Đang chuẩn bị tải lên...</span>
+            <span id="otaUploadPctTxt">0%</span>
+          </div>
+          <div style="height:8px;border-radius:999px;background:rgba(148,163,184,0.2);overflow:hidden;">
+            <div id="otaUploadBar" style="height:100%;width:0%;background:linear-gradient(90deg,#06b6d4,#6366f1);transition:width 0.2s;"></div>
+          </div>
+        </div>
+        <button class="btn btn-primary" id="btnUploadOtaIpa" onclick="uploadAdminIpaFile()">📤 Tải File .IPA Lên Cloudflare Cho All Users</button>
+      </div>
+
       <div class="grid-3" style="margin-bottom:14px;">
         <div>
-          <label>Mã Core Build IPA (Mặc định: 200)</label>
+          <label>Mã Core Build IPA (Mặc định: 200 — &gt;200 để báo cập nhật IPA)</label>
           <input type="number" id="otaNativeBuild" value="200" min="100" max="999999">
         </div>
         <div style="grid-column: span 2;">
-          <label>Link Trực Tiếp File .IPA (HTTPS — Để trống nếu chỉ cập nhật nóng)</label>
-          <input type="text" id="otaIpaUrl" placeholder="https://.../Discord.ipa (tùy chọn)">
+          <label>Hoặc Link Ngoài File .IPA (HTTPS — Tùy chọn nếu không upload trực tiếp ở trên)</label>
+          <input type="text" id="otaIpaUrl" placeholder="Để trống nếu dùng file .IPA đã upload ở trên, hoặc dán link https://.../Discord.ipa">
         </div>
       </div>
 
@@ -3175,6 +3204,10 @@ function renderAdminDashboardPage(csrfToken) {
         : '';
       document.getElementById('otaNativeBuild').value = ota.native_build_number || 200;
       document.getElementById('otaIpaUrl').value = ota.ipa_download_url || '';
+      window.__otaStorageInfo = d.storage_info || { mode: 'kv', chunk_bytes: 6 * 1024 * 1024, label: 'Cloudflare KV' };
+      const stBadge = document.getElementById('otaStorageModeBadge');
+      if (stBadge) stBadge.textContent = '⚡ ' + (window.__otaStorageInfo.label || 'Cloudflare Storage');
+      renderUploadedIpaBox(ota.uploaded_ipa || null);
       const ui = d.ui_bundle || {};
       document.getElementById('uiAppName').value = ui.app_name || '';
       document.getElementById('uiAppTagline').value = ui.app_tagline || '';
@@ -3265,6 +3298,155 @@ function renderAdminDashboardPage(csrfToken) {
     } finally {
       btn.disabled = false;
       btn.textContent = origTxt;
+    }
+  }
+
+  function renderUploadedIpaBox(meta) {
+    const box = document.getElementById('otaUploadedIpaBox');
+    if (!box) return;
+    if (!meta || !meta.upload_id) {
+      box.innerHTML = '<div style="padding:10px 12px;border-radius:10px;background:rgba(15,23,42,0.5);border:1px solid var(--border);font-size:12px;color:var(--muted);">ℹ️ Chưa có file <code>.ipa</code> nào được tải trực tiếp lên Cloudflare. Hãy chọn file <code>Discord.ipa</code> ở khung bên dưới để phát hành cho toàn bộ người dùng.</div>';
+      return;
+    }
+    const mb = (Number(meta.total_size || 0) / 1048576).toFixed(2);
+    const dt = meta.uploaded_at ? new Date(meta.uploaded_at).toLocaleString('vi-VN') : '';
+    box.innerHTML = '<div style="padding:12px;border-radius:12px;background:rgba(16,185,129,0.12);border:1px solid rgba(52,211,153,0.45);display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;">'
+      + '<div>'
+      + '<div style="font-size:13.5px;font-weight:800;color:#34d399;">✅ Đang Lưu File .IPA Trên Cloudflare Cho All Users</div>'
+      + '<div style="font-size:12px;color:#e2e8f0;margin-top:3px;">📦 <b>' + escHtml(meta.filename || 'Discord.ipa') + '</b> • ' + mb + ' MB • ' + (meta.total_chunks || 1) + ' phần (' + escHtml((meta.storage_mode || 'kv').toUpperCase()) + ')' + (dt ? ' • ' + dt : '') + '</div>'
+      + '</div>'
+      + '<button type="button" class="btn-sm btn-red" onclick="deleteAdminUploadedIpa()">🗑️ Xóa File .IPA</button>'
+      + '</div>';
+  }
+
+  async function deleteAdminUploadedIpa() {
+    if (!confirm('Xóa file .IPA đã upload trên Cloudflare?')) return;
+    try {
+      const d = await api('/admin/ota/ipa_delete', {});
+      if (d.success) {
+        toast('Đã xóa file .IPA trên Cloudflare!');
+        loadOtaAdminData();
+      }
+    } catch (e) {
+      if (e.message !== 'Unauthorized') toast(e.message || 'Lỗi xóa file .IPA', true);
+    }
+  }
+
+  async function uploadAdminIpaFile() {
+    const input = document.getElementById('otaIpaFileInput');
+    const file = input && input.files && input.files[0];
+    if (!file) {
+      toast('Vui lòng chọn file .ipa từ máy trước khi bấm Tải lên!', true);
+      return;
+    }
+    if (!file.name.toLowerCase().endsWith('.ipa')) {
+      toast('File chọn phải có đuôi .ipa (VD: Discord.ipa)!', true);
+      return;
+    }
+    if (file.size < 4096) {
+      toast('File .ipa quá nhỏ hoặc không hợp lệ!', true);
+      return;
+    }
+    // Kiểm tra 4 byte đầu chuẩn PKZIP/IPA (PK\\x03\\x04) ngay trên trình duyệt
+    const headBytes = new Uint8Array(await file.slice(0, 4).arrayBuffer());
+    if (!(headBytes[0] === 0x50 && headBytes[1] === 0x4B && headBytes[2] === 0x03 && headBytes[3] === 0x04)) {
+      toast('File không đúng định dạng gói iOS .IPA hợp lệ (thiếu header PK)!', true);
+      return;
+    }
+
+    const info = window.__otaStorageInfo || { mode: 'kv', chunk_bytes: 6 * 1024 * 1024 };
+    const chunkSize = Math.max(262144, Math.min(8 * 1024 * 1024, Number(info.chunk_bytes) || (6 * 1024 * 1024)));
+    const totalChunks = Math.ceil(file.size / chunkSize);
+
+    const btn = document.getElementById('btnUploadOtaIpa');
+    const progBox = document.getElementById('otaUploadProgressBox');
+    const progBar = document.getElementById('otaUploadBar');
+    const progPhase = document.getElementById('otaUploadPhaseTxt');
+    const progPct = document.getElementById('otaUploadPctTxt');
+
+    btn.disabled = true;
+    btn.textContent = 'Đang tải file .IPA lên Cloudflare...';
+    progBox.style.display = 'block';
+    progBar.style.width = '3%';
+    progPct.textContent = '3%';
+    progPhase.textContent = 'Đang khởi tạo phiên upload (' + totalChunks + ' phần)...';
+
+    try {
+      const initRes = await api('/admin/ota/ipa_init', {
+        filename: file.name,
+        total_size: file.size,
+        total_chunks: totalChunks,
+        chunk_size: chunkSize
+      });
+      if (!initRes.ok || !initRes.upload_id) {
+        throw new Error(initRes.error || 'Không khởi tạo được phiên upload IPA');
+      }
+      const uploadId = initRes.upload_id;
+      const actualChunkSize = Number(initRes.chunk_size) || chunkSize;
+      const actualTotalChunks = Math.ceil(file.size / actualChunkSize);
+      const totalMb = (file.size / 1048576).toFixed(1);
+
+      for (let i = 0; i < actualTotalChunks; i++) {
+        const start = i * actualChunkSize;
+        const end = Math.min(file.size, start + actualChunkSize);
+        const slice = file.slice(start, end);
+        const pct = Math.min(95, Math.round(((i + 0.5) / actualTotalChunks) * 92) + 3);
+        progBar.style.width = pct + '%';
+        progPct.textContent = pct + '%';
+        progPhase.textContent = 'Đang tải lên phần ' + (i + 1) + '/' + actualTotalChunks + ' (' + (end / 1048576).toFixed(1) + ' / ' + totalMb + ' MB)...';
+
+        const resp = await fetch('/admin/ota/ipa_chunk?upload_id=' + encodeURIComponent(uploadId) + '&idx=' + i + '&total=' + actualTotalChunks, {
+          method: 'POST',
+          headers: {
+            'X-Admin-CSRF': CSRF,
+            'Content-Type': 'application/octet-stream'
+          },
+          body: slice
+        });
+        const cj = await resp.json().catch(() => ({}));
+        if (!resp.ok || !cj.ok) {
+          throw new Error(cj.error || ('Lỗi tải phần ' + (i + 1) + ' (HTTP ' + resp.status + ')'));
+        }
+      }
+
+      progBar.style.width = '98%';
+      progPct.textContent = '98%';
+      progPhase.textContent = 'Đang xác nhận & kích hoạt bản cập nhật cho toàn bộ người dùng...';
+
+      const autoPublish = document.getElementById('otaAutoPublishUpload').checked;
+      const changelog = document.getElementById('otaChangelog').value
+        .split(/\\r?\\n/).map(x => x.replace(/^[-•*]\\s*/, '').trim()).filter(Boolean);
+      const fin = await api('/admin/ota/ipa_finish', {
+        upload_id: uploadId,
+        filename: file.name,
+        total_size: file.size,
+        total_chunks: actualTotalChunks,
+        chunk_size: actualChunkSize,
+        auto_publish: autoPublish,
+        version_label: document.getElementById('otaVersionLabel').value.trim(),
+        release_title: document.getElementById('otaReleaseTitle').value.trim(),
+        changelog,
+        force_update: document.getElementById('otaForceUpdate').checked,
+        native_build_number: parseInt(document.getElementById('otaNativeBuild').value, 10) || 200
+      });
+      if (!fin.success) {
+        throw new Error(fin.error || 'Lỗi hoàn tất upload file .IPA');
+      }
+
+      progBar.style.width = '100%';
+      progPct.textContent = '100%';
+      progPhase.textContent = '✅ Đã hoàn tất upload ' + file.name + ' (' + totalMb + ' MB)!';
+      input.value = '';
+      toast(autoPublish
+        ? ('🚀 Đã upload ' + file.name + ' & phát hành ngay bản cập nhật Build #' + fin.ota.native_build_number + ' cho toàn bộ người dùng!')
+        : ('✅ Đã upload ' + file.name + ' lên Cloudflare thành công!'));
+      loadOtaAdminData();
+    } catch (e) {
+      if (e.message !== 'Unauthorized') toast(e.message || 'Lỗi upload file .IPA', true);
+      progPhase.textContent = '⚠️ Lỗi: ' + (e.message || 'Upload thất bại');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '📤 Tải File .IPA Lên Cloudflare Cho All Users';
     }
   }
 
@@ -7715,6 +7897,7 @@ const DEFAULT_OTA_RELEASE = {
   maintenance_message: "🚧 Chức năng này đang được Admin nâng cấp / sửa lỗi, sẽ mở lại sau ít phút!",
   extra_game_presets: [],
   ipa_download_url: "",
+  uploaded_ipa: null,
   bundle_id: "com.quocthang.discord",
   app_title: "Quoc Thang Studio",
   released_at: 0,
@@ -7766,6 +7949,19 @@ function normalizeOtaRelease(raw) {
   }
   const rawIpa = String(src.ipa_download_url || "").trim();
   const cleanIpa = rawIpa.startsWith("https://") ? rawIpa.slice(0, 600) : "";
+  let cleanUploadedIpa = null;
+  if (src.uploaded_ipa && typeof src.uploaded_ipa === "object" && src.uploaded_ipa.upload_id) {
+    cleanUploadedIpa = {
+      upload_id: String(src.uploaded_ipa.upload_id).replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64),
+      filename: String(src.uploaded_ipa.filename || "Discord.ipa").replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 120) || "Discord.ipa",
+      total_size: Math.max(0, Number(src.uploaded_ipa.total_size || 0)),
+      total_chunks: Math.max(1, parseInt(src.uploaded_ipa.total_chunks, 10) || 1),
+      chunk_size: Math.max(65536, parseInt(src.uploaded_ipa.chunk_size, 10) || (6 * 1024 * 1024)),
+      storage_mode: String(src.uploaded_ipa.storage_mode || "kv"),
+      r2_key: String(src.uploaded_ipa.r2_key || ""),
+      uploaded_at: Number(src.uploaded_ipa.uploaded_at || 0),
+    };
+  }
 
   return {
     enabled: src.enabled !== false,
@@ -7780,6 +7976,7 @@ function normalizeOtaRelease(raw) {
     maintenance_message: String(src.maintenance_message || DEFAULT_OTA_RELEASE.maintenance_message).trim().slice(0, 240) || DEFAULT_OTA_RELEASE.maintenance_message,
     extra_game_presets: cleanGames,
     ipa_download_url: cleanIpa,
+    uploaded_ipa: cleanUploadedIpa,
     bundle_id: String(src.bundle_id || "com.quocthang.discord").trim().slice(0, 80) || "com.quocthang.discord",
     app_title: String(src.app_title || "Quoc Thang Studio").trim().slice(0, 80) || "Quoc Thang Studio",
     released_at: Number(src.released_at) || 0,
@@ -7870,17 +8067,79 @@ async function getOtaUpdatedDevicesCount(env, rev) {
   return 0;
 }
 
-function isSafePublicHttpsUrl(rawUrl) {
-  try {
-    const u = new URL(String(rawUrl || "").trim());
-    if (u.protocol !== "https:") return false;
-    const host = (u.hostname || "").toLowerCase();
-    if (!host || host === "localhost" || host === "::1" || host.endsWith(".local") || host.endsWith(".internal")) return false;
-    if (/^(127\.|10\.|192\.168\.|169\.254\.|0\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host)) return false;
-    return true;
-  } catch {
-    return false;
+const MEM_IPA_UPLOAD_SESSIONS = new Map(); // uploadId -> { storage_mode, filename, total_size, total_chunks, chunk_size, r2_key, r2_upload_id, r2_parts: [] }
+
+function getOtaR2Bucket(env) {
+  const b = env && (env.OTA_BUCKET || env.R2 || env.IPA_BUCKET);
+  return (b && typeof b.put === "function" && typeof b.get === "function") ? b : null;
+}
+
+function getOtaKvNamespace(env) {
+  const kv = env && (env.APP_DATA || env.KEYS);
+  return (kv && typeof kv.put === "function" && typeof kv.get === "function") ? kv : null;
+}
+
+function getOtaIpaStorageInfo(env) {
+  if (getOtaR2Bucket(env)) {
+    return { mode: "r2", chunk_bytes: 8 * 1024 * 1024, label: "Cloudflare R2 (Tối đa 5GB, 0đ Egress)" };
   }
+  if (getOtaKvNamespace(env)) {
+    return { mode: "kv", chunk_bytes: 6 * 1024 * 1024, label: "Cloudflare KV (Chunked 6MB/phần)" };
+  }
+  if (getD1(env)) {
+    return { mode: "d1", chunk_bytes: 512 * 1024, label: "Cloudflare D1 BLOB (Chunked 512KB/phần)" };
+  }
+  return { mode: "none", chunk_bytes: 6 * 1024 * 1024, label: "Chưa gắn KV / R2 / D1" };
+}
+
+async function deleteUploadedIpaBinary(env, meta) {
+  if (!meta || !meta.upload_id) return;
+  const mode = String(meta.storage_mode || "kv");
+  if (mode === "r2") {
+    const r2 = getOtaR2Bucket(env);
+    if (r2 && meta.r2_key) {
+      try { await r2.delete(meta.r2_key); } catch {}
+    }
+    return;
+  }
+  if (mode === "kv") {
+    const kv = getOtaKvNamespace(env);
+    if (kv) {
+      const total = Math.max(1, parseInt(meta.total_chunks, 10) || 1);
+      for (let i = 0; i < total; i++) {
+        try { await kv.delete(`OTA:IPA_BIN:${meta.upload_id}:${i}`); } catch {}
+      }
+    }
+    return;
+  }
+  if (mode === "d1") {
+    const db = await ensureD1(env);
+    if (db) {
+      try { await db.prepare("DELETE FROM ota_ipa_chunks WHERE upload_id = ?1").bind(meta.upload_id).run(); } catch {}
+    }
+  }
+}
+
+async function readUploadedIpaChunk(env, meta, chunkIdx) {
+  const mode = String(meta.storage_mode || "kv");
+  if (mode === "kv") {
+    const kv = getOtaKvNamespace(env);
+    if (!kv) return null;
+    const ab = await kv.get(`OTA:IPA_BIN:${meta.upload_id}:${chunkIdx}`, "arrayBuffer");
+    if (!ab) return null;
+    return ab instanceof Uint8Array ? ab : new Uint8Array(ab);
+  }
+  if (mode === "d1") {
+    const db = await ensureD1(env);
+    if (!db) return null;
+    const row = await db.prepare("SELECT data FROM ota_ipa_chunks WHERE upload_id = ?1 AND chunk_idx = ?2").bind(meta.upload_id, chunkIdx).first();
+    if (!row || !row.data) return null;
+    if (row.data instanceof Uint8Array) return row.data;
+    if (row.data instanceof ArrayBuffer) return new Uint8Array(row.data);
+    if (Array.isArray(row.data)) return new Uint8Array(row.data);
+    return null;
+  }
+  return null;
 }
 
 function buildNativeInstallLinks(manifestUrl, ipaUrl) {
@@ -7898,12 +8157,25 @@ function buildNativeInstallLinks(manifestUrl, ipaUrl) {
 async function buildOtaClientManifest(req, otaCfg) {
   const cfg = otaCfg || DEFAULT_OTA_RELEASE;
   let nativeLinks = null;
-  if (cfg.enabled !== false && cfg.ipa_download_url && cfg.ipa_download_url.startsWith("https://")) {
+  const hasUploadedIpa = !!(cfg.uploaded_ipa && cfg.uploaded_ipa.upload_id && cfg.uploaded_ipa.total_size > 0);
+  const hasExternalIpa = !!(cfg.ipa_download_url && cfg.ipa_download_url.startsWith("https://"));
+
+  if (cfg.enabled !== false && (hasUploadedIpa || hasExternalIpa)) {
     const origin = new URL(req.url).origin;
-    const expSec = Math.floor(nowMs() / 1000) + 3600;
-    const sig = await hmacSign(`OTA_MANIFEST:${expSec}:${cfg.patch_revision}:${cfg.ipa_download_url}`, SERVER_MASTER_SECRET);
-    const manifestUrl = `${origin}/ota/manifest.plist?t=${expSec}.${cfg.patch_revision}.${sig}`;
-    nativeLinks = buildNativeInstallLinks(manifestUrl, cfg.ipa_download_url);
+    const expSec = Math.floor(nowMs() / 1000) + 7200;
+    const rev = cfg.patch_revision || 1;
+    if (hasExternalIpa) {
+      const sig = await hmacSign(`OTA_MANIFEST:${expSec}:${rev}:${cfg.ipa_download_url}`, SERVER_MASTER_SECRET);
+      const manifestUrl = `${origin}/ota/manifest.plist?t=${expSec}.${rev}.${sig}`;
+      nativeLinks = buildNativeInstallLinks(manifestUrl, cfg.ipa_download_url);
+    } else {
+      const uid = cfg.uploaded_ipa.upload_id;
+      const ipaSig = await hmacSign(`OTA_APP_IPA:${expSec}:${rev}:${uid}`, SERVER_MASTER_SECRET);
+      const ipaUrl = `${origin}/ota/app.ipa?t=${expSec}.${rev}.${uid}.${ipaSig}`;
+      const manSig = await hmacSign(`OTA_MANIFEST_UPLOADED:${expSec}:${rev}:${uid}`, SERVER_MASTER_SECRET);
+      const manifestUrl = `${origin}/ota/manifest.plist?u=${expSec}.${rev}.${uid}.${manSig}`;
+      nativeLinks = buildNativeInstallLinks(manifestUrl, ipaUrl);
+    }
   }
   return {
     enabled: cfg.enabled !== false,
@@ -7920,7 +8192,6 @@ async function buildOtaClientManifest(req, otaCfg) {
     min_spam_delay_ms: cfg.hotfix?.min_spam_delay_ms || 0,
     check_route: "/app-update/check",
     apply_route: "/app-update/apply",
-    ipa_link_route: "/app-update/ipa-link",
     native_links: nativeLinks,
   };
 }
@@ -7969,28 +8240,29 @@ function buildAppleOtaManifestXml(ipaUrl, bundleId, versionStr, title) {
 </plist>`;
 }
 
-// GET /ota/manifest.plist?t=<exp>.<rev>.<hmac> HOẶC ?u=<b64url>&e=<exp>&s=<hmac>: Phục vụ Apple Wireless OTA Manifest cài đè trực tiếp không xóa app cũ!
+// GET /ota/manifest.plist?t=<exp>.<rev>.<hmac> HOẶC ?u=<exp>.<rev>.<uploadId>.<hmac>: Phục vụ Apple Wireless OTA Manifest cài đè trực tiếp không xóa app cũ!
 async function handleServeOtaAppleManifest(req, env) {
   const url = new URL(req.url);
+  const origin = url.origin;
   const otaCfg = await getOtaRelease(env);
 
-  // Chế độ 1: Link .IPA trực tiếp người dùng nhập trong App
-  const uParam = String(url.searchParams.get("u") || "").trim();
-  const eParam = parseInt(url.searchParams.get("e") || "0", 10) || 0;
-  const sParam = String(url.searchParams.get("s") || "").trim();
-  if (uParam && eParam > 0 && sParam) {
-    if (Math.floor(nowMs() / 1000) > eParam) {
-      return new Response("OTA manifest link expired", { status: 403 });
+  // Chế độ 1: File .IPA Admin upload trực tiếp lên Cloudflare
+  const uTok = String(url.searchParams.get("u") || "").trim();
+  if (uTok) {
+    const parts = uTok.split(".");
+    if (parts.length !== 4) return new Response("Invalid OTA token", { status: 403 });
+    const [expStr, revStr, uid, sig] = parts;
+    const expSec = parseInt(expStr, 10) || 0;
+    const rev = parseInt(revStr, 10) || 0;
+    if (Math.floor(nowMs() / 1000) > expSec) return new Response("OTA manifest link expired", { status: 403 });
+    if (!otaCfg.uploaded_ipa || otaCfg.uploaded_ipa.upload_id !== uid) {
+      return new Response("Uploaded IPA no longer available", { status: 404 });
     }
-    const expected = await hmacSign(`OTA_DIRECT_IPA:${eParam}:${uParam}`, SERVER_MASTER_SECRET);
-    if (!(await timingSafeEqualStr(sParam, expected))) {
-      return new Response("Invalid OTA signature", { status: 403 });
-    }
-    let ipaUrl = "";
-    try { ipaUrl = dec.decode(base64ToUint8(uParam)); } catch {}
-    if (!isSafePublicHttpsUrl(ipaUrl)) {
-      return new Response("Invalid IPA URL", { status: 400 });
-    }
+    const expected = await hmacSign(`OTA_MANIFEST_UPLOADED:${expSec}:${rev}:${uid}`, SERVER_MASTER_SECRET);
+    if (!(await timingSafeEqualStr(sig, expected))) return new Response("Invalid OTA signature", { status: 403 });
+
+    const ipaSig = await hmacSign(`OTA_APP_IPA:${expSec}:${rev}:${uid}`, SERVER_MASTER_SECRET);
+    const ipaUrl = `${origin}/ota/app.ipa?t=${expSec}.${rev}.${uid}.${ipaSig}`;
     const xml = buildAppleOtaManifestXml(ipaUrl, otaCfg.bundle_id, otaCfg.version_label, otaCfg.app_title);
     return new Response(xml, {
       status: 200,
@@ -7998,7 +8270,7 @@ async function handleServeOtaAppleManifest(req, env) {
     });
   }
 
-  // Chế độ 2: Bản phát hành OTA của Admin
+  // Chế độ 2: Link ngoài .IPA do Admin dán
   const token = String(url.searchParams.get("t") || "").trim();
   const parts = token.split(".");
   if (parts.length !== 3) return new Response("Invalid OTA token", { status: 403 });
@@ -8026,33 +8298,302 @@ async function handleServeOtaAppleManifest(req, env) {
   });
 }
 
-// POST /app-update/ipa-link (Layer-4 Encrypted): Người dùng dán link file .IPA trực tiếp -> Cloudflare ký manifest.plist & trả link cài đè 1 chạm!
-async function handleAppUpdateDirectIpaLink(req, env) {
-  return handleEncryptedAppEndpoint(req, env, async (body, nonce, ts) => {
-    const auth = await verifyCustomerSupportAccess(req, env, body, nonce, ts);
-    if (!auth.ok) return { valid: false, ...auth };
+// GET / HEAD /ota/app.ipa?t=<exp>.<rev>.<uploadId>.<hmac>: Phục vụ file .IPA Admin đã upload (hỗ trợ đầy đủ HEAD, Content-Length & 206 Partial Content Range cho iOS OTA / TrollStore!)
+async function handleServeUploadedOtaIpa(req, env) {
+  const url = new URL(req.url);
+  const token = String(url.searchParams.get("t") || "").trim();
+  const parts = token.split(".");
+  if (parts.length !== 4) return new Response("Invalid IPA token", { status: 403 });
+  const [expStr, revStr, uid, sig] = parts;
+  const expSec = parseInt(expStr, 10) || 0;
+  const rev = parseInt(revStr, 10) || 0;
+  if (Math.floor(nowMs() / 1000) > expSec) return new Response("IPA download link expired", { status: 403 });
 
-    const rawUrl = String(body.ipa_url || "").trim();
-    if (!isSafePublicHttpsUrl(rawUrl)) {
-      return { valid: false, error: "Link file .IPA không hợp lệ! Vui lòng dán link HTTPS trực tiếp tới file .ipa." };
+  const expected = await hmacSign(`OTA_APP_IPA:${expSec}:${rev}:${uid}`, SERVER_MASTER_SECRET);
+  if (!(await timingSafeEqualStr(sig, expected))) return new Response("Invalid IPA signature", { status: 403 });
+
+  const otaCfg = await getOtaRelease(env);
+  const meta = otaCfg.uploaded_ipa;
+  if (!meta || meta.upload_id !== uid || !meta.total_size) {
+    return new Response("IPA file not found", { status: 404 });
+  }
+
+  const totalSize = Number(meta.total_size);
+  const safeName = String(meta.filename || "Discord.ipa").replace(/[^A-Za-z0-9._-]/g, "_") || "Discord.ipa";
+  const rangeHdr = req.headers.get("Range") || "";
+  let rangeStart = 0;
+  let rangeEnd = totalSize - 1;
+  let isPartial = false;
+
+  if (rangeHdr) {
+    const m = rangeHdr.match(/^bytes=(\d*)-(\d*)$/);
+    if (m) {
+      if (m[1] === "" && m[2] !== "") {
+        const suffixLen = parseInt(m[2], 10);
+        rangeStart = Math.max(0, totalSize - suffixLen);
+        rangeEnd = totalSize - 1;
+        isPartial = true;
+      } else if (m[1] !== "") {
+        rangeStart = parseInt(m[1], 10);
+        rangeEnd = m[2] !== "" ? Math.min(totalSize - 1, parseInt(m[2], 10)) : (totalSize - 1);
+        isPartial = true;
+      }
+      if (isPartial && (rangeStart < 0 || rangeStart >= totalSize || rangeEnd < rangeStart)) {
+        return new Response("Range Not Satisfiable", {
+          status: 416,
+          headers: { "Content-Range": `bytes */${totalSize}` },
+        });
+      }
     }
-    const pathname = new URL(rawUrl).pathname;
-    const rawName = decodeURIComponent((pathname.split("/").pop() || "Discord.ipa")).replace(/[^A-Za-z0-9._-]/g, "_") || "Discord.ipa";
-    const ipaFilename = rawName.toLowerCase().endsWith(".ipa") ? rawName : `${rawName}.ipa`;
+  }
 
-    const origin = new URL(req.url).origin;
-    const expSec = Math.floor(nowMs() / 1000) + 3600;
-    const uB64 = uint8ToBase64(enc.encode(rawUrl));
-    const sig = await hmacSign(`OTA_DIRECT_IPA:${expSec}:${uB64}`, SERVER_MASTER_SECRET);
-    const manifestUrl = `${origin}/ota/manifest.plist?u=${encodeURIComponent(uB64)}&e=${expSec}&s=${sig}`;
-    const nativeLinks = buildNativeInstallLinks(manifestUrl, rawUrl);
-
-    return {
-      valid: true,
-      ipa_filename: ipaFilename,
-      native_links: nativeLinks,
-    };
+  const sliceLen = rangeEnd - rangeStart + 1;
+  const headers = new Headers({
+    "Content-Type": "application/octet-stream",
+    "Content-Disposition": `attachment; filename="${safeName}"`,
+    "Accept-Ranges": "bytes",
+    "Content-Length": String(sliceLen),
+    "Cache-Control": "no-store",
   });
+  if (isPartial) {
+    headers.set("Content-Range", `bytes ${rangeStart}-${rangeEnd}/${totalSize}`);
+  }
+  if (req.method === "HEAD") {
+    return new Response(null, { status: isPartial ? 206 : 200, headers });
+  }
+
+  // Nếu lưu trên R2 -> stream trực tiếp từ R2
+  if (meta.storage_mode === "r2") {
+    const r2 = getOtaR2Bucket(env);
+    if (!r2 || !meta.r2_key) return new Response("R2 storage unavailable", { status: 500 });
+    const obj = isPartial
+      ? await r2.get(meta.r2_key, { range: { offset: rangeStart, length: sliceLen } })
+      : await r2.get(meta.r2_key);
+    if (!obj) return new Response("IPA object missing in R2", { status: 404 });
+    return new Response(obj.body, { status: isPartial ? 206 : 200, headers });
+  }
+
+  // Nếu lưu theo chunk trong KV hoặc D1 -> stream từng chunk nối tiếp nhau (tốn tối đa 1 chunk RAM!)
+  const chunkSize = Number(meta.chunk_size) || (6 * 1024 * 1024);
+  const startChunk = Math.floor(rangeStart / chunkSize);
+  const endChunk = Math.floor(rangeEnd / chunkSize);
+  let curChunk = startChunk;
+
+  const stream = new ReadableStream({
+    async pull(controller) {
+      if (curChunk > endChunk) {
+        controller.close();
+        return;
+      }
+      const idx = curChunk++;
+      const chunkBytes = await readUploadedIpaChunk(env, meta, idx);
+      if (!chunkBytes) {
+        controller.error(new Error(`Missing IPA chunk #${idx}`));
+        return;
+      }
+      const chunkGlobalStart = idx * chunkSize;
+      const localStart = Math.max(0, rangeStart - chunkGlobalStart);
+      const localEnd = Math.min(chunkBytes.byteLength - 1, rangeEnd - chunkGlobalStart);
+      if (localEnd >= localStart) {
+        controller.enqueue(chunkBytes.subarray(localStart, localEnd + 1));
+      }
+    },
+  });
+
+  return new Response(stream, { status: isPartial ? 206 : 200, headers });
+}
+
+// POST /admin/ota/ipa_init: Admin bắt đầu phiên tải file .IPA lên Cloudflare
+async function handleAdminOtaIpaInit(req, env) {
+  const guard = await requireAdmin(req, env);
+  if (guard.res) return guard.res;
+
+  const stInfo = getOtaIpaStorageInfo(env);
+  if (stInfo.mode === "none") {
+    return json({ ok: false, error: "Worker chưa gắn kho lưu trữ KV (APP_DATA), R2 (OTA_BUCKET) hoặc D1 (DB)!" }, 400);
+  }
+
+  const body = await req.json().catch(() => ({}));
+  const filename = String(body.filename || "Discord.ipa").replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 120) || "Discord.ipa";
+  const totalSize = Number(body.total_size || 0);
+  if (!filename.toLowerCase().endsWith(".ipa") || totalSize < 4096 || totalSize > 250 * 1024 * 1024) {
+    return json({ ok: false, error: "File .IPA không hợp lệ hoặc vượt quá giới hạn 250MB." }, 400);
+  }
+
+  const chunkSize = stInfo.chunk_bytes;
+  const totalChunks = Math.ceil(totalSize / chunkSize);
+  const uploadId = `IPA_${nowMs().toString(36).toUpperCase()}_${randomChunk(6)}`;
+
+  const sess = {
+    upload_id: uploadId,
+    storage_mode: stInfo.mode,
+    filename,
+    total_size: totalSize,
+    total_chunks: totalChunks,
+    chunk_size: chunkSize,
+    r2_key: "",
+    r2_upload_id: "",
+    r2_parts: [],
+    created_at: nowMs(),
+  };
+
+  if (stInfo.mode === "r2") {
+    const r2 = getOtaR2Bucket(env);
+    sess.r2_key = `ota/${uploadId}_${filename}`;
+    if (totalChunks > 1 && typeof r2.createMultipartUpload === "function") {
+      const mp = await r2.createMultipartUpload(sess.r2_key, {
+        httpMetadata: { contentType: "application/octet-stream" },
+      });
+      sess.r2_upload_id = mp.uploadId;
+    }
+  }
+
+  MEM_IPA_UPLOAD_SESSIONS.set(uploadId, sess);
+  await sysPutRaw(env, `OTA:UP_SESS:${uploadId}`, JSON.stringify(sess), { bestEffort: true, ttlSec: 3600 });
+
+  return json({
+    ok: true,
+    upload_id: uploadId,
+    storage_mode: stInfo.mode,
+    chunk_size: chunkSize,
+    total_chunks: totalChunks,
+  });
+}
+
+// POST /admin/ota/ipa_chunk?upload_id=...&idx=...: Nhận từng mảnh binary thô của file .IPA (Zero base64 overhead!)
+async function handleAdminOtaIpaChunk(req, env) {
+  const guard = await requireAdmin(req, env);
+  if (guard.res) return guard.res;
+
+  const url = new URL(req.url);
+  const uploadId = String(url.searchParams.get("upload_id") || "").replace(/[^A-Za-z0-9_-]/g, "");
+  const idx = parseInt(url.searchParams.get("idx") || "-1", 10);
+  if (!uploadId || isNaN(idx) || idx < 0) {
+    return json({ ok: false, error: "Thiếu upload_id hoặc chỉ số mảnh file." }, 400);
+  }
+
+  let sess = MEM_IPA_UPLOAD_SESSIONS.get(uploadId);
+  if (!sess) {
+    const raw = await sysGetRaw(env, `OTA:UP_SESS:${uploadId}`);
+    if (raw) { try { sess = JSON.parse(raw); MEM_IPA_UPLOAD_SESSIONS.set(uploadId, sess); } catch {} }
+  }
+  if (!sess) return json({ ok: false, error: "Phiên upload đã hết hạn, vui lòng chọn file tải lại." }, 404);
+  if (idx >= sess.total_chunks) return json({ ok: false, error: "Chỉ số mảnh file vượt quá tổng số phần." }, 400);
+
+  const ab = await req.arrayBuffer();
+  if (!ab || ab.byteLength === 0) return json({ ok: false, error: "Mảnh dữ liệu rỗng." }, 400);
+  const bytes = new Uint8Array(ab);
+
+  // Xác minh header PKZIP của file .IPA ngay tại mảnh đầu tiên (#0)
+  if (idx === 0) {
+    if (bytes.length < 4 || !(bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04)) {
+      return json({ ok: false, error: "File không đúng cấu trúc gói iOS .IPA hợp lệ (sai chữ ký PKZIP)!" }, 400);
+    }
+  }
+
+  if (sess.storage_mode === "r2") {
+    const r2 = getOtaR2Bucket(env);
+    if (!r2) return json({ ok: false, error: "R2 binding không khả dụng." }, 500);
+    if (sess.r2_upload_id) {
+      const mp = r2.resumeMultipartUpload(sess.r2_key, sess.r2_upload_id);
+      const uploaded = await mp.uploadPart(idx + 1, bytes);
+      sess.r2_parts = (sess.r2_parts || []).filter(p => p.partNumber !== (idx + 1));
+      sess.r2_parts.push({ partNumber: idx + 1, etag: uploaded.etag });
+      await sysPutRaw(env, `OTA:UP_SESS:${uploadId}`, JSON.stringify(sess), { bestEffort: true, ttlSec: 3600 });
+    } else {
+      await r2.put(sess.r2_key, bytes, { httpMetadata: { contentType: "application/octet-stream" } });
+    }
+  } else if (sess.storage_mode === "kv") {
+    const kv = getOtaKvNamespace(env);
+    if (!kv) return json({ ok: false, error: "KV binding không khả dụng." }, 500);
+    await kv.put(`OTA:IPA_BIN:${uploadId}:${idx}`, ab);
+  } else if (sess.storage_mode === "d1") {
+    const db = await ensureD1(env);
+    if (!db) return json({ ok: false, error: "D1 binding không khả dụng." }, 500);
+    await db.prepare("INSERT OR REPLACE INTO ota_ipa_chunks (upload_id, chunk_idx, data) VALUES (?1, ?2, ?3)")
+      .bind(uploadId, idx, bytes)
+      .run();
+  }
+
+  return json({ ok: true, idx, bytes: bytes.byteLength });
+}
+
+// POST /admin/ota/ipa_finish: Hoàn tất upload file .IPA & phát hành ngay cho toàn bộ người dùng!
+async function handleAdminOtaIpaFinish(req, env, ctx) {
+  const guard = await requireAdmin(req, env);
+  if (guard.res) return guard.res;
+
+  const body = await req.json().catch(() => ({}));
+  const uploadId = String(body.upload_id || "").replace(/[^A-Za-z0-9_-]/g, "");
+  let sess = MEM_IPA_UPLOAD_SESSIONS.get(uploadId);
+  if (!sess) {
+    const raw = await sysGetRaw(env, `OTA:UP_SESS:${uploadId}`);
+    if (raw) { try { sess = JSON.parse(raw); } catch {} }
+  }
+  if (!sess) return json({ success: false, error: "Không tìm thấy phiên upload .IPA." }, 404);
+
+  if (sess.storage_mode === "r2" && sess.r2_upload_id) {
+    const r2 = getOtaR2Bucket(env);
+    const mp = r2.resumeMultipartUpload(sess.r2_key, sess.r2_upload_id);
+    const ordered = (sess.r2_parts || []).slice().sort((a, b) => a.partNumber - b.partNumber);
+    await mp.complete(ordered);
+  }
+
+  const cur = await getOtaRelease(env);
+  const oldMeta = cur.uploaded_ipa;
+
+  const newMeta = {
+    upload_id: sess.upload_id,
+    filename: sess.filename,
+    total_size: sess.total_size,
+    total_chunks: sess.total_chunks,
+    chunk_size: sess.chunk_size,
+    storage_mode: sess.storage_mode,
+    r2_key: sess.r2_key || "",
+    uploaded_at: nowMs(),
+  };
+
+  const autoPublish = body.auto_publish !== false;
+  const reqBuild = parseInt(body.native_build_number, 10) || cur.native_build_number || 200;
+  const nextBuild = autoPublish ? Math.max(201, Math.max(cur.native_build_number || 200, reqBuild) + 1) : reqBuild;
+
+  const nextOta = await saveOtaRelease(env, {
+    ...cur,
+    enabled: true,
+    version_label: String(body.version_label || cur.version_label || "v2.0").trim() || cur.version_label,
+    release_title: String(body.release_title || cur.release_title || "").trim() || cur.release_title,
+    changelog: Array.isArray(body.changelog) && body.changelog.length ? body.changelog : cur.changelog,
+    force_update: body.force_update !== undefined ? !!body.force_update : cur.force_update,
+    native_build_number: nextBuild,
+    ipa_download_url: "", // Ưu tiên dùng file .IPA vừa upload trực tiếp lên Cloudflare!
+    uploaded_ipa: newMeta,
+  }, autoPublish);
+
+  MEM_IPA_UPLOAD_SESSIONS.delete(uploadId);
+  await sysDeleteRaw(env, `OTA:UP_SESS:${uploadId}`);
+
+  // Xóa file .IPA cũ trong nền để tiết kiệm dung lượng Cloudflare
+  if (oldMeta && oldMeta.upload_id && oldMeta.upload_id !== newMeta.upload_id) {
+    const cleanup = deleteUploadedIpaBinary(env, oldMeta);
+    if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(cleanup);
+    else await cleanup;
+  }
+
+  const updatedCount = await getOtaUpdatedDevicesCount(env, nextOta.patch_revision || 1);
+  return json({ success: true, ota: nextOta, updated_devices_count: updatedCount });
+}
+
+// POST /admin/ota/ipa_delete: Xóa file .IPA đã upload trên Cloudflare
+async function handleAdminOtaIpaDelete(req, env) {
+  const guard = await requireAdmin(req, env);
+  if (guard.res) return guard.res;
+
+  const cur = await getOtaRelease(env);
+  if (cur.uploaded_ipa) {
+    await deleteUploadedIpaBinary(env, cur.uploaded_ipa);
+  }
+  const next = await saveOtaRelease(env, { ...cur, uploaded_ipa: null }, false);
+  return json({ success: true, ota: next });
 }
 
 async function handleAppUpdateCheck(req, env) {
@@ -8226,7 +8767,8 @@ async function handleAdminOtaGet(req, env) {
   const ota = await getOtaRelease(env);
   const uiBundle = await getUiBundleConfig(env);
   const updatedCount = await getOtaUpdatedDevicesCount(env, ota.patch_revision || 1);
-  return json({ ok: true, ota, ui_bundle: uiBundle, updated_devices_count: updatedCount });
+  const storageInfo = getOtaIpaStorageInfo(env);
+  return json({ ok: true, ota, ui_bundle: uiBundle, updated_devices_count: updatedCount, storage_info: storageInfo });
 }
 
 async function handleAdminOtaSave(req, env) {
@@ -8251,6 +8793,9 @@ export default {
       if (req.method === "GET" && url.pathname === "/ota/manifest.plist") {
         return await handleServeOtaAppleManifest(req, env);
       }
+      if ((req.method === "GET" || req.method === "HEAD") && url.pathname === "/ota/app.ipa") {
+        return await handleServeUploadedOtaIpa(req, env);
+      }
       switch (url.pathname) {
         case "/":                           return new Response("Quoc Thang Studio — Secure Anti-Crack Server v4", { headers: { "Content-Type": "text/plain; charset=utf-8" } });
         case "/admin":                      return await handleAdminPage(req, env);
@@ -8272,6 +8817,10 @@ export default {
         case "/admin/tokens/clear":         return await handleAdminTokenClear(req, env);
         case "/admin/ota/get":              return await handleAdminOtaGet(req, env);
         case "/admin/ota/save":             return await handleAdminOtaSave(req, env);
+        case "/admin/ota/ipa_init":         return await handleAdminOtaIpaInit(req, env);
+        case "/admin/ota/ipa_chunk":        return await handleAdminOtaIpaChunk(req, env);
+        case "/admin/ota/ipa_finish":       return await handleAdminOtaIpaFinish(req, env, ctx);
+        case "/admin/ota/ipa_delete":       return await handleAdminOtaIpaDelete(req, env);
         case "/admin/ui-bundle/save":       return await handleAdminUiBundleSave(req, env);
         // Admin Support Team & Support Keys Management
         case "/admin/support/generate":     return await handleAdminSupportGenerateKey(req, env);
@@ -8293,7 +8842,6 @@ export default {
         case "/game-asset":                 return await handleGameAssetUpload(req, env);
         case "/app-update/check":           return await handleAppUpdateCheck(req, env);
         case "/app-update/apply":           return await handleAppUpdateApply(req, env);
-        case "/app-update/ipa-link":        return await handleAppUpdateDirectIpaLink(req, env);
         case "/ui-bundle":                  return await handleUserUiBundle(req, env);
         // User Live Support Chat Endpoints (Cloudflare Encrypted Envelope + Layer 4)
         case "/support/user/key-status":    return await handleUserSupportKeyStatus(req, env);
