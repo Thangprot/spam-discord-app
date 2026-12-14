@@ -1055,6 +1055,7 @@ final class DiscordStreamMediaSession: NSObject, URLSessionWebSocketDelegate {
     private var rtxSsrc: Int = 0
     private var voiceSeq: Int = -1
     private var daveSession: DaveE2EESession?
+    private var pendingExternalSenderData: Data?
     private var negotiatedVideoCodec: String = "H264"
     private var negotiatedDaveVer: Int = 0
 
@@ -1115,6 +1116,7 @@ final class DiscordStreamMediaSession: NSObject, URLSessionWebSocketDelegate {
         hasLoggedDaveVidErr = false
         hasLoggedWaitingDave = false
         voiceSeq = -1
+        pendingExternalSenderData = nil
         webrtcMonitorTask?.cancel()
         webrtcMonitorTask = nil
         webrtcClient?.close()
@@ -1226,6 +1228,10 @@ final class DiscordStreamMediaSession: NSObject, URLSessionWebSocketDelegate {
                 self.daveSession?.destroy()
                 if uid64 > 0 && daveCid64 > 0 {
                     let dave = DaveE2EESession(protocolVersion: UInt16(daveVer), userId: uid64, channelId: daveCid64)
+                    if let pendingExt = self.pendingExternalSenderData {
+                        _ = dave.setExternalSender(pendingExt)
+                        self.pendingExternalSenderData = nil
+                    }
                     self.daveSession = dave
                     if let kp = dave.reinit() {
                         await sendBinary(op: 26, payload: kp)
@@ -1289,11 +1295,16 @@ final class DiscordStreamMediaSession: NSObject, URLSessionWebSocketDelegate {
         self.voiceSeq = (Int(raw[b]) << 8) | Int(raw[b + 1])
         let op = raw[b + 2]
         let payload = Data(raw.dropFirst(3))
+        if op == 25 && self.daveSession == nil {
+            self.pendingExternalSenderData = payload
+            return
+        }
         guard let dave = self.daveSession else { return }
 
         switch op {
         case 25:
             _ = dave.setExternalSender(payload)
+            self.pendingExternalSenderData = nil
         case 27:
             let res = dave.processProposals(payload: payload)
             if res.ok, let cw = res.commitWelcome {

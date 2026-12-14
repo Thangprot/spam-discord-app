@@ -1326,4 +1326,76 @@ mod tests {
             dave_buffer_free(rewritten);
         }
     }
+
+    #[test]
+    fn test_xchacha20_poly1305_rtp_roundtrip() {
+        let key: [u8; 32] = [0x42; 32];
+        let mut nonce: [u8; 24] = [0u8; 24];
+        nonce[0..4].copy_from_slice(&0x01020304u32.to_be_bytes());
+        let rtp_header: [u8; 12] = [
+            0x80, 0x78, 0x00, 0x01, 0x00, 0x00, 0x03, 0xC0, 0x11, 0x22, 0x33, 0x44,
+        ];
+        let opus_payload: [u8; 8] = [0xFC, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70];
+
+        unsafe {
+            let enc = dave_xchacha20_poly1305_encrypt(
+                key.as_ptr(),
+                nonce.as_ptr(),
+                rtp_header.as_ptr(),
+                rtp_header.len(),
+                opus_payload.as_ptr(),
+                opus_payload.len(),
+            );
+            assert!(!enc.ptr.is_null());
+            assert_eq!(enc.len, opus_payload.len() + 16);
+            let ct = slice::from_raw_parts(enc.ptr, enc.len);
+
+            let cipher = XChaCha20Poly1305::new((&key).into());
+            let dec = cipher
+                .decrypt(
+                    XNonce::from_slice(&nonce),
+                    Payload {
+                        msg: ct,
+                        aad: &rtp_header,
+                    },
+                )
+                .expect("XChaCha20-Poly1305 decrypt failed");
+            assert_eq!(dec, opus_payload);
+            dave_buffer_free(enc);
+        }
+    }
+
+    #[test]
+    fn test_dave_ffi_session_lifecycle_and_reinit() {
+        unsafe {
+            let ver = dave_max_protocol_version();
+            assert!(ver >= 1);
+            let h = dave_session_new(ver, 123456789012345678, 987654321098765432);
+            assert!(!h.is_null());
+            assert_eq!(dave_session_protocol_version(h), ver);
+            assert!(!dave_session_can_encrypt(h));
+
+            let kp1 = dave_session_create_key_package(h);
+            assert!(!kp1.ptr.is_null() && kp1.len > 64);
+            dave_buffer_free(kp1);
+
+            assert!(dave_session_reinit(h, ver, 123456789012345678, 987654321098765432));
+            let kp2 = dave_session_create_key_package(h);
+            assert!(!kp2.ptr.is_null() && kp2.len > 64);
+            dave_buffer_free(kp2);
+
+            // Passthrough mode toggle and transition prepare/execute must not panic or fail
+            dave_session_set_passthrough_mode(h, true, 10);
+            assert!(dave_session_prepare_transition(h, 1, 0));
+            assert_eq!(dave_session_execute_transition(h, 1), 1);
+            dave_session_set_passthrough_mode(h, false, 10);
+
+            // Non-ready encryptor returns empty buffer safely (Swift falls back to silence)
+            let sample = [0xFCu8, 0x01, 0x02, 0x03];
+            let enc = dave_session_encrypt_opus(h, sample.as_ptr(), sample.len());
+            assert!(enc.ptr.is_null() && enc.len == 0);
+
+            dave_session_free(h);
+        }
+    }
 }

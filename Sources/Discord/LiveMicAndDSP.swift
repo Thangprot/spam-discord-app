@@ -171,7 +171,7 @@ enum StereoEarMode: String, CaseIterable, Identifiable {
 // MARK: - LOW-LATENCY REALTIME MICROPHONE CAPTURE ENGINE (48kHz FLOAT32)
 // ==============================================================================
 
-final class LiveMicCaptureEngine {
+final class LiveMicCaptureEngine: @unchecked Sendable {
     static let shared = LiveMicCaptureEngine()
 
     private let lock = NSLock()
@@ -184,11 +184,41 @@ final class LiveMicCaptureEngine {
 
     private var audioEngine: AVAudioEngine?
     private var converter: AVAudioConverter?
-    private(set) var isCapturing: Bool = false
+    private var configObserver: NSObjectProtocol?
+    private var restartWorkItem: DispatchWorkItem?
+    private var activeHardwareSampleRate: Double = 48000.0
+    private var _isCapturing: Bool = false
+    private var _isActivating: Bool = false
     private var hasPrimedJitterBuffer: Bool = false
+
+    // Scratch buffers dùng riêng trên audio render/tap thread (không cấp phát mỗi callback)
+    private var monoScratch: [Float] = []
+    private var resampleScratch: [Float] = []
 
     private init() {
         self.ringBuffer = [Float](repeating: 0, count: capacity)
+    }
+
+    var isCapturing: Bool {
+        lock.lock()
+        let v = _isCapturing
+        lock.unlock()
+        return v
+    }
+
+    var isActivatingNow: Bool {
+        lock.lock()
+        let v = _isActivating
+        lock.unlock()
+        return v
+    }
+
+    /// True ngay cả trong lúc đang chuyển AVAudioSession sang .playAndRecord — chống BackgroundManager ghi đè lại .playback!
+    var isActivelyUsingMicrophone: Bool {
+        lock.lock()
+        let v = _isActivating || _isCapturing
+        lock.unlock()
+        return v
     }
 
     var currentInputLevel: Float {
@@ -216,21 +246,53 @@ final class LiveMicCaptureEngine {
         }
     }
 
-    func startCapture() throws {
-        if isCapturing, let eng = audioEngine, eng.isRunning {
+    private func teardownEngineOnly() {
+        restartWorkItem?.cancel()
+        restartWorkItem = nil
+        if let obs = configObserver {
+            NotificationCenter.default.removeObserver(obs)
+            configObserver = nil
+        }
+        if let eng = audioEngine {
+            eng.inputNode.removeTap(onBus: 0)
+            eng.stop()
+            eng.reset()
+        }
+        audioEngine = nil
+        converter = nil
+    }
+
+    func startCapture(forceRestart: Bool = false) throws {
+        let session = AVAudioSession.sharedInstance()
+        if !forceRestart, isCapturing, let eng = audioEngine, eng.isRunning, session.category == .playAndRecord {
             return
         }
-        stopCapture()
 
-        let session = AVAudioSession.sharedInstance()
-        let opts: AVAudioSession.CategoryOptions = [
-            .defaultToSpeaker,
-            .allowBluetooth,
-            .allowBluetoothA2DP,
-            .allowAirPlay,
-            .mixWithOthers
-        ]
-        try session.setCategory(.playAndRecord, mode: .default, options: opts)
+        // Bật cờ _isActivating TRƯỚC KHI đụng vào AVAudioSession để mọi observer (routeChange / BackgroundManager) không giật lại .playback!
+        lock.lock()
+        _isActivating = true
+        _isCapturing = false
+        lock.unlock()
+        defer {
+            lock.lock()
+            _isActivating = false
+            lock.unlock()
+        }
+
+        teardownEngineOnly()
+        // Tạm tắt AVAudioEngine phụ của BackgroundManager để tránh xung đột phần cứng 2 engine đồng thời
+        BackgroundManager.shared.pauseSecondaryEngineForMicrophone()
+
+        // Dùng bộ options hợp lệ 100% cho .playAndRecord trên iOS (KHÔNG trộn .allowBluetoothA2DP/.allowAirPlay gây lỗi -50 hoặc khóa Mic Bluetooth)
+        do {
+            try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetooth, .mixWithOthers])
+        } catch {
+            do {
+                try session.setCategory(.playAndRecord, mode: .default, options: [.allowBluetooth, .mixWithOthers])
+            } catch {
+                try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
+            }
+        }
         try? session.setPreferredSampleRate(48000.0)
         try? session.setPreferredIOBufferDuration(0.01) // 10ms low latency
         try session.setActive(true, options: [])
@@ -241,7 +303,10 @@ final class LiveMicCaptureEngine {
 
         let engine = AVAudioEngine()
         let inputNode = engine.inputNode
-        let hwFormat = inputNode.outputFormat(forBus: 0)
+        var hwFormat = inputNode.outputFormat(forBus: 0)
+        if hwFormat.sampleRate <= 0 || hwFormat.channelCount == 0 {
+            hwFormat = inputNode.inputFormat(forBus: 0)
+        }
         guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
             throw NSError(domain: "LiveMic", code: -1, userInfo: [NSLocalizedDescriptionKey: "Không nhận diện được phần cứng Mic iPhone."])
         }
@@ -255,8 +320,8 @@ final class LiveMicCaptureEngine {
             throw NSError(domain: "LiveMic", code: -2, userInfo: [NSLocalizedDescriptionKey: "Không tạo được định dạng 48kHz cho Mic."])
         }
 
-        let conv = AVAudioConverter(from: hwFormat, to: targetFormat)
-        self.converter = conv
+        self.converter = AVAudioConverter(from: hwFormat, to: targetFormat)
+        self.activeHardwareSampleRate = hwFormat.sampleRate
 
         lock.lock()
         writeIndex = 0
@@ -266,55 +331,166 @@ final class LiveMicCaptureEngine {
         latestInputRMS = 0
         lock.unlock()
 
-        let ratio = 48000.0 / hwFormat.sampleRate
         inputNode.removeTap(onBus: 0)
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { [weak self] pcmBuf, _ in
+        // format: nil -> CoreAudio tự bám đúng định dạng phần cứng (48kHz, 44.1kHz, 16kHz AirPods HFP...), không bao giờ crash/tịt khi đổi tai nghe!
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] pcmBuf, _ in
             guard let self = self else { return }
-            self.ingestHardwareBuffer(pcmBuf, targetFormat: targetFormat, ratio: ratio)
+            self.ingestHardwareBuffer(pcmBuf, targetFormat: targetFormat)
+        }
+
+        // Lắng nghe AVAudioEngineConfigurationChange: nếu iOS tạm dừng engine khi đổi route/cuộc gọi, tự khởi động lại ngay!
+        self.configObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleAudioRouteOrConfigChange()
         }
 
         engine.prepare()
         try engine.start()
         self.audioEngine = engine
-        self.isCapturing = true
+
+        lock.lock()
+        _isCapturing = true
+        lock.unlock()
+    }
+
+    /// Tự động phục hồi bộ thu Mic khi đổi tai nghe Bluetooth / rút dây / kết thúc cuộc gọi / iOS reset AudioEngine
+    func handleAudioRouteOrConfigChange() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            guard self.isCapturing, !self.isActivatingNow else { return }
+            self.restartWorkItem?.cancel()
+            let item = DispatchWorkItem { [weak self] in
+                guard let self = self else { return }
+                guard self.isCapturing, !self.isActivatingNow else { return }
+                let session = AVAudioSession.sharedInstance()
+                let srChanged = session.sampleRate > 0 && abs(session.sampleRate - self.activeHardwareSampleRate) > 100.0
+                if self.audioEngine?.isRunning != true || session.category != .playAndRecord || srChanged {
+                    try? self.startCapture(forceRestart: true)
+                }
+            }
+            self.restartWorkItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: item)
+        }
+    }
+
+    /// Watchdog gọi định kỳ mỗi 5s để đảm bảo Mic không bao giờ bị iOS đóng ngầm
+    func ensureRunningIfNeeded() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            guard self.isCapturing, !self.isActivatingNow else { return }
+            let session = AVAudioSession.sharedInstance()
+            if self.audioEngine?.isRunning != true || session.category != .playAndRecord {
+                try? self.startCapture(forceRestart: true)
+            }
+        }
     }
 
     func stopCapture(restorePlaybackSession: Bool = true) {
-        isCapturing = false
-        if let eng = audioEngine {
-            eng.inputNode.removeTap(onBus: 0)
-            eng.stop()
-            eng.reset()
-        }
-        audioEngine = nil
-        converter = nil
-
         lock.lock()
+        _isCapturing = false
+        _isActivating = false
         writeIndex = 0
         readIndex = 0
         availableCount = 0
         hasPrimedJitterBuffer = false
         latestInputRMS = 0
         lock.unlock()
+
+        if Thread.isMainThread {
+            teardownEngineOnly()
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.teardownEngineOnly()
+            }
+        }
 
         if restorePlaybackSession {
             BackgroundManager.shared.releaseMicrophoneAndSyncSession()
         }
     }
 
-    private func ingestHardwareBuffer(_ pcmBuf: AVAudioPCMBuffer, targetFormat: AVAudioFormat, ratio: Double) {
+    private func ingestHardwareBuffer(_ pcmBuf: AVAudioPCMBuffer, targetFormat: AVAudioFormat) {
         let inFrames = Int(pcmBuf.frameLength)
-        guard inFrames > 0 else { return }
+        let sr = pcmBuf.format.sampleRate
+        let chCount = Int(pcmBuf.format.channelCount)
+        guard inFrames > 0, sr > 0, chCount > 0 else { return }
 
-        // Nếu phần cứng đã là 48kHz Float32 thì copy trực tiếp siêu nhanh
-        if abs(pcmBuf.format.sampleRate - 48000.0) < 1.0,
-           pcmBuf.format.commonFormat == .pcmFormatFloat32,
-           let ch = pcmBuf.floatChannelData {
-            pushMonoSamples(UnsafeBufferPointer(start: ch[0], count: inFrames))
+        // 1. Đường siêu tốc Float32 chuẩn iOS (hỗ trợ 48kHz, 44.1kHz, 24kHz, 16kHz AirPods HFP, đơn/đa kênh, interleaved/non-interleaved)
+        if pcmBuf.format.commonFormat == .pcmFormatFloat32 {
+            if abs(sr - 48000.0) < 1.0, !pcmBuf.format.isInterleaved, chCount == 1, let ch = pcmBuf.floatChannelData {
+                pushMonoSamples(UnsafeBufferPointer(start: ch[0], count: inFrames))
+                return
+            }
+
+            if monoScratch.count < inFrames {
+                monoScratch = [Float](repeating: 0, count: inFrames)
+            }
+            if !pcmBuf.format.isInterleaved, let ch = pcmBuf.floatChannelData {
+                if chCount == 1 {
+                    let src = ch[0]
+                    for i in 0..<inFrames { monoScratch[i] = src[i] }
+                } else {
+                    let invCh = 1.0 / Float(chCount)
+                    for i in 0..<inFrames {
+                        var sum: Float = 0
+                        for c in 0..<chCount { sum += ch[c][i] }
+                        monoScratch[i] = sum * invCh
+                    }
+                }
+            } else {
+                let abl = UnsafeMutableAudioBufferListPointer(pcmBuf.mutableAudioBufferList)
+                guard let mData = abl.first?.mData else { return }
+                let src = mData.assumingMemoryBound(to: Float.self)
+                let invCh = 1.0 / Float(chCount)
+                for i in 0..<inFrames {
+                    var sum: Float = 0
+                    let base = i * chCount
+                    for c in 0..<chCount { sum += src[base + c] }
+                    monoScratch[i] = sum * invCh
+                }
+            }
+
+            resampleAndPushMono(inFrames: inFrames, sourceSampleRate: sr)
             return
         }
 
+        // 2. Đường dự phòng Int16 (một số tai nghe Bluetooth / Mic ngoài USB trả Int16)
+        if pcmBuf.format.commonFormat == .pcmFormatInt16 {
+            if monoScratch.count < inFrames {
+                monoScratch = [Float](repeating: 0, count: inFrames)
+            }
+            let scale: Float = 1.0 / (32768.0 * Float(chCount))
+            if !pcmBuf.format.isInterleaved, let ch = pcmBuf.int16ChannelData {
+                for i in 0..<inFrames {
+                    var sum: Float = 0
+                    for c in 0..<chCount { sum += Float(ch[c][i]) }
+                    monoScratch[i] = sum * scale
+                }
+            } else {
+                let abl = UnsafeMutableAudioBufferListPointer(pcmBuf.mutableAudioBufferList)
+                guard let mData = abl.first?.mData else { return }
+                let src = mData.assumingMemoryBound(to: Int16.self)
+                for i in 0..<inFrames {
+                    var sum: Float = 0
+                    let base = i * chCount
+                    for c in 0..<chCount { sum += Float(src[base + c]) }
+                    monoScratch[i] = sum * scale
+                }
+            }
+            resampleAndPushMono(inFrames: inFrames, sourceSampleRate: sr)
+            return
+        }
+
+        // 3. Fallback AVAudioConverter (cho định dạng hiếm như Int32)
+        if self.converter == nil || self.converter?.inputFormat != pcmBuf.format {
+            self.converter = AVAudioConverter(from: pcmBuf.format, to: targetFormat)
+        }
         guard let conv = self.converter else { return }
+        conv.reset()
+        let ratio = 48000.0 / sr
         let outCap = AVAudioFrameCount(ceil(Double(inFrames) * ratio)) + 128
         guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outCap) else { return }
 
@@ -331,6 +507,34 @@ final class LiveMicCaptureEngine {
         }
         if status != .error, err == nil, outBuf.frameLength > 0, let outCh = outBuf.floatChannelData {
             pushMonoSamples(UnsafeBufferPointer(start: outCh[0], count: Int(outBuf.frameLength)))
+        }
+    }
+
+    private func resampleAndPushMono(inFrames: Int, sourceSampleRate sr: Double) {
+        if abs(sr - 48000.0) < 1.0 {
+            monoScratch.withUnsafeBufferPointer { ptr in
+                guard let base = ptr.baseAddress else { return }
+                pushMonoSamples(UnsafeBufferPointer(start: base, count: inFrames))
+            }
+            return
+        }
+        let outFrames = max(1, Int(round(Double(inFrames) * 48000.0 / sr)))
+        if resampleScratch.count < outFrames {
+            resampleScratch = [Float](repeating: 0, count: outFrames)
+        }
+        let step = sr / 48000.0
+        let maxIdx = inFrames - 1
+        var pos = 0.0
+        for i in 0..<outFrames {
+            let i0 = min(maxIdx, Int(pos))
+            let i1 = min(maxIdx, i0 + 1)
+            let frac = Float(pos - Double(i0))
+            resampleScratch[i] = monoScratch[i0] * (1.0 - frac) + monoScratch[i1] * frac
+            pos += step
+        }
+        resampleScratch.withUnsafeBufferPointer { ptr in
+            guard let base = ptr.baseAddress else { return }
+            pushMonoSamples(UnsafeBufferPointer(start: base, count: outFrames))
         }
     }
 
@@ -372,7 +576,7 @@ final class LiveMicCaptureEngine {
     /// Đọc đúng 960 mẫu (20ms @ 48kHz) vào mảng đích không cấp phát bộ nhớ mới
     func popFrame960(into out: inout [Float], noiseGateThreshold: Float) -> Bool {
         lock.lock()
-        guard isCapturing, hasPrimedJitterBuffer, availableCount >= 960 else {
+        guard _isCapturing, hasPrimedJitterBuffer, availableCount >= 960 else {
             if availableCount == 0 {
                 hasPrimedJitterBuffer = false
             }
@@ -1266,7 +1470,7 @@ final class RealtimeAudioDSPProcessor {
 // MARK: - THREAD-SAFE SESSION & REALTIME MUSIC STATE BOXES (ZERO MAINACTOR STALL)
 // ==============================================================================
 
-final class ThreadSafeVoiceSessionBox {
+final class ThreadSafeVoiceSessionBox: @unchecked Sendable {
     private let lock = NSLock()
     private var items: [VoiceGatewaySession] = []
 
@@ -1284,7 +1488,7 @@ final class ThreadSafeVoiceSessionBox {
     }
 }
 
-final class RealtimeMusicEngineState {
+final class RealtimeMusicEngineState: @unchecked Sendable {
     private let lock = NSLock()
 
     struct Config {
@@ -1295,7 +1499,7 @@ final class RealtimeMusicEngineState {
         var volume: Float = 1.0
         var boostDb: Float = 0.0
         var micGainDb: Float = 24.0
-        var micNoiseGate: Float = 0.0025
+        var micNoiseGate: Float = 0.0004
         var bassAmount: Float = 0.0
         var vocalClarity: Float = 1.35
         var isCleanMode: Bool = false
@@ -1387,13 +1591,13 @@ enum MachRealtimeClock {
 // MARK: - PARALLEL LIVE MIC FOR TREO ROOM 24/7 (NÓI QUA MIC VÀO PHÒNG ĐANG TREO)
 // ==============================================================================
 
-final class TreoRoomLiveMicParams {
+final class TreoRoomLiveMicParams: @unchecked Sendable {
     private let lock = NSLock()
     private var _micGainDb: Float = 24.0
     private var _boostDb: Float = 20.0
     private var _bass: Float = 20.0
     private var _vocalClarity: Float = 1.35
-    private var _noiseGate: Float = 0.0025
+    private var _noiseGate: Float = 0.0004
     private var _isMaxMode: Bool = false
     private var _isMuted: Bool = false
     private var _voicePreset: VoiceChangerPreset = .normal
@@ -1487,10 +1691,25 @@ final class TreoRoomLiveMicManager: ObservableObject {
     @Published var outputDbFS: Float = -60.0
     @Published var errorMessage: String? = nil
 
+    private final class AtomicStopFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stopped = false
+        func set(_ value: Bool) {
+            lock.lock()
+            stopped = value
+            lock.unlock()
+        }
+        func get() -> Bool {
+            lock.lock()
+            let v = stopped
+            lock.unlock()
+            return v
+        }
+    }
+
     private let rtParams = TreoRoomLiveMicParams()
     private var workerThread: Thread?
-    private var stopFlag = NSLock()
-    private var _shouldStop = false
+    private let stopFlag = AtomicStopFlag()
     private var wantsEnabled = false
     private var previousRoomMute: Bool? = nil
 
@@ -1596,6 +1815,9 @@ final class TreoRoomLiveMicManager: ObservableObject {
                 room.updateToggles(mute: false, deaf: room.selfDeaf, video: room.selfVideo)
             }
             room.setSpeaking(true)
+            for s in room.sessions where s.isVoiceUDPReady {
+                s.primeSpeakingChannel()
+            }
             room.addLog("🎙️ Đã xác thực Cloudflare & BẬT Nói Qua Mic 192kbps rõ lời không rè!")
             self.launchRealtimeWorker(dspConfig: dspCfg)
         }
@@ -1603,9 +1825,7 @@ final class TreoRoomLiveMicManager: ObservableObject {
 
     func stopInTreoRoom(restoreSession: Bool = true) {
         wantsEnabled = false
-        stopFlag.lock()
-        _shouldStop = true
-        stopFlag.unlock()
+        stopFlag.set(true)
         workerThread?.cancel()
         workerThread = nil
 
@@ -1638,10 +1858,9 @@ final class TreoRoomLiveMicManager: ObservableObject {
     }
 
     private func launchRealtimeWorker(dspConfig: RemoteAudioDspDTO) {
-        stopFlag.lock()
-        _shouldStop = false
-        stopFlag.unlock()
+        stopFlag.set(false)
 
+        let stopRef = self.stopFlag
         let paramsRef = self.rtParams
         let sessionBox = VoiceRoomManager.shared.audioSessionsBox
         let sr = Int32(dspConfig.opus_sample_rate ?? 48000)
@@ -1667,14 +1886,7 @@ final class TreoRoomLiveMicManager: ObservableObject {
             var holdoverFrames = 0
 
             while !Thread.current.isCancelled {
-                if let strong = self {
-                    strong.stopFlag.lock()
-                    let stopNow = strong._shouldStop
-                    strong.stopFlag.unlock()
-                    if stopNow { break }
-                } else {
-                    break
-                }
+                if stopRef.get() { break }
 
                 // Kiểm tra khóa phiên Lớp 4 định kỳ + tự làm mới permit Cloudflare cho phiên 24/7
                 if tickCounter % 150 == 0 {

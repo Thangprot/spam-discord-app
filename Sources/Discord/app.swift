@@ -1069,6 +1069,7 @@ final class BackgroundManager {
 
     private let lock = NSLock()
     private var activeTags: Set<String> = []
+    private var sessionGeneration: UInt64 = 0
     private var silentPlayer: AVAudioPlayer?
     private var engine: AVAudioEngine?
     private var sourceNode: AVAudioSourceNode?
@@ -1087,9 +1088,16 @@ final class BackgroundManager {
         return active
     }
 
-    /// Tạo buffer WAV PCM 16-bit im lặng dài 1 giây (44.1kHz Mono) để AVAudioPlayer lặp vô hạn trên iOS background
+    private func currentGeneration() -> UInt64 {
+        lock.lock()
+        let g = sessionGeneration
+        lock.unlock()
+        return g
+    }
+
+    /// Tạo buffer WAV PCM 16-bit im lặng dài 1 giây (48kHz Mono — trùng tần số chuẩn Discord & Mic iPhone)
     private static func makeSilentWavData() -> Data {
-        let sampleRate: UInt32 = 44100
+        let sampleRate: UInt32 = 48000
         let numChannels: UInt16 = 1
         let bitsPerSample: UInt16 = 16
         let numSamples = Int(sampleRate)
@@ -1131,27 +1139,50 @@ final class BackgroundManager {
         let nc = NotificationCenter.default
 
         nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
-            guard let self = self, self.isKeepAliveActive else { return }
+            guard let self = self else { return }
             let typeVal = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
             let type = typeVal.flatMap { AVAudioSession.InterruptionType(rawValue: $0) }
             if type == .ended {
-                self.ensureRunning()
-            } else {
+                if self.isKeepAliveActive {
+                    self.ensureRunning(forceActivate: true)
+                }
+                if LiveMicCaptureEngine.shared.isActivelyUsingMicrophone {
+                    LiveMicCaptureEngine.shared.handleAudioRouteOrConfigChange()
+                }
+            } else if self.isKeepAliveActive && !LiveMicCaptureEngine.shared.isActivelyUsingMicrophone {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-                    guard let self = self, self.isKeepAliveActive else { return }
+                    guard let self = self, self.isKeepAliveActive, !LiveMicCaptureEngine.shared.isActivelyUsingMicrophone else { return }
                     self.ensureRunning()
                 }
             }
         }
 
-        nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] _ in
-            guard let self = self, self.isKeepAliveActive else { return }
+        nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] note in
+            guard let self = self else { return }
+            let reasonVal = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+            let reason = reasonVal.flatMap { AVAudioSession.RouteChangeReason(rawValue: $0) }
+            let micActive = LiveMicCaptureEngine.shared.isActivelyUsingMicrophone
+            if micActive {
+                // Tránh vòng lặp vô hạn khi chính app vừa đổi category sang .playAndRecord!
+                if reason == .categoryChange { return }
+                LiveMicCaptureEngine.shared.handleAudioRouteOrConfigChange()
+                if self.isKeepAliveActive, let p = self.silentPlayer, !p.isPlaying {
+                    p.play()
+                }
+                return
+            }
+            guard self.isKeepAliveActive else { return }
             self.ensureRunning()
         }
 
         nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
-            guard let self = self, self.isKeepAliveActive else { return }
-            self.rebuildAudioPipeline()
+            guard let self = self else { return }
+            if self.isKeepAliveActive {
+                self.rebuildAudioPipeline()
+            }
+            if LiveMicCaptureEngine.shared.isActivelyUsingMicrophone {
+                LiveMicCaptureEngine.shared.handleAudioRouteOrConfigChange()
+            }
         }
 
         nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
@@ -1207,31 +1238,63 @@ final class BackgroundManager {
         return [.mixWithOthers, .allowAirPlay, .allowBluetoothA2DP]
     }
 
-    func applyAudioSessionCategory() {
+    /// Dừng AVAudioEngine phụ giữ nền trước khi LiveMicCaptureEngine khởi động để 2 engine không bao giờ đụng nhau!
+    func pauseSecondaryEngineForMicrophone() {
+        let work = {
+            if let eng = self.engine {
+                eng.stop()
+                eng.reset()
+            }
+            self.engine = nil
+            self.sourceNode = nil
+        }
+        if Thread.isMainThread {
+            work()
+        } else {
+            DispatchQueue.main.sync(execute: work)
+        }
+    }
+
+    func applyAudioSessionCategory(forceActivate: Bool = false) {
         let session = AVAudioSession.sharedInstance()
-        if LiveMicCaptureEngine.shared.isCapturing {
-            do {
-                try session.setCategory(
-                    .playAndRecord,
-                    mode: .default,
-                    options: [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP, .allowAirPlay, .mixWithOthers]
-                )
-                try session.setActive(true, options: [])
+        if LiveMicCaptureEngine.shared.isActivatingNow {
+            // LiveMicCaptureEngine đang trực tiếp thiết lập .playAndRecord -> không đụng vào AVAudioSession!
+            return
+        }
+        if LiveMicCaptureEngine.shared.isActivelyUsingMicrophone {
+            // Nếu session đã là .playAndRecord, KHÔNG gọi lại setCategory vì sẽ kích hoạt AVAudioEngineConfigurationChange làm dừng thu Mic!
+            if session.category != .playAndRecord {
+                do {
+                    try session.setCategory(
+                        .playAndRecord,
+                        mode: .default,
+                        options: [.defaultToSpeaker, .allowBluetooth, .mixWithOthers]
+                    )
+                } catch {
+                    do {
+                        try session.setCategory(.playAndRecord, mode: .default, options: [.allowBluetooth, .mixWithOthers])
+                    } catch {
+                        try? session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
+                    }
+                }
+                try? session.setPreferredSampleRate(48000.0)
+                try? session.setPreferredIOBufferDuration(0.01)
+                try? session.setActive(true, options: [])
                 if session.isInputGainSettable {
                     try? session.setInputGain(1.0)
                 }
-            } catch {
-                // Dự phòng khi iOS vừa kết thúc cuộc gọi / Siri chưa nhả mic ngay
-                try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers, .allowAirPlay, .allowBluetoothA2DP])
+            } else if forceActivate {
                 try? session.setActive(true, options: [])
             }
         } else {
             do {
                 try session.setCategory(.playback, mode: .default, options: audioSessionOptions())
+                try? session.setPreferredSampleRate(48000.0)
                 try session.setActive(true, options: [])
             } catch {
                 // Dự phòng bắt buộc khi chạy ngầm gặp lỗi CannotInterruptOthers (560557684): chuyển sang mixWithOthers ngay để iOS KHÔNG BAO GIỜ đóng băng tiến trình!
                 try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers, .allowAirPlay, .allowBluetoothA2DP])
+                try? session.setPreferredSampleRate(48000.0)
                 try? session.setActive(true, options: [])
             }
         }
@@ -1239,10 +1302,11 @@ final class BackgroundManager {
 
     func reconfigureAudioSession() {
         DispatchQueue.main.async {
-            self.applyAudioSessionCategory()
+            self.applyAudioSessionCategory(forceActivate: true)
             if self.isKeepAliveActive {
                 self.silentPlayer?.play()
-                if let eng = self.engine, !eng.isRunning {
+                if !LiveMicCaptureEngine.shared.isActivelyUsingMicrophone,
+                   let eng = self.engine, !eng.isRunning {
                     try? eng.start()
                 }
                 Task { @MainActor in
@@ -1255,16 +1319,18 @@ final class BackgroundManager {
     func start(tag: String = "default") {
         lock.lock()
         activeTags.insert(tag)
+        sessionGeneration &+= 1
         lock.unlock()
         ensureRunning()
         startWatchdog()
     }
 
-    func ensureRunning() {
+    func ensureRunning(forceActivate: Bool = false) {
         let work = {
             guard self.isKeepAliveActive else { return }
 
-            self.applyAudioSessionCategory()
+            let micActive = LiveMicCaptureEngine.shared.isActivelyUsingMicrophone
+            self.applyAudioSessionCategory(forceActivate: forceActivate)
 
             if self.silentPlayer == nil {
                 if let player = try? AVAudioPlayer(data: BackgroundManager.makeSilentWavData()) {
@@ -1278,9 +1344,20 @@ final class BackgroundManager {
                 player.play()
             }
 
+            if micActive {
+                // Khi LiveMicCaptureEngine đang mở Mic 48kHz, chỉ giữ silentPlayer — KHÔNG chạy AVAudioEngine thứ 2 gây xung đột phần cứng!
+                if let eng = self.engine {
+                    eng.stop()
+                    eng.reset()
+                    self.engine = nil
+                    self.sourceNode = nil
+                }
+                return
+            }
+
             if self.engine == nil {
                 let eng = AVAudioEngine()
-                let format = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 1)!
+                let format = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 1)!
                 let node = AVAudioSourceNode { _, _, frameCount, audioBufferList -> OSStatus in
                     let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
                     for buf in abl {
@@ -1313,19 +1390,27 @@ final class BackgroundManager {
         engine?.stop()
         engine = nil
         sourceNode = nil
-        ensureRunning()
+        ensureRunning(forceActivate: true)
     }
 
     private func startWatchdog() {
-        DispatchQueue.main.async {
+        let work = {
             if self.watchdogTimer != nil { return }
             self.watchdogTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
                 guard let self = self else { return }
                 if self.isKeepAliveActive {
+                    let micActive = LiveMicCaptureEngine.shared.isActivelyUsingMicrophone
                     let playerAlive = self.silentPlayer?.isPlaying == true
-                    let engineAlive = self.engine?.isRunning == true
-                    if !playerAlive || !engineAlive {
-                        self.ensureRunning()
+                    if micActive {
+                        if !playerAlive {
+                            self.ensureRunning()
+                        }
+                        LiveMicCaptureEngine.shared.ensureRunningIfNeeded()
+                    } else {
+                        let engineAlive = self.engine?.isRunning == true
+                        if !playerAlive || !engineAlive {
+                            self.ensureRunning()
+                        }
                     }
                 } else {
                     self.watchdogTimer?.invalidate()
@@ -1333,12 +1418,17 @@ final class BackgroundManager {
                 }
             }
         }
+        if Thread.isMainThread {
+            work()
+        } else {
+            DispatchQueue.main.async(execute: work)
+        }
     }
 
     func stop(tag: String = "default") {
         lock.lock()
-        activeTags.remove(tag)
-        let shouldShutdown = activeTags.isEmpty
+        let removed = activeTags.remove(tag) != nil
+        let shouldShutdown = removed && activeTags.isEmpty
         lock.unlock()
         if shouldShutdown {
             stopAll()
@@ -1348,6 +1438,7 @@ final class BackgroundManager {
     /// Giải phóng dứt điểm phần cứng Microphone (tắt chấm cam iOS ngay lập tức) rồi đồng bộ lại phiên nền nếu cần
     func releaseMicrophoneAndSyncSession() {
         let work = {
+            guard !LiveMicCaptureEngine.shared.isActivelyUsingMicrophone else { return }
             // Dừng tạm engine nền cũ đang giữ route .playAndRecord để CoreAudio nhả hẳn kênh Input Mic!
             self.silentPlayer?.stop()
             self.silentPlayer = nil
@@ -1362,7 +1453,7 @@ final class BackgroundManager {
             if self.isKeepAliveActive {
                 try? session.setActive(false, options: [.notifyOthersOnDeactivation])
                 try? session.setCategory(.playback, mode: .default, options: self.audioSessionOptions())
-                self.ensureRunning()
+                self.ensureRunning(forceActivate: true)
             } else {
                 try? session.setCategory(.ambient, mode: .default, options: [.mixWithOthers])
                 try? session.setActive(false, options: [.notifyOthersOnDeactivation])
@@ -1378,8 +1469,12 @@ final class BackgroundManager {
     func stopAll() {
         lock.lock()
         activeTags.removeAll()
+        sessionGeneration &+= 1
+        let gen = sessionGeneration
         lock.unlock()
-        DispatchQueue.main.async {
+        let work = {
+            // Ngăn block async cũ từ stopSpam()/stopTreo() dọn nhầm phiên vừa start() mới!
+            guard !self.isKeepAliveActive, gen == self.currentGeneration() else { return }
             self.watchdogTimer?.invalidate()
             self.watchdogTimer = nil
             self.silentPlayer?.stop()
@@ -1390,7 +1485,7 @@ final class BackgroundManager {
             }
             self.engine = nil
             self.sourceNode = nil
-            if LiveMicCaptureEngine.shared.isCapturing {
+            if LiveMicCaptureEngine.shared.isActivelyUsingMicrophone {
                 LiveMicCaptureEngine.shared.stopCapture(restorePlaybackSession: false)
             }
             let session = AVAudioSession.sharedInstance()
@@ -1400,6 +1495,11 @@ final class BackgroundManager {
                 UIApplication.shared.endBackgroundTask(self.bgTask)
                 self.bgTask = .invalid
             }
+        }
+        if Thread.isMainThread {
+            work()
+        } else {
+            DispatchQueue.main.async(execute: work)
         }
     }
 }
@@ -3546,7 +3646,7 @@ final class LicenseManager: ObservableObject {
         if VoiceRoomManager.shared.isRunning && !RemoteFeatureVault.shared.hasValidPermit(for: .voice) {
             needed.insert(.voice)
         }
-        if MusicStreamManager.shared.isPlaying && !RemoteFeatureVault.shared.hasValidPermit(for: .music) {
+        if MusicStreamManager.shared.isPlaying && MusicStreamManager.shared.sourceMode != .liveMicOnly && !RemoteFeatureVault.shared.hasValidPermit(for: .music) {
             needed.insert(.music)
         }
         if (TreoRoomLiveMicManager.shared.isEnabled || (MusicStreamManager.shared.isPlaying && MusicStreamManager.shared.sourceMode.usesMicrophone))
@@ -4571,8 +4671,17 @@ func fetchGuildIdForChannel(token: String, channelId: String, scope: FeatureScop
     guard SecurityGuard.shared.verifyExecutionPermit(),
           let url = RemoteFeatureVault.shared.makeURL(scope: scope, route: \.channel, replacements: ["channel_id": channelId]) else { return nil }
     var req = URLRequest(url: url)
-    for (k, v) in RemoteFeatureVault.shared.basicAuthHeaders(scope: scope, token: token) {
-        req.addValue(v, forHTTPHeaderField: k)
+    req.timeoutInterval = 12
+    var headers = RemoteFeatureVault.shared.mobileHeaders(scope: scope, token: token)
+    if headers.isEmpty {
+        headers = RemoteFeatureVault.shared.desktopHeaders(scope: scope, token: token)
+    }
+    if headers.isEmpty {
+        headers = RemoteFeatureVault.shared.basicAuthHeaders(scope: scope, token: token)
+    }
+    for (k, v) in headers {
+        if k.lowercased() == "content-type" { continue }
+        req.setValue(v, forHTTPHeaderField: k)
     }
     do {
         let (data, resp) = try await URLSession.shared.data(for: req)
@@ -4611,53 +4720,111 @@ func extractUserId(from token: String) -> String? {
     return nil
 }
 
-// MARK: - DISCORD VOICE UDP CLIENT & PROTOCOL HANDSHAKE
+// MARK: - DISCORD VOICE UDP CLIENT & PROTOCOL HANDSHAKE (DUAL-STACK IPv4 + IPv6 NAT64)
 final class DiscordVoiceUDPClient {
     private let lock = NSLock()
     private var sockfd: Int32 = -1
-    private var serverAddr: sockaddr_in?
+    private var serverAddrStorage: sockaddr_storage?
+    private var serverAddrLen: socklen_t = 0
     private(set) var isConnected = false
 
     func connect(ip: String, port: UInt16) -> Bool {
         close()
-        let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
-        guard fd >= 0 else { return false }
 
-        var tv = timeval(tv_sec: 2, tv_usec: 0)
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-        var sndBuf: Int32 = 512 * 1024
-        setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndBuf, socklen_t(MemoryLayout<Int32>.size))
+        var hints = addrinfo()
+        hints.ai_family = AF_UNSPEC // Hỗ trợ cả Wi-Fi IPv4 lẫn mạng di động 4G/5G IPv6 NAT64 (Viettel/Vina/Mobi)
+        hints.ai_socktype = SOCK_DGRAM
+        hints.ai_protocol = IPPROTO_UDP
 
-        var addr = sockaddr_in()
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = port.bigEndian
+        var res: UnsafeMutablePointer<addrinfo>?
+        let portStr = String(port)
+        let gaiErr = getaddrinfo(ip, portStr, &hints, &res)
 
-        // Dùng inet_pton hoặc DNS resolve nếu server trả về domain name
-        if inet_pton(AF_INET, ip, &addr.sin_addr) <= 0 {
-            if let resolved = resolveHostToIPv4(ip) {
-                inet_pton(AF_INET, resolved, &addr.sin_addr)
-            } else {
-                Darwin.close(fd)
-                return false
+        var openedFd: Int32 = -1
+        var resolvedStorage = sockaddr_storage()
+        var resolvedLen: socklen_t = 0
+
+        if gaiErr == 0, let head = res {
+            defer { freeaddrinfo(head) }
+            var cur: UnsafeMutablePointer<addrinfo>? = head
+            while let ai = cur {
+                let fd = socket(ai.pointee.ai_family, ai.pointee.ai_socktype, ai.pointee.ai_protocol)
+                if fd >= 0, let sa = ai.pointee.ai_addr,
+                   Int(ai.pointee.ai_addrlen) <= MemoryLayout<sockaddr_storage>.size {
+                    var tv = timeval(tv_sec: 2, tv_usec: 0)
+                    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+                    var sndBuf: Int32 = 512 * 1024
+                    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndBuf, socklen_t(MemoryLayout<Int32>.size))
+                    var noSigPipe: Int32 = 1
+                    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+
+                    withUnsafeMutableBytes(of: &resolvedStorage) { dst in
+                        let src = UnsafeRawBufferPointer(start: sa, count: Int(ai.pointee.ai_addrlen))
+                        dst.copyMemory(from: src)
+                    }
+                    resolvedLen = ai.pointee.ai_addrlen
+                    openedFd = fd
+                    break
+                } else if fd >= 0 {
+                    Darwin.close(fd)
+                }
+                cur = ai.pointee.ai_next
             }
         }
 
+        // Fallback IPv4 truyền thống nếu getaddrinfo không mở được socket
+        if openedFd < 0 {
+            let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+            guard fd >= 0 else { return false }
+
+            var tv = timeval(tv_sec: 2, tv_usec: 0)
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+            var sndBuf: Int32 = 512 * 1024
+            setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndBuf, socklen_t(MemoryLayout<Int32>.size))
+            var noSigPipe: Int32 = 1
+            setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = port.bigEndian
+
+            if inet_pton(AF_INET, ip, &addr.sin_addr) <= 0 {
+                if let resolved = resolveHostToIPv4(ip) {
+                    inet_pton(AF_INET, resolved, &addr.sin_addr)
+                } else {
+                    Darwin.close(fd)
+                    return false
+                }
+            }
+
+            withUnsafeMutableBytes(of: &resolvedStorage) { dst in
+                withUnsafeBytes(of: &addr) { src in
+                    dst.copyMemory(from: src)
+                }
+            }
+            resolvedLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            openedFd = fd
+        }
+
         lock.lock()
-        self.sockfd = fd
-        self.serverAddr = addr
+        self.sockfd = openedFd
+        self.serverAddrStorage = resolvedStorage
+        self.serverAddrLen = resolvedLen
         self.isConnected = true
         lock.unlock()
         return true
     }
 
-    /// IP Discovery (Discord Voice UDP Protocol RFC - Hỗ trợ retry 3 lần)
+    /// IP Discovery (Discord Voice UDP Protocol RFC - Hỗ trợ retry 3 lần + Dual-Stack IPv4/IPv6 NAT64)
     func discoverIP(ssrc: UInt32) -> (ip: String, port: UInt16)? {
         lock.lock()
         let fd = sockfd
-        guard fd >= 0, var addr = serverAddr else {
+        guard fd >= 0, var storage = serverAddrStorage, serverAddrLen > 0 else {
             lock.unlock()
             return nil
         }
+        let addrLen = serverAddrLen
         lock.unlock()
 
         var packet = [UInt8](repeating: 0, count: 74)
@@ -4674,18 +4841,18 @@ final class DiscordVoiceUDPClient {
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
         for _ in 0..<3 {
-            let sent = withUnsafePointer(to: &addr) { ptr -> Int in
+            let sent = withUnsafePointer(to: &storage) { ptr -> Int in
                 ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
                     packet.withUnsafeBufferPointer { buf in
-                        Darwin.sendto(fd, buf.baseAddress, 74, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                        Darwin.sendto(fd, buf.baseAddress, 74, 0, sa, addrLen)
                     }
                 }
             }
             guard sent == 74 else { continue }
 
             var response = [UInt8](repeating: 0, count: 74)
-            var fromAddr = sockaddr_in()
-            var fromLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            var fromAddr = sockaddr_storage()
+            var fromLen = socklen_t(MemoryLayout<sockaddr_storage>.size)
 
             let recvd = withUnsafeMutablePointer(to: &fromAddr) { ptr -> Int in
                 ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
@@ -4712,15 +4879,16 @@ final class DiscordVoiceUDPClient {
     func sendPacket(_ data: Data) {
         lock.lock()
         let fd = sockfd
-        guard fd >= 0, var addr = serverAddr else {
+        guard fd >= 0, var storage = serverAddrStorage, serverAddrLen > 0 else {
             lock.unlock()
             return
         }
+        let addrLen = serverAddrLen
         lock.unlock()
-        _ = withUnsafePointer(to: &addr) { ptr -> Int in
+        _ = withUnsafePointer(to: &storage) { ptr -> Int in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
                 data.withUnsafeBytes { raw in
-                    Darwin.sendto(fd, raw.baseAddress, data.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    Darwin.sendto(fd, raw.baseAddress, data.count, 0, sa, addrLen)
                 }
             }
         }
@@ -4730,7 +4898,8 @@ final class DiscordVoiceUDPClient {
         lock.lock()
         let fd = sockfd
         sockfd = -1
-        serverAddr = nil
+        serverAddrStorage = nil
+        serverAddrLen = 0
         isConnected = false
         lock.unlock()
         if fd >= 0 {
@@ -4868,7 +5037,18 @@ final class DaveE2EESession {
             let curVer = dave_session_protocol_version(h)
             let prepOk = dave_session_prepare_transition(h, tid, curVer)
             if !prepOk { return (tid, -1) }
-            if tid != 0 {
+            if tid == 0 {
+                // Transition 0 được thực thi ngay lập tức trong davey -> bắt buộc cập nhật protocolVersion & tắt cờ downgraded!
+                self.protocolVersion = curVer
+                if curVer == 0 {
+                    self.downgraded = true
+                } else {
+                    if self.downgraded {
+                        self.downgraded = false
+                        dave_session_set_passthrough_mode(h, false, 10)
+                    }
+                }
+            } else {
                 pendingTransitions[tid] = curVer
             }
         }
@@ -4891,7 +5071,18 @@ final class DaveE2EESession {
             let curVer = dave_session_protocol_version(h)
             let prepOk = dave_session_prepare_transition(h, tid, curVer)
             if !prepOk { return (tid, false) }
-            if tid != 0 {
+            if tid == 0 {
+                // Transition 0 kích hoạt ngay bộ mã hóa DAVE v1 -> gỡ cờ downgraded để gửi đúng khung mã hóa E2EE!
+                self.protocolVersion = curVer
+                if curVer == 0 {
+                    self.downgraded = true
+                } else {
+                    if self.downgraded {
+                        self.downgraded = false
+                        dave_session_set_passthrough_mode(h, false, 10)
+                    }
+                }
+            } else {
                 pendingTransitions[tid] = curVer
             }
         }
@@ -4933,14 +5124,15 @@ final class DaveE2EESession {
         if transitionId != 0, let h = handle {
             _ = dave_session_execute_transition(h, transitionId)
         }
-        let oldVer = self.protocolVersion
         self.protocolVersion = newVer
-        if oldVer != newVer && newVer == 0 {
+        if newVer == 0 {
             self.downgraded = true
-        } else if transitionId > 0 && self.downgraded {
-            self.downgraded = false
-            if let h = handle {
-                dave_session_set_passthrough_mode(h, false, 10)
+        } else {
+            if self.downgraded {
+                self.downgraded = false
+                if let h = handle {
+                    dave_session_set_passthrough_mode(h, false, 10)
+                }
             }
         }
         return true
@@ -5130,7 +5322,7 @@ final class AudioTrackDecoder {
             if status == .endOfStream || (status == .inputRanDry && reachedEOF) { break }
         }
 
-        guard !allL.isEmpty else { return nil }
+        guard allL.count >= 960 else { return nil }
         return (allL, allR)
     }
 
@@ -5175,7 +5367,7 @@ final class AudioTrackDecoder {
                 }
             }
         }
-        guard !allL.isEmpty else { return nil }
+        guard allL.count >= 960 else { return nil }
         return (allL, allR)
     }
 
@@ -5320,9 +5512,11 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
     private var rtxSsrc: Int = 0
     private var secretKey: Data?
     private var encryptionMode: String = ""
+    private var useXChaCha20Mode: Bool = false
     private var voiceSeq: Int = -1
     let scope: FeatureScope
     private var daveSession: DaveE2EESession?
+    private var pendingExternalSenderData: Data?
     private var hasLoggedAudioStart = false
     private var hasLoggedDaveReady = false
     private var hasLoggedCamVideoStart = false
@@ -5762,6 +5956,8 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
         hasSentSelectProtocol = false
         daveSession?.destroy()
         daveSession = nil
+        pendingExternalSenderData = nil
+        useXChaCha20Mode = false
 
         let cleanHost = cleanVoiceEndpoint(ep)
         guard !cleanHost.isEmpty, let vUrl = RemoteFeatureVault.shared.voiceWebSocketURL(scope: scope, cleanHost: cleanHost) else {
@@ -5885,10 +6081,13 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
                     let xchachaMode = vCfg?.aead_xchacha ?? ""
                     if !aesMode.isEmpty, modes.contains(aesMode) {
                         self.encryptionMode = aesMode
+                        self.useXChaCha20Mode = false
                     } else if !xchachaMode.isEmpty, modes.contains(xchachaMode) {
                         self.encryptionMode = xchachaMode
+                        self.useXChaCha20Mode = true
                     } else {
                         self.encryptionMode = aesMode
+                        self.useXChaCha20Mode = false
                     }
                     log("Voice Ready! SSRC: \(self.ssrc), UDP: \(ip):\(port), Mode: \(self.encryptionMode)")
                     startVoiceUDP(ip: ip, port: port)
@@ -5908,6 +6107,10 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
                 self.daveSession?.destroy()
                 if uid64 > 0 && cid64 > 0 {
                     let dave = DaveE2EESession(protocolVersion: UInt16(daveVer), userId: uid64, channelId: cid64)
+                    if let pendingExt = self.pendingExternalSenderData {
+                        _ = dave.setExternalSender(pendingExt)
+                        self.pendingExternalSenderData = nil
+                    }
                     self.daveSession = dave
                     if let kp = dave.reinit() {
                         await sendVoiceBinary(op: 26, payload: kp)
@@ -5929,19 +6132,23 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
                 } else {
                     let mode = d["mode"] as? String ?? self.encryptionMode
                     self.encryptionMode = mode
+                    let xchachaName = RemoteFeatureVault.shared.voiceConfig(scope: scope)?.aead_xchacha ?? ""
+                    self.useXChaCha20Mode = (!xchachaName.isEmpty && mode == xchachaName) || mode.lowercased().contains("xchacha")
                     if let keyArr = d["secret_key"] as? [Int] {
                         self.secretKey = Data(keyArr.map { UInt8($0 & 0xFF) })
                     } else if let keyArr = d["secret_key"] as? [UInt8] {
                         self.secretKey = Data(keyArr)
+                    } else if let keyArr = d["secret_key"] as? [NSNumber] {
+                        self.secretKey = Data(keyArr.map { UInt8($0.intValue & 0xFF) })
                     }
 
-                    DispatchQueue.main.async {
+                    await MainActor.run {
                         self.isVoiceUDPReady = true
                         self.isJoined = true
                     }
                     log("✅ Kênh thoại sẵn sàng (\(mode) | V:\(vCodec) | DAVE v\(daveVer))!")
                     if self.isSpeaking {
-                        sendSpeaking(true)
+                        self.primeSpeakingChannel()
                     }
                     if let camProf = self.desiredFakeCamProfile {
                         await self.applyFakeCamOnVoice(enabled: true, profile: camProf)
@@ -5980,7 +6187,7 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
                         self.hasLoggedDaveReady = true
                         log("🔐 DAVE E2EE đã kích hoạt hoàn tất (Transition #\(tid))!")
                         if self.isSpeaking {
-                            self.sendSpeaking(true)
+                            self.primeSpeakingChannel()
                         }
                         self.onVoiceUDPReady?()
                     }
@@ -5996,7 +6203,15 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
                     self.userId = ext
                 }
                 if self.daveSession == nil, ver > 0, let uid64 = UInt64(self.userId), let cid64 = UInt64(self.currentChannelId ?? "") {
-                    self.daveSession = DaveE2EESession(protocolVersion: UInt16(ver), userId: uid64, channelId: cid64)
+                    let dave = DaveE2EESession(protocolVersion: UInt16(ver), userId: uid64, channelId: cid64)
+                    if let pendingExt = self.pendingExternalSenderData {
+                        _ = dave.setExternalSender(pendingExt)
+                        self.pendingExternalSenderData = nil
+                    }
+                    self.daveSession = dave
+                } else if let pendingExt = self.pendingExternalSenderData, let dave = self.daveSession {
+                    _ = dave.setExternalSender(pendingExt)
+                    self.pendingExternalSenderData = nil
                 }
                 if let kp = self.daveSession?.reinit(protocolVersion: UInt16(ver)) {
                     await sendVoiceBinary(op: 26, payload: kp)
@@ -6016,17 +6231,28 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
         let op = raw[b + 2]
         let payload = Data(raw.dropFirst(3))
 
+        // Quan trọng: Discord Voice Gateway v8 thường gửi Binary Op 25 (MLS External Sender) NGAY SAU Op 2 (Ready),
+        // trước khi client nhận Op 4 (Session Description)! Nếu bỏ qua Op 25 khi daveSession == nil thì MLS sẽ lỗi mãi mãi -> mất tiếng hoàn toàn!
+        if op == 25 && self.daveSession == nil {
+            self.pendingExternalSenderData = payload
+            log("🔐 DAVE: Đã nhận sớm MLS External Sender (\(payload.count)B) — giữ chờ Session Description")
+            return
+        }
+
         guard let dave = self.daveSession else { return }
 
         switch op {
         case 25: // MLS External Sender
             if dave.setExternalSender(payload) {
+                self.pendingExternalSenderData = nil
                 log("🔐 DAVE: Đã nhận MLS External Sender")
             }
         case 27: // MLS Proposals
             let res = dave.processProposals(payload: payload)
             if res.ok, let cw = res.commitWelcome {
                 await sendVoiceBinary(op: 28, payload: cw)
+            } else if !res.ok {
+                log("⚠️ DAVE: Xử lý MLS Proposals (Op 27) chưa thành công — đợi đồng bộ lại")
             }
         case 29: // MLS Announce Commit Transition
             let res = dave.processCommit(payload: payload)
@@ -6038,12 +6264,14 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
                         self.hasLoggedDaveReady = true
                         log("🔐 DAVE E2EE đã kích hoạt hoàn tất (Commit #0)!")
                         if self.isSpeaking {
-                            self.sendSpeaking(true)
+                            self.primeSpeakingChannel()
                         }
+                        self.onVoiceUDPReady?()
                     }
                     self.onRequestCamKeyFrame?()
                 }
             } else if res.result == -1 {
+                log("⚠️ DAVE: Lỗi MLS Commit #\(res.transitionId) — đang gửi Op 31 đồng bộ lại KeyPackage")
                 await sendVoiceJSON(["op": 31, "d": ["transition_id": Int(res.transitionId)]])
                 if let kp = dave.reinit() {
                     await sendVoiceBinary(op: 26, payload: kp)
@@ -6059,12 +6287,14 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
                         self.hasLoggedDaveReady = true
                         log("🔐 DAVE E2EE đã kích hoạt hoàn tất (Welcome #0)!")
                         if self.isSpeaking {
-                            self.sendSpeaking(true)
+                            self.primeSpeakingChannel()
                         }
+                        self.onVoiceUDPReady?()
                     }
                     self.onRequestCamKeyFrame?()
                 }
             } else {
+                log("⚠️ DAVE: Lỗi MLS Welcome #\(res.transitionId) — đang gửi Op 31 đồng bộ lại KeyPackage")
                 await sendVoiceJSON(["op": 31, "d": ["transition_id": Int(res.transitionId)]])
                 if let kp = dave.reinit() {
                     await sendVoiceBinary(op: 26, payload: kp)
@@ -6147,13 +6377,13 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
                 if !notifiedReady {
                     if rtc.isConnected {
                         notifiedReady = true
-                        DispatchQueue.main.async {
+                        await MainActor.run {
                             self.isVoiceUDPReady = true
                             self.isJoined = true
                         }
                         self.log("✅ Kênh thoại WebRTC DTLS-SRTP sẵn sàng (V:\(vCodec) | DAVE v\(daveVer))!")
                         if self.isSpeaking {
-                            self.sendSpeaking(true)
+                            self.primeSpeakingChannel()
                         }
                         if let camProf = self.desiredFakeCamProfile {
                             await self.applyFakeCamOnVoice(enabled: true, profile: camProf)
@@ -6538,8 +6768,17 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
         sendSpeaking(speaking)
     }
 
+    /// Gửi lại Op 5 Speaking + 5 khung im lặng Opus để SFU Discord mở luồng âm thanh ngay lập tức (kể cả khi Token vào muộn / chuyển DAVE epoch!)
+    func primeSpeakingChannel() {
+        sendSpeaking(true)
+        let silence = Data([0xF8, 0xFF, 0xFE])
+        for _ in 0..<5 {
+            sendOpusPacket(silence)
+        }
+    }
+
     private func sendSpeaking(_ speaking: Bool) {
-        guard let ws = voiceWsTask else { return }
+        guard let ws = voiceWsTask, ssrc != 0 else { return }
         let payload: [String: Any] = [
             "op": 5,
             "d": [
@@ -6617,7 +6856,7 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
             UInt8(nonceVal & 0xFF)
         ]
 
-        if let xchacha = RemoteFeatureVault.shared.voiceConfig(scope: scope)?.aead_xchacha, !xchacha.isEmpty, encryptionMode == xchacha {
+        if useXChaCha20Mode {
             var nonce24 = [UInt8](repeating: 0, count: 24)
             nonce24[0] = noncePrefix[0]
             nonce24[1] = noncePrefix[1]
@@ -6721,6 +6960,8 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
         voiceWsTask?.cancel(with: .goingAway, reason: nil); voiceWsTask = nil
         voiceGatewaySession?.invalidateAndCancel(); voiceGatewaySession = nil
         daveSession?.destroy(); daveSession = nil
+        pendingExternalSenderData = nil
+        useXChaCha20Mode = false
         udpClient.close()
 
         DispatchQueue.main.async {
@@ -7170,11 +7411,15 @@ final class VoiceRoomManager: ObservableObject {
             session.onLog = { [weak self] msg in
                 self?.addLog(msg)
             }
-            session.onVoiceUDPReady = { [weak self] in
-                Task { @MainActor [weak self] in
+            session.onVoiceUDPReady = { [weak self, weak session] in
+                Task { @MainActor [weak self, weak session] in
                     guard let self = self, self.isRunning else { return }
                     if self.isCamEnabled {
                         self.fakeCamEngine.requestKeyFrame()
+                    }
+                    if TreoRoomLiveMicManager.shared.isEnabled && !TreoRoomLiveMicManager.shared.isMuted {
+                        session?.setSpeaking(true)
+                        session?.primeSpeakingChannel()
                     }
                 }
             }
@@ -7390,7 +7635,7 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
     @Published var micGainDb: Float = 30.0 { // Pre-Amp Thu Mic theo dB: -6 dB ... +1000 dB
         didSet { rtState.update { $0.micGainDb = micGainDb } }
     }
-    @Published var micNoiseGate: Float = 0.0025 {
+    @Published var micNoiseGate: Float = 0.0004 {
         didSet { rtState.update { $0.micNoiseGate = micNoiseGate } }
     }
     @Published var autoDuckMusic: Bool = true {
@@ -7454,6 +7699,7 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
     @Published var activeSessions: [VoiceGatewaySession] = [] {
         didSet { rtState.update { $0.sessions = activeSessions } }
     }
+    @Published var isTrackReady: Bool = false
     private let rtState = RealtimeMusicEngineState()
     private var realtimeThread: Thread?
     private var trackGenCounter: UInt64 = 0
@@ -7462,6 +7708,7 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
             trackGenCounter &+= 1
             let dec = currentDecoder
             let gen = trackGenCounter
+            isTrackReady = (dec != nil && !(dec?.leftSamples.isEmpty ?? true))
             rtState.update {
                 $0.decoder = dec
                 $0.trackGeneration = gen
@@ -7505,6 +7752,15 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
                 if TreoRoomLiveMicManager.shared.isEnabled {
                     TreoRoomLiveMicManager.shared.stopInTreoRoom(restoreSession: false)
                 }
+                if self.sourceMode == .musicAndMic && !RemoteFeatureVault.shared.hasValidPermit(for: .music) {
+                    let authorizedMusic = await LicenseManager.shared.authorizeFeature(.music)
+                    guard authorizedMusic else {
+                        self.addLog("❌ Server Cloudflare từ chối xác thực chức năng Xả Nhạc!")
+                        self.statusText = "❌ Key chưa mở khóa chức năng Xả Nhạc"
+                        self.sourceMode = .liveMicOnly
+                        return
+                    }
+                }
                 let authorizedMic = await LicenseManager.shared.authorizeFeature(.liveMic)
                 guard authorizedMic else {
                     self.addLog("❌ Server Cloudflare từ chối xác thực chức năng Nói Qua Mic!")
@@ -7533,6 +7789,15 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
             }
         } else {
             syncMicHardwareState()
+            if !RemoteFeatureVault.shared.hasValidPermit(for: .music) {
+                Task { @MainActor in
+                    let authorizedMusic = await LicenseManager.shared.authorizeFeature(.music)
+                    if !authorizedMusic && self.isPlaying {
+                        self.addLog("❌ Key chưa mở khóa chức năng Xả Nhạc!")
+                        self.sourceMode = .liveMicOnly
+                    }
+                }
+            }
             statusText = "🔥 Đang xả: \(currentSongTitle)"
         }
     }
@@ -7670,6 +7935,7 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
         case .loopOne:
             streamFrameIndex = 0
             currentTime = 0
+            rtState.requestSeek(sampleIndex: 0)
             localPlayer?.currentTime = 0
         case .loopAll:
             let next = (currentTrackIndex + 1) % playlist.count
@@ -7682,6 +7948,8 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
             } else {
                 streamFrameIndex = 0
                 currentTime = 0
+                rtState.requestSeek(sampleIndex: 0)
+                localPlayer?.currentTime = 0
             }
         }
     }
@@ -7847,10 +8115,14 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
             focus: true
         )
 
+        let curMode = self.sourceMode
+        let needsMusic = (curMode != .liveMicOnly)
+        let primaryScope: FeatureScope = needsMusic ? .music : .liveMic
+
         Task { [weak self] in
             guard let self = self else { return }
 
-            if self.sourceMode.usesMicrophone {
+            if curMode.usesMicrophone {
                 if TreoRoomLiveMicManager.shared.isEnabled {
                     await MainActor.run { TreoRoomLiveMicManager.shared.stopInTreoRoom(restoreSession: false) }
                 }
@@ -7865,17 +8137,19 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
                 }
             }
 
-            let authorized = await LicenseManager.shared.authorizeFeature(.music)
-            guard authorized else {
-                await MainActor.run {
-                    self.statusText = "❌ Xác thực bản quyền chức năng Xả Nhạc thất bại"
-                    self.addLog("❌ Server từ chối quyền sử dụng chức năng Xả Nhạc")
-                    self.stopSpam()
+            if needsMusic {
+                let authorized = await LicenseManager.shared.authorizeFeature(.music)
+                guard authorized else {
+                    await MainActor.run {
+                        self.statusText = "❌ Xác thực bản quyền chức năng Xả Nhạc thất bại"
+                        self.addLog("❌ Server từ chối quyền sử dụng chức năng Xả Nhạc")
+                        self.stopSpam()
+                    }
+                    return
                 }
-                return
             }
 
-            if self.sourceMode.usesMicrophone {
+            if curMode.usesMicrophone {
                 let authorizedMic = await LicenseManager.shared.authorizeFeature(.liveMic)
                 guard authorizedMic else {
                     await MainActor.run {
@@ -7887,11 +8161,14 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
                 }
             }
 
-            var guildId = self.selectedGuild?.id
+            var guildId: String? = (self.selectedChannel?.id == channelId) ? self.selectedGuild?.id : nil
             if guildId == nil || guildId!.isEmpty {
                 await MainActor.run { self.statusText = "Đang tra cứu Server của phòng \(channelId)..." }
-                if let firstTok = tokensToUse.first?.token {
-                    guildId = await fetchGuildIdForChannel(token: firstTok, channelId: channelId, scope: .music)
+                for t in tokensToUse {
+                    if let found = await fetchGuildIdForChannel(token: t.token, channelId: channelId, scope: primaryScope), !found.isEmpty {
+                        guildId = found
+                        break
+                    }
                 }
             }
 
@@ -7911,14 +8188,26 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
             var createdSessions: [VoiceGatewaySession] = []
             let parallelGameOn = await MainActor.run { FakeGameManager.shared.enabledInMusicStream }
             for (idx, token) in tokensToUse.enumerated() {
-                let session = VoiceGatewaySession(tokenInfo: token, scope: .music)
+                let session = VoiceGatewaySession(tokenInfo: token, scope: primaryScope)
+                session.setSpeaking(true)
                 if parallelGameOn {
-                    let act = await FakeGameManager.shared.buildActivityPayload(scope: .music, token: token.token, resetStartTime: idx == 0)
+                    let act = await FakeGameManager.shared.buildActivityPayload(scope: primaryScope, token: token.token, resetStartTime: idx == 0)
                     session.setCustomGameActivity(act)
                 }
                 session.onLog = { [weak self] msg in
                     DispatchQueue.main.async {
                         self?.addLog(msg)
+                    }
+                }
+                session.onVoiceUDPReady = { [weak self] in
+                    Task { @MainActor [weak self] in
+                        guard let self = self, self.isPlaying else { return }
+                        let readyCnt = self.activeSessions.filter { $0.isVoiceUDPReady }.count
+                        let modeLabel = self.sourceMode == .liveMicOnly ? "🎙️ Đang Nói Qua Mic" : "🔥 Đang xả: \(self.currentSongTitle)"
+                        if !self.isPaused {
+                            self.statusText = "\(modeLabel) (\(readyCnt) Token)"
+                        }
+                        self.syncMusicNowPlaying()
                     }
                 }
                 session.start(
@@ -7976,12 +8265,11 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
                 self.statusText = "\(modeLabel) (\(readySessions.count) Token)"
                 self.addLog("🔥 Đã vào phòng thành công! \(readySessions.count)/\(createdSessions.count) Token bắt đầu phát đồng loạt siêu mượt!")
 
-                let silence = Data([0xF8, 0xFF, 0xFE])
-                for s in readySessions {
+                for s in createdSessions {
                     s.setSpeaking(true)
-                    for _ in 0..<5 {
-                        s.sendOpusPacket(silence)
-                    }
+                }
+                for s in readySessions {
+                    s.primeSpeakingChannel()
                 }
 
                 if self.playLocalSpeaker, self.sourceMode != .liveMicOnly, let url = self.audioFileURL {
@@ -8031,8 +8319,11 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
         isPaused = false
         rtState.update { $0.isPaused = false }
         syncMicHardwareState()
-        for s in activeSessions where s.isVoiceUDPReady {
+        for s in activeSessions {
             s.setSpeaking(true)
+            if s.isVoiceUDPReady {
+                s.primeSpeakingChannel()
+            }
         }
         localPlayer?.play()
         statusText = sourceMode == .liveMicOnly ? "🎙️ Đang Nói Qua Mic trực tiếp!" : "🔊 Tiếp tục xả: \(currentSongTitle)"
@@ -8232,7 +8523,7 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
                         }
                         break
                     }
-                    if !RemoteFeatureVault.shared.hasValidPermit(for: .music) {
+                    if cfg.sourceMode != .liveMicOnly && !RemoteFeatureVault.shared.hasValidPermit(for: .music) {
                         Task { _ = await LicenseManager.shared.authorizeFeature(.music) }
                     }
                     if cfg.sourceMode.usesMicrophone && !RemoteFeatureVault.shared.hasValidPermit(for: .liveMic) {
@@ -9699,6 +9990,13 @@ private struct VoiceTokenAndChannelCard: View {
                             .textFieldStyle(.plain)
                             .font(.system(size: 14, design: .monospaced))
                             .keyboardType(.numberPad)
+                            .onChange(of: musicStream.targetChannelId) { newVal in
+                                let trimmed = newVal.trimmingCharacters(in: .whitespacesAndNewlines)
+                                if let selCh = musicStream.selectedChannel, selCh.id != trimmed {
+                                    musicStream.selectedChannel = nil
+                                    musicStream.selectedGuild = nil
+                                }
+                            }
                         if !musicStream.targetChannelId.isEmpty {
                             Button {
                                 musicStream.targetChannelId = ""
@@ -10374,7 +10672,7 @@ private struct VoiceMusicMainActionCard: View {
                 .shadow(color: Color.red.opacity(0.35), radius: 10, y: 5)
             }
         } else {
-            let canStart = (musicStream.sourceMode == .liveMicOnly || musicStream.currentDecoder != nil)
+            let canStart = (musicStream.sourceMode == .liveMicOnly || musicStream.isTrackReady)
             Button {
                 musicStream.startSpam(app: app)
             } label: {
@@ -10537,6 +10835,13 @@ private struct VoiceTreoChannelCard: View {
                     .textFieldStyle(.plain)
                     .font(.system(size: 14, design: .monospaced))
                     .keyboardType(.numberPad)
+                    .onChange(of: voiceRoom.targetChannelId) { newVal in
+                        let trimmed = newVal.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if let selCh = voiceRoom.selectedChannel, selCh.id != trimmed {
+                            voiceRoom.selectedChannel = nil
+                            voiceRoom.selectedGuild = nil
+                        }
+                    }
                 if !voiceRoom.targetChannelId.isEmpty {
                     Button {
                         voiceRoom.targetChannelId = ""
@@ -10999,13 +11304,28 @@ private struct VoiceTreoActionCard: View {
                 guard !tokensToUse.isEmpty else { return }
 
                 Task {
-                    guard await LicenseManager.shared.authorizeFeature(.voice) else { return }
-                    var gid = voiceRoom.selectedGuild?.id
-                    if gid == nil, let tok = tokensToUse.first?.token {
-                        gid = await fetchGuildIdForChannel(token: tok, channelId: channelId, scope: .voice)
+                    guard await LicenseManager.shared.authorizeFeature(.voice) else {
+                        await MainActor.run {
+                            voiceRoom.addLog("❌ Xác thực bản quyền Treo Voice trên Cloudflare thất bại!")
+                        }
+                        return
                     }
-                    guard let finalGid = gid else { return }
-                    let cName = voiceRoom.selectedChannel?.displayName ?? channelId
+                    var gid: String? = (voiceRoom.selectedChannel?.id == channelId) ? voiceRoom.selectedGuild?.id : nil
+                    if gid == nil || gid!.isEmpty {
+                        for t in tokensToUse {
+                            if let found = await fetchGuildIdForChannel(token: t.token, channelId: channelId, scope: .voice), !found.isEmpty {
+                                gid = found
+                                break
+                            }
+                        }
+                    }
+                    guard let finalGid = gid, !finalGid.isEmpty else {
+                        await MainActor.run {
+                            voiceRoom.addLog("❌ Không tìm thấy Server của phòng \(channelId) (kiểm tra Channel ID hoặc quyền token)")
+                        }
+                        return
+                    }
+                    let cName = (voiceRoom.selectedChannel?.id == channelId) ? (voiceRoom.selectedChannel?.displayName ?? channelId) : channelId
                     voiceRoom.startTreo(guildId: finalGid, channelId: channelId, channelName: cName, tokens: tokensToUse)
                 }
             } label: {
@@ -11207,8 +11527,15 @@ struct VoiceGuildPickerSheet: View {
     }
 
     private func loadChannels(for g: Guild) {
-        guard let tok = (musicStream.selectedToken ?? app.activeToken ?? app.tokens.first)?.token else { return }
-        let scope: FeatureScope = isForSpam ? .music : .voice
+        var candidateTokens: [String] = []
+        if isForSpam, let st = musicStream.selectedToken?.token { candidateTokens.append(st) }
+        if let at = app.activeToken?.token, !candidateTokens.contains(at) { candidateTokens.append(at) }
+        for t in app.tokens where !candidateTokens.contains(t.token) { candidateTokens.append(t.token) }
+        guard !candidateTokens.isEmpty else { return }
+
+        let scope: FeatureScope = isForSpam
+            ? (LicenseManager.shared.isFeatureUnlocked(.music) ? .music : .liveMic)
+            : .voice
         isLoading = true
         Task {
             guard await LicenseManager.shared.authorizeFeature(scope) else {
@@ -11218,18 +11545,19 @@ struct VoiceGuildPickerSheet: View {
                 }
                 return
             }
-            do {
-                let all: [Channel] = try await UserNukeClient(token: tok, scope: scope).getChannels(g.id)
-                let vcs = all.filter { $0.type == 2 || $0.type == 13 }.sorted { ($0.position ?? 0) < ($1.position ?? 0) }
-                await MainActor.run {
-                    self.channels = vcs
-                    self.isLoading = false
+            for tok in candidateTokens {
+                if let all = try? await UserNukeClient(token: tok, scope: scope).getChannels(g.id) {
+                    let vcs = all.filter { $0.type == 2 || $0.type == 13 }.sorted { ($0.position ?? 0) < ($1.position ?? 0) }
+                    await MainActor.run {
+                        self.channels = vcs
+                        self.isLoading = false
+                    }
+                    return
                 }
-            } catch {
-                await MainActor.run {
-                    self.channels = []
-                    self.isLoading = false
-                }
+            }
+            await MainActor.run {
+                self.channels = []
+                self.isLoading = false
             }
         }
     }
