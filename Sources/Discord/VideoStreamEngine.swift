@@ -1100,8 +1100,9 @@ final class DiscordStreamMediaSession: NSObject {
     }
 
     func connect() {
-        let cleanHost = cleanVoiceEndpoint(endpoint)
-        guard !cleanHost.isEmpty, let vUrl = RemoteFeatureVault.shared.voiceWebSocketURL(scope: .voice, cleanHost: cleanHost) else {
+        let normalizedEp = cleanVoiceEndpoint(endpoint)
+        let vUrls = RemoteFeatureVault.shared.voiceWebSocketURLCandidates(scope: .voice, rawEndpoint: normalizedEp)
+        guard let primaryUrl = vUrls.first else {
             log("Endpoint Stream không hợp lệ hoặc chưa xác thực chức năng Voice: \(endpoint)")
             return
         }
@@ -1126,10 +1127,10 @@ final class DiscordStreamMediaSession: NSObject {
         listenTask?.cancel()
 
         let wsHeaders = RemoteFeatureVault.shared.webSocketHandshakeHeaders(scope: .voice)
-        let ws = DiscordVoiceWebSocket(url: vUrl, headers: wsHeaders)
+        let ws = DiscordVoiceWebSocket(urls: vUrls, headers: wsHeaders)
         self.voiceWs = ws
         ws.connect()
-        log("Bắt tay Stream Gateway v8 (WebRTC): \(vUrl.absoluteString)")
+        log("Bắt tay Stream Gateway v8 (WebRTC): \(primaryUrl.absoluteString)")
 
         listenTask = Task { [weak self, weak ws] in
             guard let self = self, let activeWs = ws else { return }
@@ -1149,7 +1150,7 @@ final class DiscordStreamMediaSession: NSObject {
                     return
                 case .failed(let errMsg):
                     if !self.isStopped && self.voiceWs === activeWs {
-                        self.log("Stream WS ngắt: \(errMsg)")
+                        self.log("Stream WS ngắt: \(errMsg) | ep=\(self.endpoint)")
                     }
                     return
                 }

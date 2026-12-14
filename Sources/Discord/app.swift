@@ -4787,15 +4787,14 @@ func fetchGuildIdForChannel(token: String, channelId: String, scope: FeatureScop
     return nil
 }
 
-/// Chuẩn hóa Voice Endpoint: bỏ cổng mặc định :443 / :80 (tránh CFNetwork gửi "Host: ...:443" gây lỗi bad response trên edge Discord Media),
-/// đồng thời GIỮ NGUYÊN các cổng riêng (như :2053, :2083, :8443) để tránh lỗi 4006.
+/// Chuẩn hóa Voice Endpoint đầu vào: chỉ cắt khoảng trắng thừa, TUYỆT ĐỐI GIỮ NGUYÊN subpath & query (VD: seas.discord.media:443/<route>)
+/// và giữ nguyên cổng riêng (:2048, :2053, :2083...); việc chuẩn hóa scheme/cổng mặc định/query do voiceWebSocketURLCandidates đảm nhiệm bằng URLComponents.
 func cleanVoiceEndpoint(_ endpoint: String) -> String {
     var ep = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
     if ep.hasPrefix("wss://") { ep = String(ep.dropFirst(6)) }
-    if ep.hasPrefix("ws://") { ep = String(ep.dropFirst(5)) }
-    if let slash = ep.firstIndex(of: "/") { ep = String(ep[..<slash]) }
-    if ep.hasSuffix(":443") { ep = String(ep.dropLast(4)) }
-    if ep.hasSuffix(":80") { ep = String(ep.dropLast(3)) }
+    else if ep.hasPrefix("ws://") { ep = String(ep.dropFirst(5)) }
+    else if ep.hasPrefix("https://") { ep = String(ep.dropFirst(8)) }
+    else if ep.hasPrefix("http://") { ep = String(ep.dropFirst(7)) }
     return ep.trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
@@ -4807,18 +4806,30 @@ enum DiscordVoiceWSEvent: Sendable {
     case failed(String)
 }
 
-/// WebSocket 2 lớp dành riêng cho Discord Voice/Stream Gateway v8:
-/// - Lớp 1 (Chính): Network.framework NWConnection + NWProtocolWebSocket (HTTP/1.1 thuần qua TLS, không permessage-deflate, không dính HTTP/2 ALPN, đầy đủ Origin + User-Agent).
-/// - Lớp 2 (Dự phòng tức thì): Tự chuyển sang URLSessionWebSocketTask(with: URLRequest) đầy đủ header nếu NWConnection gặp lỗi proxy/mạng trước khung đầu tiên.
+/// WebSocket đa tầng + tự động xoay ứng viên URL dành riêng cho Discord Voice/Stream Gateway:
+/// - Lớp 1 (Chính): URLSessionWebSocketTask(with: URLRequest) — hỗ trợ trọn vẹn subpath/query/Hotspot/Proxy/NAT64 và đọc chính xác HTTP status + Server header.
+/// - Lớp 2 (Dự phòng giao thức): Network.framework NWConnection + NWProtocolWebSocket (HTTP/1.1 thuần không permessage-deflate) khi URLSession gặp lỗi bắt tay không phải 404.
+/// - Tự động chuyển ngay sang ứng viên URL kế tiếp (bật/tắt "/" cuối subpath hoặc giữ :443) khi server trả HTTP 404 trước khung đầu tiên (không mất chu kỳ rời/vào lại phòng).
 final class DiscordVoiceWebSocket: NSObject, URLSessionWebSocketDelegate, @unchecked Sendable {
+    private enum TransportKind {
+        case urlSession
+        case nwConnection
+    }
+
+    private struct Attempt {
+        let transport: TransportKind
+        let url: URL
+    }
+
     let events: AsyncStream<DiscordVoiceWSEvent>
     private let continuation: AsyncStream<DiscordVoiceWSEvent>.Continuation
 
-    private let url: URL
+    private let attempts: [Attempt]
     private let headers: [(name: String, value: String)]
     private let queue = DispatchQueue(label: "QT.VoiceWS.NW", qos: .userInitiated)
     private let lock = NSLock()
 
+    private var currentAttemptIndex = 0
     private var nwConn: NWConnection?
     private var urlSession: URLSession?
     private var urlTask: URLSessionWebSocketTask?
@@ -4826,11 +4837,19 @@ final class DiscordVoiceWebSocket: NSObject, URLSessionWebSocketDelegate, @unche
 
     private var isClosed = false
     private var receivedAnyFrame = false
-    private var didFallbackToURLSession = false
     private var didFinishTerminal = false
 
-    init(url: URL, headers: [(name: String, value: String)]) {
-        self.url = url
+    convenience init(url: URL, headers: [(name: String, value: String)]) {
+        self.init(urls: [url], headers: headers)
+    }
+
+    init(urls: [URL], headers: [(name: String, value: String)]) {
+        var built: [Attempt] = []
+        for u in urls {
+            built.append(Attempt(transport: .urlSession, url: u))
+            built.append(Attempt(transport: .nwConnection, url: u))
+        }
+        self.attempts = built
         self.headers = headers
         var capturedCont: AsyncStream<DiscordVoiceWSEvent>.Continuation!
         self.events = AsyncStream<DiscordVoiceWSEvent> { capturedCont = $0 }
@@ -4841,12 +4860,130 @@ final class DiscordVoiceWebSocket: NSObject, URLSessionWebSocketDelegate, @unche
     func connect() {
         lock.lock()
         let closed = isClosed
+        let empty = attempts.isEmpty
+        if empty && !didFinishTerminal { didFinishTerminal = true }
         lock.unlock()
         guard !closed else { return }
-        startNWConnection()
+        if empty {
+            continuation.yield(.failed("Không có URL Voice Gateway hợp lệ"))
+            continuation.finish()
+            return
+        }
+        startAttempt(at: 0)
     }
 
-    private func startNWConnection() {
+    private func startAttempt(at idx: Int) {
+        guard idx >= 0 && idx < attempts.count else { return }
+        let attempt = attempts[idx]
+        lock.lock()
+        guard !isClosed else { lock.unlock(); return }
+        currentAttemptIndex = idx
+        lock.unlock()
+
+        switch attempt.transport {
+        case .urlSession:
+            startURLSessionAttempt(attempt: attempt, index: idx)
+        case .nwConnection:
+            startNWAttempt(attempt: attempt, index: idx)
+        }
+    }
+
+    private func routeLabel(for url: URL) -> String {
+        let p = url.path.isEmpty ? "/" : url.path
+        if let q = url.query, !q.isEmpty {
+            return "\(p)?\(q)"
+        }
+        return p
+    }
+
+    private enum FailureOutcome {
+        case ignore
+        case advance(nextIndex: Int, nextAttempt: Attempt)
+        case terminal(String)
+    }
+
+    private func decideFailureOutcome(
+        expectedIndex: Int,
+        expectedConn: NWConnection?,
+        expectedTask: URLSessionWebSocketTask?,
+        reason: String,
+        skipSameURL: Bool
+    ) -> FailureOutcome {
+        var oldConn: NWConnection?
+        var oldTask: URLSessionWebSocketTask?
+        var oldSess: URLSession?
+        var oldRecv: Task<Void, Never>?
+
+        lock.lock()
+        let stillOwner: Bool
+        if let ec = expectedConn {
+            stillOwner = !isClosed && !didFinishTerminal && (nwConn === ec) && (currentAttemptIndex == expectedIndex)
+        } else if let et = expectedTask {
+            stillOwner = !isClosed && !didFinishTerminal && (urlTask === et) && (currentAttemptIndex == expectedIndex)
+        } else {
+            stillOwner = false
+        }
+        guard stillOwner else {
+            lock.unlock()
+            return .ignore
+        }
+
+        oldConn = nwConn; nwConn = nil
+        oldTask = urlTask; urlTask = nil
+        oldSess = urlSession; urlSession = nil
+        oldRecv = urlReceiveTask; urlReceiveTask = nil
+
+        var nextIdx: Int? = nil
+        if !receivedAnyFrame {
+            let failedURLStr = attempts[expectedIndex].url.absoluteString
+            var cand = expectedIndex + 1
+            while cand < attempts.count {
+                if skipSameURL && attempts[cand].url.absoluteString == failedURLStr {
+                    cand += 1
+                    continue
+                }
+                nextIdx = cand
+                break
+            }
+        }
+
+        if let ni = nextIdx {
+            currentAttemptIndex = ni
+            lock.unlock()
+            oldConn?.stateUpdateHandler = nil
+            oldConn?.cancel()
+            oldRecv?.cancel()
+            oldTask?.cancel(with: .goingAway, reason: nil)
+            oldSess?.invalidateAndCancel()
+            return .advance(nextIndex: ni, nextAttempt: attempts[ni])
+        } else {
+            didFinishTerminal = true
+            lock.unlock()
+            oldConn?.stateUpdateHandler = nil
+            oldConn?.cancel()
+            oldRecv?.cancel()
+            oldTask?.cancel(with: .goingAway, reason: nil)
+            oldSess?.invalidateAndCancel()
+            return .terminal(reason)
+        }
+    }
+
+    private func handleFailureOutcome(_ outcome: FailureOutcome, reason: String) {
+        switch outcome {
+        case .ignore:
+            break
+        case .advance(let nextIdx, let nextAttempt):
+            let kindLabel = (nextAttempt.transport == .nwConnection) ? "NW-HTTP/1.1" : "URLSession"
+            continuation.yield(.info("🔄 Thử tuyến dự phòng [\(kindLabel)] \(nextAttempt.url.absoluteString) (sau lỗi: \(reason))..."))
+            startAttempt(at: nextIdx)
+        case .terminal(let finalReason):
+            continuation.yield(.failed(finalReason))
+            continuation.finish()
+        }
+    }
+
+    private func startNWAttempt(attempt: Attempt, index: Int) {
+        let url = attempt.url
         let params: NWParameters = (url.scheme?.lowercased() == "ws") ? .tcp : .tls
         let wsOpts = NWProtocolWebSocket.Options()
         wsOpts.autoReplyPing = true
@@ -4858,24 +4995,32 @@ final class DiscordVoiceWebSocket: NSObject, URLSessionWebSocketDelegate, @unche
 
         let conn = NWConnection(to: .url(url), using: params)
         lock.lock()
-        guard !isClosed else { lock.unlock(); conn.cancel(); return }
+        guard !isClosed && currentAttemptIndex == index else {
+            lock.unlock()
+            conn.cancel()
+            return
+        }
         self.nwConn = conn
         lock.unlock()
 
         conn.stateUpdateHandler = { [weak self, weak conn] state in
             guard let self = self, let c = conn else { return }
             self.lock.lock()
-            let active = !self.isClosed && (self.nwConn === c)
+            let active = !self.isClosed && (self.nwConn === c) && (self.currentAttemptIndex == index)
             self.lock.unlock()
             guard active else { return }
 
             switch state {
             case .ready:
-                self.receiveNextNWMessage(conn: c)
+                self.receiveNextNWMessage(conn: c, index: index, url: url)
             case .waiting(let err):
-                self.handleNWFailure(conn: c, reason: "NW waiting: \(err.localizedDescription)")
+                let reason = "NW waiting (\(self.routeLabel(for: url))): \(err.localizedDescription)"
+                let outcome = self.decideFailureOutcome(expectedIndex: index, expectedConn: c, expectedTask: nil, reason: reason, skipSameURL: false)
+                self.handleFailureOutcome(outcome, reason: reason)
             case .failed(let err):
-                self.handleNWFailure(conn: c, reason: "NW failed: \(err.localizedDescription)")
+                let reason = "NW failed (\(self.routeLabel(for: url))): \(err.localizedDescription)"
+                let outcome = self.decideFailureOutcome(expectedIndex: index, expectedConn: c, expectedTask: nil, reason: reason, skipSameURL: false)
+                self.handleFailureOutcome(outcome, reason: reason)
             default:
                 break
             }
@@ -4883,40 +5028,18 @@ final class DiscordVoiceWebSocket: NSObject, URLSessionWebSocketDelegate, @unche
         conn.start(queue: queue)
     }
 
-    private func handleNWFailure(conn: NWConnection, reason: String) {
-        lock.lock()
-        guard !isClosed, nwConn === conn else { lock.unlock(); return }
-        let shouldFallback = !receivedAnyFrame && !didFallbackToURLSession
-        if shouldFallback {
-            didFallbackToURLSession = true
-        }
-        nwConn = nil
-        let emitError = !shouldFallback && !didFinishTerminal
-        if emitError { didFinishTerminal = true }
-        lock.unlock()
-
-        conn.stateUpdateHandler = nil
-        conn.cancel()
-
-        if shouldFallback {
-            continuation.yield(.info("🔄 Chuyển dự phòng URLSession WebSocket (\(reason))..."))
-            startURLSessionFallback()
-        } else if emitError {
-            continuation.yield(.failed(reason))
-            continuation.finish()
-        }
-    }
-
-    private func receiveNextNWMessage(conn: NWConnection) {
+    private func receiveNextNWMessage(conn: NWConnection, index: Int, url: URL) {
         conn.receiveMessage { [weak self, weak conn] content, context, _, error in
             guard let self = self, let c = conn else { return }
             self.lock.lock()
-            let active = !self.isClosed && (self.nwConn === c)
+            let active = !self.isClosed && (self.nwConn === c) && (self.currentAttemptIndex == index)
             self.lock.unlock()
             guard active else { return }
 
             if let err = error {
-                self.handleNWFailure(conn: c, reason: err.localizedDescription)
+                let reason = "NW recv (\(self.routeLabel(for: url))): \(err.localizedDescription)"
+                let outcome = self.decideFailureOutcome(expectedIndex: index, expectedConn: c, expectedTask: nil, reason: reason, skipSameURL: false)
+                self.handleFailureOutcome(outcome, reason: reason)
                 return
             }
 
@@ -4943,9 +5066,11 @@ final class DiscordVoiceWebSocket: NSObject, URLSessionWebSocketDelegate, @unche
                     }
                     let reasonStr = content.flatMap { String(data: $0, encoding: .utf8) } ?? ""
                     self.lock.lock()
-                    let shouldEmit = !self.isClosed && !self.didFinishTerminal
-                    self.didFinishTerminal = true
-                    self.nwConn = nil
+                    let shouldEmit = !self.isClosed && !self.didFinishTerminal && (self.nwConn === c)
+                    if shouldEmit {
+                        self.didFinishTerminal = true
+                        self.nwConn = nil
+                    }
                     self.lock.unlock()
                     c.stateUpdateHandler = nil
                     c.cancel()
@@ -4965,23 +5090,24 @@ final class DiscordVoiceWebSocket: NSObject, URLSessionWebSocketDelegate, @unche
             }
 
             self.lock.lock()
-            let keepGoing = !self.isClosed && (self.nwConn === c)
+            let keepGoing = !self.isClosed && (self.nwConn === c) && (self.currentAttemptIndex == index)
             self.lock.unlock()
             if keepGoing {
-                self.receiveNextNWMessage(conn: c)
+                self.receiveNextNWMessage(conn: c, index: index, url: url)
             }
         }
     }
 
-    private func startURLSessionFallback() {
+    private func startURLSessionAttempt(attempt: Attempt, index: Int) {
+        let url = attempt.url
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 20
+        cfg.timeoutIntervalForRequest = 15
         cfg.timeoutIntervalForResource = 604800
         cfg.httpShouldUsePipelining = false
         let sess = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
 
         var req = URLRequest(url: url)
-        req.timeoutInterval = 20
+        req.timeoutInterval = 15
         for (k, v) in headers {
             req.setValue(v, forHTTPHeaderField: k)
         }
@@ -4989,7 +5115,11 @@ final class DiscordVoiceWebSocket: NSObject, URLSessionWebSocketDelegate, @unche
         task.maximumMessageSize = 32 * 1024 * 1024
 
         lock.lock()
-        guard !isClosed else { lock.unlock(); sess.invalidateAndCancel(); return }
+        guard !isClosed && currentAttemptIndex == index else {
+            lock.unlock()
+            sess.invalidateAndCancel()
+            return
+        }
         self.urlSession = sess
         self.urlTask = task
         lock.unlock()
@@ -5011,20 +5141,39 @@ final class DiscordVoiceWebSocket: NSObject, URLSessionWebSocketDelegate, @unche
                     }
                 }
             } catch {
-                self.lock.lock()
-                let shouldEmit = !self.isClosed && (self.urlTask === t) && !self.didFinishTerminal
-                if shouldEmit { self.didFinishTerminal = true }
-                self.lock.unlock()
-                if shouldEmit {
-                    let httpCode = (t.response as? HTTPURLResponse)?.statusCode
-                    let detail = httpCode != nil ? "HTTP \(httpCode!): \(error.localizedDescription)" : error.localizedDescription
-                    self.continuation.yield(.failed(detail))
-                    self.continuation.finish()
+                let httpResp = t.response as? HTTPURLResponse
+                let httpCode = httpResp?.statusCode
+                let srv = httpResp?.value(forHTTPHeaderField: "Server")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let route = self.routeLabel(for: url)
+                let detail: String
+                if let code = httpCode {
+                    let srvPart = srv.isEmpty ? "" : " [\(srv)]"
+                    detail = "HTTP \(code)\(srvPart) (\(route)): \(error.localizedDescription)"
+                } else {
+                    detail = "(\(route)): \(error.localizedDescription)"
                 }
+                let outcome = self.decideFailureOutcome(
+                    expectedIndex: index,
+                    expectedConn: nil,
+                    expectedTask: t,
+                    reason: detail,
+                    skipSameURL: (httpCode == 404)
+                )
+                self.handleFailureOutcome(outcome, reason: detail)
             }
         }
+        assignURLReceiveTask(rTask, expectedTask: task)
+    }
+
+    private func assignURLReceiveTask(_ rTask: Task<Void, Never>, expectedTask: URLSessionWebSocketTask) {
         lock.lock()
-        self.urlReceiveTask = rTask
+        if !isClosed && urlTask === expectedTask {
+            self.urlReceiveTask = rTask
+        } else {
+            lock.unlock()
+            rTask.cancel()
+            return
+        }
         lock.unlock()
     }
 
@@ -6401,8 +6550,9 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
         pendingExternalSenderData = nil
         useXChaCha20Mode = false
 
-        let cleanHost = cleanVoiceEndpoint(ep)
-        guard !cleanHost.isEmpty, let vUrl = RemoteFeatureVault.shared.voiceWebSocketURL(scope: scope, cleanHost: cleanHost) else {
+        let normalizedEp = cleanVoiceEndpoint(ep)
+        let vUrls = RemoteFeatureVault.shared.voiceWebSocketURLCandidates(scope: scope, rawEndpoint: normalizedEp)
+        guard let primaryUrl = vUrls.first else {
             log("Lỗi: Voice Endpoint không hợp lệ hoặc chưa xác thực chức năng (\(ep))")
             isVoiceConnecting = false
             return
@@ -6419,10 +6569,10 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
         webrtcClient = nil
 
         let wsHeaders = RemoteFeatureVault.shared.webSocketHandshakeHeaders(scope: scope)
-        let vWs = DiscordVoiceWebSocket(url: vUrl, headers: wsHeaders)
+        let vWs = DiscordVoiceWebSocket(urls: vUrls, headers: wsHeaders)
         self.voiceWs = vWs
         vWs.connect()
-        log("Đang bắt tay Voice Gateway v8 (DAVE E2EE): \(vUrl.absoluteString)...")
+        log("Đang bắt tay Voice Gateway v8 (DAVE E2EE): \(primaryUrl.absoluteString)...")
 
         voiceListenTask = Task { [weak self, weak vWs] in
             guard let self = self, let activeWs = vWs else { return }
@@ -6449,7 +6599,7 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
                     if !self.isManuallyStopped && self.voiceWs === activeWs {
                         self.isVoiceConnecting = false
                         DispatchQueue.main.async { self.isVoiceUDPReady = false }
-                        self.log("Voice Gateway WS ngắt (\(errMsg)) — đang tự vào lại phòng...")
+                        self.log("Voice Gateway WS ngắt (\(errMsg) | ep=\(ep)) — đang tự vào lại phòng...")
                         self.scheduleVoiceChannelRejoin(delaySec: 1.0, forceFreshVoiceServer: true)
                     }
                     return

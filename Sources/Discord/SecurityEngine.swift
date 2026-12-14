@@ -669,11 +669,95 @@ final class RemoteFeatureVault {
     }
 
     func voiceWebSocketURL(scope: FeatureScope, cleanHost: String) -> URL? {
-        guard !cleanHost.isEmpty,
+        return voiceWebSocketURLCandidates(scope: scope, rawEndpoint: cleanHost).first
+    }
+
+    /// Xây danh sách URL WebSocket dự phòng từ raw endpoint mà Voice/Stream Server trả về.
+    /// QUAN TRỌNG: Tuyệt đối GIỮ NGUYÊN subpath & query gốc (VD: seas.discord.media:443/<route> của cụm Voice 2026),
+    /// chỉ bỏ cổng mặc định (:443/:80) ở ứng viên đầu, đồng thời giữ cổng riêng (:2048, :2053, :2083...) và tự tạo ứng viên dự phòng dấu "/" cuối.
+    func voiceWebSocketURLCandidates(scope: FeatureScope, rawEndpoint: String) -> [URL] {
+        let ep = rawEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !ep.isEmpty,
               let v = voiceConfig(scope: scope),
-              let scheme = v.ws_scheme, !scheme.isEmpty,
-              let query = v.ws_query else { return nil }
-        return URL(string: "\(scheme)\(cleanHost)\(query)")
+              let schemePrefix = v.ws_scheme, !schemePrefix.isEmpty,
+              let queryTemplate = v.ws_query else { return [] }
+
+        let targetScheme = schemePrefix
+            .replacingOccurrences(of: "://", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard !targetScheme.isEmpty else { return [] }
+
+        let tplSuffix = (queryTemplate.hasPrefix("/") || queryTemplate.hasPrefix("?")) ? queryTemplate : "/\(queryTemplate)"
+        let templateQueryItems = URLComponents(string: "\(schemePrefix)h\(tplSuffix)")?.queryItems ?? []
+
+        let candidateStr = ep.contains("://") ? ep : "\(schemePrefix)\(ep)"
+        guard var base = URLComponents(string: candidateStr),
+              let host = base.host, !host.isEmpty else { return [] }
+
+        if let curScheme = base.scheme?.lowercased(), curScheme.hasPrefix("http") {
+            base.scheme = targetScheme
+        } else if base.scheme == nil || base.scheme!.isEmpty {
+            base.scheme = targetScheme
+        }
+
+        var mergedQuery = base.queryItems ?? []
+        for item in templateQueryItems {
+            if !mergedQuery.contains(where: { $0.name.caseInsensitiveCompare(item.name) == .orderedSame }) {
+                mergedQuery.append(item)
+            }
+        }
+        base.queryItems = mergedQuery.isEmpty ? nil : mergedQuery
+
+        let origPort = base.port
+        let effScheme = (base.scheme ?? targetScheme).lowercased()
+        let isDefaultPort = (effScheme == "wss" && origPort == 443) || (effScheme == "ws" && origPort == 80)
+
+        var primary = base
+        if isDefaultPort {
+            primary.port = nil
+        }
+        if primary.percentEncodedPath.isEmpty {
+            primary.percentEncodedPath = "/"
+        }
+
+        var results: [URL] = []
+        var seen = Set<String>()
+        func appendUnique(_ comps: URLComponents) {
+            if let u = comps.url, seen.insert(u.absoluteString).inserted {
+                results.append(u)
+            }
+        }
+
+        // Ứng viên 1: Giữ nguyên path gốc của endpoint (đã bỏ cổng mặc định :443/:80)
+        appendUnique(primary)
+
+        // Ứng viên 2: Nếu endpoint có subpath (không phải "/"), thử biến thể thêm/bớt "/" trước query
+        let normPath = primary.percentEncodedPath
+        if normPath != "/" {
+            var altSlash = primary
+            if normPath.hasSuffix("/") {
+                let trimmed = String(normPath.dropLast())
+                altSlash.percentEncodedPath = trimmed.isEmpty ? "/" : trimmed
+            } else {
+                altSlash.percentEncodedPath = normPath + "/"
+            }
+            appendUnique(altSlash)
+        }
+
+        // Ứng viên 3: Dự phòng giữ nguyên cổng mặc định (:443/:80) nếu endpoint gốc gửi kèm
+        if isDefaultPort {
+            var withPort = primary
+            withPort.port = origPort
+            appendUnique(withPort)
+            if normPath != "/" && !normPath.hasSuffix("/") {
+                var withPortSlash = withPort
+                withPortSlash.percentEncodedPath = normPath + "/"
+                appendUnique(withPortSlash)
+            }
+        }
+
+        return results
     }
 
     func webSocketHandshakeHeaders(scope: FeatureScope) -> [(name: String, value: String)] {
