@@ -4,6 +4,7 @@ import Security
 import AVFoundation
 import UIKit
 import CryptoKit
+import CFNetwork
 import UserNotifications
 import BackgroundTasks
 import PhotosUI
@@ -13,9 +14,13 @@ import Darwin
 import MachO
 
 // ==============================================================================
-// MARK: - QT SUPPORT CORE SECURITY, KEYCHAIN & ENCRYPTED CLOUDFLARE TRANSPORT
-// (KHÔNG LƯU BẤT KỲ API / ROUTE / CẤU HÌNH NÀO Ở APP — 100% TẢI TỪ CLOUDFLARE RAM!)
+// MARK: - QT SUPPORT CORE SECURITY (LỚP 1–6 MAX HARDENING)
+// (ZERO PLAINTEXT STORAGE • DEVICE-BOUND AES KEYCHAIN • L5 CODE SEAL + X-QT-SEAL)
 // ==============================================================================
+
+enum SupportSealShards {
+    static let core: [UInt8] = [0x51, 0x54, 0x53, 0x55, 0x50, 0xA9, 0x3E, 0xC7]
+}
 
 final class SupportKeychain {
     static let shared = SupportKeychain()
@@ -25,9 +30,7 @@ final class SupportKeychain {
         Bundle.main.bundleIdentifier ?? "com.quocthang.support"
     }
 
-    func save(_ value: String, forKey key: String) {
-        UserDefaults.standard.set(value, forKey: key)
-        guard let data = value.data(using: .utf8) else { return }
+    private func rawSave(_ data: Data, forKey key: String) {
         let del: [CFString: Any] = [
             kSecClass: kSecClassGenericPassword,
             kSecAttrService: serviceName,
@@ -39,15 +42,12 @@ final class SupportKeychain {
             kSecAttrService: serviceName,
             kSecAttrAccount: key,
             kSecValueData: data,
-            kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlock
+            kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         ]
         SecItemAdd(add as CFDictionary, nil)
     }
 
-    func read(forKey key: String) -> String? {
-        if let v = UserDefaults.standard.string(forKey: key), !v.isEmpty {
-            return v
-        }
+    private func rawRead(forKey key: String) -> Data? {
         let q: [CFString: Any] = [
             kSecClass: kSecClassGenericPassword,
             kSecAttrService: serviceName,
@@ -56,10 +56,82 @@ final class SupportKeychain {
         ]
         var res: AnyObject?
         if SecItemCopyMatching(q as CFDictionary, &res) == errSecSuccess,
-           let d = res as? Data,
-           let str = String(data: d, encoding: .utf8), !str.isEmpty {
-            UserDefaults.standard.set(str, forKey: key)
+           let d = res as? Data, !d.isEmpty {
+            return d
+        }
+        return nil
+    }
+
+    func save(_ value: String, forKey key: String) {
+        UserDefaults.standard.removeObject(forKey: key)
+        guard let data = value.data(using: .utf8) else { return }
+        rawSave(data, forKey: key)
+    }
+
+    func read(forKey key: String) -> String? {
+        if let d = rawRead(forKey: key), let str = String(data: d, encoding: .utf8), !str.isEmpty {
+            if UserDefaults.standard.object(forKey: key) != nil {
+                UserDefaults.standard.removeObject(forKey: key)
+            }
             return str
+        }
+        // Di chuyển 1 lần từ UserDefaults bản cũ sang Keychain ThisDeviceOnly rồi xóa ngay lập tức
+        if let legacy = UserDefaults.standard.string(forKey: key), !legacy.isEmpty {
+            save(legacy, forKey: key)
+            UserDefaults.standard.removeObject(forKey: key)
+            return legacy
+        }
+        return nil
+    }
+
+    private func deriveStorageKey(salt: String) -> SymmetricKey {
+        let secret = SupportObfuscator.reveal(SupportSecrets.masterSecret)
+        let hwid = SupportDeviceID.get()
+        let seed = "\(secret)|\(hwid)|\(salt)|QT_SUP_KC_ENC_V2"
+        return SymmetricKey(data: SHA256.hash(data: Data(seed.utf8)))
+    }
+
+    /// Lưu chuỗi nhạy cảm (Support Key) đã mã hóa AES-256-GCM gắn chặt phần cứng máy vào Keychain ThisDeviceOnly
+    func saveEncrypted(_ value: String, forKey key: String) {
+        UserDefaults.standard.removeObject(forKey: key)
+        guard let plain = value.data(using: .utf8) else { return }
+        let symKey = deriveStorageKey(salt: key)
+        if let sealed = try? AES.GCM.seal(plain, using: symKey),
+           let combined = sealed.combined {
+            let envelope = "QTE2:" + combined.base64EncodedString()
+            if let envData = envelope.data(using: .utf8) {
+                rawSave(envData, forKey: key)
+                return
+            }
+        }
+        rawSave(plain, forKey: key)
+    }
+
+    func readEncrypted(forKey key: String) -> String? {
+        let symKey = deriveStorageKey(salt: key)
+        if let d = rawRead(forKey: key), let rawStr = String(data: d, encoding: .utf8), !rawStr.isEmpty {
+            if UserDefaults.standard.object(forKey: key) != nil {
+                UserDefaults.standard.removeObject(forKey: key)
+            }
+            if rawStr.hasPrefix("QTE2:") {
+                let b64 = String(rawStr.dropFirst(5))
+                if let cipher = Data(base64Encoded: b64),
+                   let box = try? AES.GCM.SealedBox(combined: cipher),
+                   let plain = try? AES.GCM.open(box, using: symKey),
+                   let decoded = String(data: plain, encoding: .utf8), !decoded.isEmpty {
+                    return decoded
+                }
+                return nil
+            }
+            // Keychain bản cũ chưa mã hóa AES -> tự nâng cấp mã hóa ngay
+            saveEncrypted(rawStr, forKey: key)
+            return rawStr
+        }
+        // Di chuyển 1 lần từ UserDefaults bản cũ sang Keychain AES-GCM và xóa sạch plaintext
+        if let legacy = UserDefaults.standard.string(forKey: key), !legacy.isEmpty {
+            saveEncrypted(legacy, forKey: key)
+            UserDefaults.standard.removeObject(forKey: key)
+            return legacy
         }
         return nil
     }
@@ -111,8 +183,53 @@ enum SupportSecrets {
     static let bootstrapPath: [UInt8] = [0x75, 0xff, 0x4a, 0x6e, 0xeb, 0x1d, 0x3f, 0x15, 0x77, 0xed, 0x58, 0x7b, 0xf5, 0x06, 0x62, 0x00, 0x39, 0xf8, 0x56, 0x68, 0xfa, 0x06, 0x28]
 }
 
-enum SupportIntegrity {
-    static func isDebuggerAttached() -> Bool {
+final class SupportIntegrityAuditor {
+    static let shared = SupportIntegrityAuditor()
+    private let lock = NSLock()
+    private var cachedTextHash: String?
+    private var cachedSourceSig: String?
+    private var cachedCodeSeal: String?
+    private var anchoredServerSec: Double = 0
+    private var anchoredUptimeSec: TimeInterval = 0
+
+    private init() {
+        _ = computeSourceSignature()
+        _ = computeSupportCodeSeal()
+    }
+
+    func anchorServerClock(_ serverTsMs: Double?) {
+        guard let raw = serverTsMs, raw.isFinite, raw > 1_600_000_000 else { return }
+        let sec = raw > 100_000_000_000 ? (raw / 1000.0) : raw
+        lock.lock()
+        anchoredServerSec = sec
+        anchoredUptimeSec = ProcessInfo.processInfo.systemUptime
+        lock.unlock()
+    }
+
+    func trustedNowSec() -> Double {
+        lock.lock()
+        let srv = anchoredServerSec
+        let up = anchoredUptimeSec
+        lock.unlock()
+        if srv > 0 {
+            let delta = max(0, ProcessInfo.processInfo.systemUptime - up)
+            return srv + delta
+        }
+        return Date().timeIntervalSince1970
+    }
+
+    func detectClockTamper() -> Bool {
+        lock.lock()
+        let srv = anchoredServerSec
+        let up = anchoredUptimeSec
+        lock.unlock()
+        guard srv > 0 else { return false }
+        let expected = srv + max(0, ProcessInfo.processInfo.systemUptime - up)
+        let drift = abs(Date().timeIntervalSince1970 - expected)
+        return drift > 240.0
+    }
+
+    func isDebuggerAttached() -> Bool {
         #if DEBUG
         return false
         #else
@@ -124,25 +241,187 @@ enum SupportIntegrity {
         #endif
     }
 
-    static func collectPayload() -> [String: Any] {
-        var reasons: [String] = []
-        if isDebuggerAttached() { reasons.append("debugger_attached") }
-        let blacklist = ["frida", "fridagadget", "cycript", "sslkillswitch", "flexdecrypt", "bfdecrypt"]
+    func detectSuspiciousDylibs() -> [String] {
+        // Sideload-safe: KHÔNG chặn substrate / ellekit / libhooker / livecontainer / altstore
+        let blacklist = [
+            "frida", "fridagadget", "cycript",
+            "sslkillswitch", "flexdecrypt", "bfdecrypt",
+            "snoop-it", "objection", "reveal", "proxyman", "mitmproxy"
+        ]
+        var found: [String] = []
         let count = _dyld_image_count()
         for i in 0..<count {
             if let cName = _dyld_get_image_name(i) {
                 let lower = String(cString: cName).lowercased()
                 for bad in blacklist where lower.contains(bad) {
-                    reasons.append("injected_dylib:\(bad)")
+                    found.append(URL(fileURLWithPath: lower).lastPathComponent)
                     break
                 }
             }
         }
-        return [
-            "bundle_id": Bundle.main.bundleIdentifier ?? "com.quocthang.support",
-            "tampered": !reasons.isEmpty,
-            "reasons": reasons
+        if let envDylib = getenv("DYLD_INSERT_LIBRARIES") {
+            let str = String(cString: envDylib).lowercased()
+            if !str.isEmpty {
+                for bad in blacklist where str.contains(bad) {
+                    found.append("DYLD_INSERT:\(bad)")
+                    break
+                }
+            }
+        }
+        return found
+    }
+
+    /// Phát hiện HTTP Proxy MITM ngoài LAN (bỏ qua 127.0.0.1 / localhost của VPN thông thường)
+    func detectNetworkProxy() -> (active: Bool, detail: String) {
+        guard let raw = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] else {
+            return (false, "")
+        }
+        let httpEnable = (raw["HTTPEnable"] as? NSNumber)?.intValue ?? 0
+        let httpsEnable = (raw["HTTPSEnable"] as? NSNumber)?.intValue ?? 0
+        let host = (raw["HTTPProxy"] as? String) ?? (raw["HTTPSProxy"] as? String) ?? ""
+        let port = (raw["HTTPPort"] as? NSNumber)?.intValue ?? (raw["HTTPSPort"] as? NSNumber)?.intValue ?? 0
+        let lowerHost = host.lowercased()
+        if lowerHost == "127.0.0.1" || lowerHost == "localhost" || lowerHost == "::1" {
+            return (false, "")
+        }
+        if (httpEnable != 0 || httpsEnable != 0) && !host.isEmpty {
+            return (true, "\(host):\(port)")
+        }
+        return (false, "")
+    }
+
+    func computeTextSectionHash() -> String {
+        lock.lock()
+        if let cached = cachedTextHash {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        let expectedExecSuffix = "/" + (Bundle.main.executableURL?.lastPathComponent ?? "QTSupport").lowercased()
+        var matchedByName: UnsafePointer<mach_header>? = nil
+        var fallbackExecute: UnsafePointer<mach_header>? = nil
+
+        let imgCount = _dyld_image_count()
+        for i in 0..<imgCount {
+            guard let h = _dyld_get_image_header(i), h.pointee.magic == UInt32(MH_MAGIC_64) else { continue }
+            if let cName = _dyld_get_image_name(i) {
+                let lowerName = String(cString: cName).lowercased()
+                if lowerName.hasSuffix(expectedExecSuffix) {
+                    matchedByName = h
+                    break
+                }
+            }
+            if fallbackExecute == nil && h.pointee.filetype == UInt32(MH_EXECUTE) {
+                fallbackExecute = h
+            }
+        }
+
+        guard let rawHdr = matchedByName ?? fallbackExecute else { return "" }
+        var secSize: UInt = 0
+        let secPtr: UnsafeMutablePointer<UInt8>? = rawHdr.withMemoryRebound(to: mach_header_64.self, capacity: 1) { hdr64 in
+            getsectiondata(hdr64, "__TEXT", "__text", &secSize)
+        }
+        guard let validPtr = secPtr, secSize > 0, secSize <= 64 * 1024 * 1024 else { return "" }
+
+        let buf = UnsafeRawBufferPointer(start: validPtr, count: Int(secSize))
+        let hex = SHA256.hash(data: buf).map { String(format: "%02x", $0) }.joined()
+        lock.lock()
+        cachedTextHash = hex
+        lock.unlock()
+        return hex
+    }
+
+    func computeSourceSignature() -> String {
+        lock.lock()
+        if let cached = cachedSourceSig {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        var data = Data()
+        data.append(contentsOf: SupportSecrets.baseURL)
+        data.append(0x7C)
+        data.append(contentsOf: SupportSecrets.masterSecret)
+        data.append(0x7C)
+        data.append(contentsOf: SupportSecrets.bootstrapPath)
+        data.append(contentsOf: "QT_SUP_ANTI_TAMPER_V5".utf8)
+        let hex = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        lock.lock()
+        cachedSourceSig = hex
+        lock.unlock()
+        return hex
+    }
+
+    /// Lớp 5: Chữ ký Niêm Phong Đa Module cho QTSupport (liên kết đồng thời Core + Views + Secrets)
+    func computeSupportCodeSeal() -> String {
+        lock.lock()
+        if let cached = cachedCodeSeal {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        var data = Data()
+        data.append(contentsOf: "QT_SUP_L5_SEAL|".utf8)
+        data.append(contentsOf: SupportSecrets.baseURL)
+        data.append(0x3A)
+        data.append(contentsOf: SupportSecrets.masterSecret)
+        data.append(0x3A)
+        data.append(contentsOf: SupportSecrets.bootstrapPath)
+        data.append(0x3A)
+        data.append(contentsOf: SupportSealShards.core)
+        data.append(contentsOf: SupportSealShards.views)
+        let anchorVal: UInt64 = 0x5154_5355_5035_5632
+        withUnsafeBytes(of: anchorVal.bigEndian) { data.append(contentsOf: $0) }
+        let structuralAnchor = "\(String(describing: SupportSessionGuard.self))|\(String(describing: SupportEncryptedClient.self))|\(String(describing: SupportAgentStore.self))|QT_SUPPORT_MAX"
+        data.append(contentsOf: structuralAnchor.utf8)
+
+        let hex = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        lock.lock()
+        cachedCodeSeal = hex
+        lock.unlock()
+        return hex
+    }
+
+    func collectReport() -> (payload: [String: Any], tampered: Bool, reasons: [String]) {
+        var reasons: [String] = []
+        if isDebuggerAttached() { reasons.append("debugger_attached") }
+        let dylibs = detectSuspiciousDylibs()
+        if !dylibs.isEmpty {
+            reasons.append("injected_dylib:\(dylibs.joined(separator: ","))")
+        }
+        if detectClockTamper() {
+            reasons.append("clock_tamper")
+        }
+        let proxy = detectNetworkProxy()
+        let textHash = computeTextSectionHash()
+        let sourceSig = computeSourceSignature()
+        let codeSeal = computeSupportCodeSeal()
+        let bundleId = Bundle.main.bundleIdentifier ?? "com.quocthang.support"
+        let tampered = !reasons.isEmpty
+        let payload: [String: Any] = [
+            "text_hash": textHash,
+            "source_sig": sourceSig,
+            "code_seal": codeSeal,
+            "bundle_id": bundleId,
+            "tampered": tampered,
+            "reasons": reasons,
+            "proxy_active": proxy.active,
+            "proxy_detail": proxy.detail
         ]
+        return (payload, tampered, reasons)
+    }
+}
+
+enum SupportIntegrity {
+    static func isDebuggerAttached() -> Bool {
+        SupportIntegrityAuditor.shared.isDebuggerAttached()
+    }
+
+    static func collectPayload() -> [String: Any] {
+        SupportIntegrityAuditor.shared.collectReport().payload
     }
 }
 
@@ -157,20 +436,22 @@ final class SupportSessionGuard {
     var currentSessionToken: String? {
         lock.lock()
         defer { lock.unlock() }
-        return sessionExp > Date().timeIntervalSince1970 ? sessionToken : nil
+        return sessionExp > SupportIntegrityAuditor.shared.trustedNowSec() ? sessionToken : nil
     }
 
     var currentEphemeralKey: String? {
         lock.lock()
         defer { lock.unlock() }
-        return sessionExp > Date().timeIntervalSince1970 ? ephemeralKey : nil
+        return sessionExp > SupportIntegrityAuditor.shared.trustedNowSec() ? ephemeralKey : nil
     }
 
     var hasValidSession: Bool {
-        if SupportIntegrity.isDebuggerAttached() { return false }
+        if SupportIntegrityAuditor.shared.isDebuggerAttached() { return false }
+        if !SupportIntegrityAuditor.shared.detectSuspiciousDylibs().isEmpty { return false }
+        if SupportIntegrityAuditor.shared.detectClockTamper() { return false }
         lock.lock()
         defer { lock.unlock() }
-        return sessionToken != nil && ephemeralKey != nil && sessionExp > Date().timeIntervalSince1970
+        return sessionToken != nil && ephemeralKey != nil && sessionExp > SupportIntegrityAuditor.shared.trustedNowSec()
     }
 
     func clear() {
@@ -200,7 +481,7 @@ final class SupportSessionGuard {
             return false
         }
         let expSec = expRaw > 100_000_000_000 ? (expRaw / 1000.0) : expRaw
-        guard expSec > Date().timeIntervalSince1970 else { return false }
+        guard expSec > SupportIntegrityAuditor.shared.trustedNowSec() else { return false }
 
         lock.lock()
         sessionToken = token
@@ -241,16 +522,24 @@ final class SupportEncryptedClient {
     }
 
     func send<T: Decodable>(endpoint: String, body: [String: Any], requireLayer4: Bool) async throws -> T {
+        let audit = SupportIntegrityAuditor.shared.collectReport()
+        if audit.tampered {
+            SupportSessionGuard.shared.clear()
+            throw NSError(domain: "SupportSecurity", code: 403, userInfo: [NSLocalizedDescriptionKey: "Phát hiện can thiệp môi trường thực thi trên thiết bị!"])
+        }
+
         let base = SupportObfuscator.reveal(SupportSecrets.baseURL)
         let secret = SupportObfuscator.reveal(SupportSecrets.masterSecret)
         guard let url = URL(string: "\(base)\(endpoint)") else {
             throw NSError(domain: "SupportNet", code: -1, userInfo: [NSLocalizedDescriptionKey: "Cấu hình máy chủ không hợp lệ."])
         }
 
-        let ts = String(Int(Date().timeIntervalSince1970))
+        let ts = String(Int(SupportIntegrityAuditor.shared.trustedNowSec()))
         let nonce = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         var finalBody = body
+        finalBody["integrity"] = audit.payload
         var proofHeader: String? = nil
+        var sealHeader: String? = nil
 
         if requireLayer4 {
             let sTok = SupportSessionGuard.shared.currentSessionToken ?? ""
@@ -258,6 +547,9 @@ final class SupportEncryptedClient {
             finalBody["session_token"] = sTok
             if !eph.isEmpty {
                 proofHeader = Self.hmacHex("\(endpoint):\(nonce):\(ts):\(SupportDeviceID.get())", secret: eph)
+                let codeSeal = SupportIntegrityAuditor.shared.computeSupportCodeSeal().lowercased()
+                let sourceSig = SupportIntegrityAuditor.shared.computeSourceSignature().lowercased()
+                sealHeader = Self.hmacHex("\(codeSeal):\(sourceSig):\(nonce):\(ts)", secret: eph)
             }
         }
 
@@ -276,8 +568,12 @@ final class SupportEncryptedClient {
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("1", forHTTPHeaderField: "X-QT-Support-App")
         if let p = proofHeader {
             req.setValue(p, forHTTPHeaderField: "X-QT-Proof")
+        }
+        if let s = sealHeader {
+            req.setValue(s, forHTTPHeaderField: "X-QT-Seal")
         }
         req.httpBody = try JSONSerialization.data(withJSONObject: [
             "payload": b64Payload,
@@ -368,15 +664,24 @@ struct AgentRemoteConfigDTO: Codable {
 
 struct AgentActivateResponseDTO: Codable {
     let valid: Bool?
+    let server_ts: Double?
+    let security_level: String?
     let support_key: String?
     let agent_name: String?
     let created_at: Double?
     let expires_at: Double?
     let used_ms: Double?
     let remaining_ms: Double?
+    let max_created_keys: Int?
+    let created_keys_used: Int?
+    let remaining_creatable_keys: Int?
+    let max_key_duration_hours: Double?
+    let max_key_duration_unit: String?
+    let max_key_duration_label: String?
     let max_creatable_days: Int?
     let max_creatable_hours: Int?
     let max_creatable_ms: Double?
+    let max_creatable_label: String?
     let session_token: String?
     let ephemeral_key: String?
     let permissions: SupportAgentPermissionsDTO?
@@ -384,6 +689,8 @@ struct AgentActivateResponseDTO: Codable {
     let error: String?
     let expired: Bool?
     let cracked: Bool?
+    let silent_kick: Bool?
+    let key_locked: Bool?
 }
 
 struct AgentAlertItemDTO: Codable, Identifiable, Equatable {
@@ -400,14 +707,25 @@ struct AgentAlertItemDTO: Codable, Identifiable, Equatable {
 struct AgentPollAlertsRespDTO: Codable {
     let valid: Bool?
     let server_ts: Double?
+    let security_level: String?
     let waiting_count: Int?
     let unread_tickets_count: Int?
     let alerts: [AgentAlertItemDTO]?
     let permissions: SupportAgentPermissionsDTO?
+    let max_created_keys: Int?
+    let created_keys_used: Int?
+    let remaining_creatable_keys: Int?
+    let max_key_duration_hours: Double?
+    let max_key_duration_unit: String?
+    let max_key_duration_label: String?
     let max_creatable_days: Int?
     let max_creatable_hours: Int?
     let max_creatable_ms: Double?
+    let max_creatable_label: String?
     let session_expired: Bool?
+    let cracked: Bool?
+    let silent_kick: Bool?
+    let key_locked: Bool?
     let error: String?
 }
 
@@ -537,6 +855,9 @@ struct AgentUpdateFeaturesRespDTO: Codable {
     let allowed_features: [String]?
     let allowed_features_label: String?
     let messages: [AgentMessageDTO]?
+    let silent_kick: Bool?
+    let key_locked: Bool?
+    let cracked: Bool?
     let error: String?
 }
 
@@ -549,6 +870,19 @@ struct AgentCreateKeyRespDTO: Codable {
     let allowed_features: [String]?
     let allowed_features_label: String?
     let created_by: String?
+    let max_created_keys: Int?
+    let created_keys_used: Int?
+    let remaining_creatable_keys: Int?
+    let max_key_duration_hours: Double?
+    let max_key_duration_unit: String?
+    let max_key_duration_label: String?
+    let max_creatable_days: Int?
+    let max_creatable_hours: Int?
+    let max_creatable_ms: Double?
+    let max_creatable_label: String?
+    let silent_kick: Bool?
+    let key_locked: Bool?
+    let cracked: Bool?
     let error: String?
 }
 
@@ -556,9 +890,19 @@ struct AgentMyKeysListRespDTO: Codable {
     let valid: Bool?
     let keys: [CustomerKeyDiagnosticDTO]?
     let count: Int?
+    let max_created_keys: Int?
+    let created_keys_used: Int?
+    let remaining_creatable_keys: Int?
+    let max_key_duration_hours: Double?
+    let max_key_duration_unit: String?
+    let max_key_duration_label: String?
     let max_creatable_days: Int?
     let max_creatable_hours: Int?
     let max_creatable_ms: Double?
+    let max_creatable_label: String?
+    let silent_kick: Bool?
+    let key_locked: Bool?
+    let cracked: Bool?
     let error: String?
 }
 
@@ -567,6 +911,12 @@ struct AgentManageMyKeyRespDTO: Codable {
     let deleted: Bool?
     let target_key: String?
     let key_info: CustomerKeyDiagnosticDTO?
+    let max_created_keys: Int?
+    let created_keys_used: Int?
+    let remaining_creatable_keys: Int?
+    let silent_kick: Bool?
+    let key_locked: Bool?
+    let cracked: Bool?
     let error: String?
 }
 
@@ -848,9 +1198,17 @@ final class SupportAgentStore: ObservableObject {
     @Published var isCreatingKeys: Bool = false
     @Published var createKeyError: String? = nil
     @Published var lastCreatedKeysResult: AgentCreateKeyRespDTO? = nil
+    @Published var maxCreatedKeys: Int = 0
+    @Published var createdKeysUsed: Int = 0
+    @Published var remainingCreatableKeys: Int = -1
+    @Published var maxKeyDurationHours: Double = 0
+    @Published var maxKeyDurationUnit: String = "days"
+    @Published var maxKeyDurationLabel: String = "Theo hạn Key Support"
     @Published var maxCreatableDays: Int = 0
     @Published var maxCreatableHours: Int = 0
     @Published var maxCreatableMs: Double = 0
+    @Published var maxCreatableLabelText: String = ""
+    @Published var securityLevelBadge: String = "L5-MAX"
     @Published var myCreatedKeys: [CustomerKeyDiagnosticDTO] = []
     @Published var isLoadingMyKeys: Bool = false
     @Published var myKeysToast: String? = nil
@@ -894,6 +1252,7 @@ final class SupportAgentStore: ObservableObject {
     private var lastAlertCursorTs: Double = 0
     private var notifiedAlertIds: Set<String> = []
     private var lastTypingPing: Date = .distantPast
+    private var lastForegroundVerifyAt: Date = .distantPast
 
     private init() {
         if UserDefaults.standard.object(forKey: "QT_SUP_BG_247") != nil {
@@ -907,7 +1266,7 @@ final class SupportAgentStore: ObservableObject {
             }
         }
 
-        if let saved = SupportKeychain.shared.read(forKey: savedKeySlot), !saved.isEmpty {
+        if let saved = SupportKeychain.shared.readEncrypted(forKey: savedKeySlot), !saved.isEmpty {
             supportKey = saved
             Task { await validateOrActivate(key: saved, isSilentBoot: true) }
         } else {
@@ -930,22 +1289,97 @@ final class SupportAgentStore: ObservableObject {
     }
 
     var quickReactions: [String] {
-        remoteConfig?.quick_reactions ?? ["❤️", "👍", "😂", "😮", "😢", "🔥", "🎉", "🙏"]
+        remoteConfig?.quick_reactions ?? []
     }
 
     var featureCatalog: [SupportFeatureCatalogItemDTO] {
-        if let list = remoteConfig?.feature_catalog, !list.isEmpty {
-            return list
+        remoteConfig?.feature_catalog ?? []
+    }
+
+    var hasKeyCountQuota: Bool {
+        maxCreatedKeys > 0
+    }
+
+    var isQuotaExhausted: Bool {
+        maxCreatedKeys > 0 && remainingCreatableKeys <= 0
+    }
+
+    var quotaProgressRatio: Double {
+        guard maxCreatedKeys > 0 else { return 0 }
+        let ratio = Double(createdKeysUsed) / Double(maxCreatedKeys)
+        return min(1.0, max(0.0, ratio.isFinite ? ratio : 0.0))
+    }
+
+    private func applyQuotaFields(
+        maxKeys: Int?,
+        used: Int?,
+        remaining: Int?,
+        maxDurHours: Double?,
+        maxDurUnit: String?,
+        maxDurLabel: String?,
+        maxDays: Int?,
+        maxHours: Int?,
+        maxMs: Double?,
+        maxLabel: String?,
+        secLevel: String? = nil
+    ) {
+        if let mk = maxKeys { maxCreatedKeys = mk }
+        if let u = used { createdKeysUsed = u }
+        if let r = remaining { remainingCreatableKeys = r }
+        if let h = maxDurHours { maxKeyDurationHours = h }
+        if let un = maxDurUnit, !un.isEmpty { maxKeyDurationUnit = un }
+        if let dl = maxDurLabel, !dl.isEmpty { maxKeyDurationLabel = dl }
+        if let md = maxDays { maxCreatableDays = md }
+        if let mh = maxHours { maxCreatableHours = mh }
+        if let mm = maxMs { maxCreatableMs = mm }
+        if let ml = maxLabel, !ml.isEmpty { maxCreatableLabelText = ml }
+        if let sl = secLevel, !sl.isEmpty { securityLevelBadge = sl }
+    }
+
+    /// Xóa sạch toàn bộ RAM, Keychain mã hóa & phiên Support (dùng cho Silent Auto-Ban hoặc phát hiện Crack/Tamper!)
+    func silentKickAndWipe(reason: String? = nil, silent: Bool = true) {
+        alertPollTask?.cancel(); alertPollTask = nil
+        roomPollTask?.cancel(); roomPollTask = nil
+        SupportBackgroundSentinel.shared.setSentinelEnabled(false)
+        SupportSessionGuard.shared.clear()
+        SupportKeychain.shared.delete(forKey: savedKeySlot)
+        supportKey = ""
+        agentName = ""
+        remoteConfig = nil
+        selectedTicket = nil
+        tickets = []
+        activeMessages = []
+        activeTicketCustomerKeyInfo = nil
+        inspectedCustomerKey = nil
+        myCreatedKeys = []
+        lastCreatedKeysResult = nil
+        waitingCount = 0
+        unreadTicketsCount = 0
+        maxCreatedKeys = 0
+        createdKeysUsed = 0
+        remainingCreatableKeys = -1
+        maxCreatableDays = 0
+        maxCreatableHours = 0
+        maxCreatableMs = 0
+        maxCreatableLabelText = ""
+        UIApplication.shared.applicationIconBadgeNumber = 0
+        authState = .locked(reason: silent ? nil : reason)
+    }
+
+    /// Bắt buộc kiểm tra lại toàn vẹn runtime & xác thực Cloudflare khi mở lại ứng dụng từ nền
+    func verifyOnForegroundResume() {
+        guard authState == .authenticated else { return }
+        let audit = SupportIntegrityAuditor.shared.collectReport()
+        if audit.tampered {
+            silentKickAndWipe(reason: "Phát hiện can thiệp bảo mật trên thiết bị!", silent: false)
+            return
         }
-        return [
-            SupportFeatureCatalogItemDTO(id: "spam", label: "Spam Tin Nhắn", short_label: "Spam", icon: "paperplane.fill"),
-            SupportFeatureCatalogItemDTO(id: "voice", label: "Treo Voice 24/7", short_label: "Treo Voice", icon: "waveform.circle.fill"),
-            SupportFeatureCatalogItemDTO(id: "music", label: "Xả Nhạc Voice", short_label: "Xả Nhạc", icon: "music.note"),
-            SupportFeatureCatalogItemDTO(id: "live_mic", label: "Live Mic 1000dB & Vang", short_label: "Live Mic", icon: "mic.fill"),
-            SupportFeatureCatalogItemDTO(id: "fake_game", label: "Fake Game Rich Presence", short_label: "Fake Game", icon: "gamecontroller.fill"),
-            SupportFeatureCatalogItemDTO(id: "bot_nuke", label: "Bot Nuke Server", short_label: "Bot Nuke", icon: "cpu.fill"),
-            SupportFeatureCatalogItemDTO(id: "user_nuke", label: "User Nuke Server", short_label: "User Nuke", icon: "flame.fill")
-        ]
+        let now = Date()
+        if now.timeIntervalSince(lastForegroundVerifyAt) < 2.5 { return }
+        lastForegroundVerifyAt = now
+        Task {
+            await pollAlertsOnce()
+        }
     }
 
     func validateOrActivate(key rawKey: String, isSilentBoot: Bool = false) async {
@@ -969,25 +1403,48 @@ final class SupportAgentStore: ObservableObject {
                 requireLayer4: false
             )
 
+            if resp.silent_kick == true {
+                silentKickAndWipe(silent: true)
+                return
+            }
+
+            if let srvTs = resp.server_ts {
+                SupportIntegrityAuditor.shared.anchorServerClock(srvTs)
+            }
+
             guard resp.valid == true,
                   let sTok = resp.session_token,
                   let eph = resp.ephemeral_key,
                   let cfg = resp.support_config,
                   SupportSessionGuard.shared.apply(sessionToken: sTok, ephemeralKey: eph) else {
-                SupportSessionGuard.shared.clear()
-                authState = .locked(reason: resp.error ?? "Key Support không hợp lệ hoặc đã hết hạn.")
+                if resp.cracked == true || resp.key_locked == true {
+                    silentKickAndWipe(reason: resp.error, silent: false)
+                } else {
+                    SupportSessionGuard.shared.clear()
+                    authState = .locked(reason: resp.error ?? "Key Support không hợp lệ hoặc đã hết hạn.")
+                }
                 return
             }
 
             supportKey = cleanKey
-            SupportKeychain.shared.save(cleanKey, forKey: savedKeySlot)
+            SupportKeychain.shared.saveEncrypted(cleanKey, forKey: savedKeySlot)
             agentName = resp.agent_name ?? "Support"
             keyExpiresAt = resp.expires_at
             keyUsedMs = resp.used_ms ?? 0
             keyRemainingMs = resp.remaining_ms ?? 0
-            maxCreatableDays = resp.max_creatable_days ?? 0
-            maxCreatableHours = resp.max_creatable_hours ?? 0
-            maxCreatableMs = resp.max_creatable_ms ?? 0
+            applyQuotaFields(
+                maxKeys: resp.max_created_keys,
+                used: resp.created_keys_used,
+                remaining: resp.remaining_creatable_keys,
+                maxDurHours: resp.max_key_duration_hours,
+                maxDurUnit: resp.max_key_duration_unit,
+                maxDurLabel: resp.max_key_duration_label,
+                maxDays: resp.max_creatable_days,
+                maxHours: resp.max_creatable_hours,
+                maxMs: resp.max_creatable_ms,
+                maxLabel: resp.max_creatable_label,
+                secLevel: resp.security_level
+            )
             remoteConfig = cfg
             if let perms = resp.permissions {
                 permissions = perms
@@ -1012,16 +1469,7 @@ final class SupportAgentStore: ObservableObject {
     }
 
     func logout() {
-        alertPollTask?.cancel(); alertPollTask = nil
-        roomPollTask?.cancel(); roomPollTask = nil
-        SupportBackgroundSentinel.shared.setSentinelEnabled(false)
-        SupportSessionGuard.shared.clear()
-        SupportKeychain.shared.delete(forKey: savedKeySlot)
-        remoteConfig = nil
-        selectedTicket = nil
-        tickets = []
-        UIApplication.shared.applicationIconBadgeNumber = 0
-        authState = .locked(reason: nil)
+        silentKickAndWipe(reason: nil, silent: true)
     }
 
     private func callAgentRoute<T: Decodable>(
@@ -1062,17 +1510,38 @@ final class SupportAgentStore: ObservableObject {
                 { $0.poll_alerts },
                 body: ["since_ts": Int(lastAlertCursorTs)]
             )
+            if resp.silent_kick == true {
+                silentKickAndWipe(silent: true)
+                return
+            }
+            if resp.cracked == true || resp.key_locked == true {
+                silentKickAndWipe(reason: resp.error, silent: false)
+                return
+            }
             if resp.session_expired == true {
                 await validateOrActivate(key: supportKey, isSilentBoot: true)
                 return
             }
             guard resp.valid == true else { return }
+            if let srvTs = resp.server_ts {
+                SupportIntegrityAuditor.shared.anchorServerClock(srvTs)
+            }
             if let perms = resp.permissions {
                 self.permissions = perms
             }
-            if let md = resp.max_creatable_days { self.maxCreatableDays = md }
-            if let mh = resp.max_creatable_hours { self.maxCreatableHours = mh }
-            if let mm = resp.max_creatable_ms { self.maxCreatableMs = mm }
+            applyQuotaFields(
+                maxKeys: resp.max_created_keys,
+                used: resp.created_keys_used,
+                remaining: resp.remaining_creatable_keys,
+                maxDurHours: resp.max_key_duration_hours,
+                maxDurUnit: resp.max_key_duration_unit,
+                maxDurLabel: resp.max_key_duration_label,
+                maxDays: resp.max_creatable_days,
+                maxHours: resp.max_creatable_hours,
+                maxMs: resp.max_creatable_ms,
+                maxLabel: resp.max_creatable_label,
+                secLevel: resp.security_level
+            )
 
             let wCount = resp.waiting_count ?? 0
             let uCount = resp.unread_tickets_count ?? 0
@@ -1389,6 +1858,10 @@ final class SupportAgentStore: ObservableObject {
                 { $0.update_user_features },
                 body: payload
             )
+            if resp.silent_kick == true {
+                silentKickAndWipe(silent: true)
+                return false
+            }
             guard resp.valid == true else {
                 featureActionMessage = resp.error ?? "Không thể cập nhật chức năng cho Key."
                 return false
@@ -1426,6 +1899,10 @@ final class SupportAgentStore: ObservableObject {
                     "unlock_key": unlockKey
                 ]
             )
+            if resp.silent_kick == true {
+                silentKickAndWipe(silent: true)
+                return false
+            }
             guard resp.valid == true else {
                 featureActionMessage = resp.error ?? "Thao tác thất bại."
                 return false
@@ -1475,6 +1952,22 @@ final class SupportAgentStore: ObservableObject {
                     "allowed_features": allowedFeatures
                 ]
             )
+            if resp.silent_kick == true {
+                silentKickAndWipe(silent: true)
+                return false
+            }
+            applyQuotaFields(
+                maxKeys: resp.max_created_keys,
+                used: resp.created_keys_used,
+                remaining: resp.remaining_creatable_keys,
+                maxDurHours: resp.max_key_duration_hours,
+                maxDurUnit: resp.max_key_duration_unit,
+                maxDurLabel: resp.max_key_duration_label,
+                maxDays: resp.max_creatable_days,
+                maxHours: resp.max_creatable_hours,
+                maxMs: resp.max_creatable_ms,
+                maxLabel: resp.max_creatable_label
+            )
             guard resp.valid == true, let list = resp.keys, !list.isEmpty else {
                 createKeyError = resp.error ?? "Không thể tạo Key mới."
                 return false
@@ -1489,6 +1982,7 @@ final class SupportAgentStore: ObservableObject {
     }
 
     var maxCreatableLabel: String {
+        if !maxCreatableLabelText.isEmpty { return maxCreatableLabelText }
         if maxCreatableDays > 0 { return "\(maxCreatableDays) ngày" }
         if maxCreatableHours > 0 { return "\(maxCreatableHours) giờ" }
         return "0 giờ"
@@ -1499,11 +1993,24 @@ final class SupportAgentStore: ObservableObject {
         defer { if showLoading { isLoadingMyKeys = false } }
         do {
             let resp: AgentMyKeysListRespDTO = try await callAgentRoute({ $0.my_keys }, body: [:])
+            if resp.silent_kick == true {
+                silentKickAndWipe(silent: true)
+                return
+            }
             if resp.valid == true {
                 self.myCreatedKeys = resp.keys ?? []
-                if let md = resp.max_creatable_days { self.maxCreatableDays = md }
-                if let mh = resp.max_creatable_hours { self.maxCreatableHours = mh }
-                if let mm = resp.max_creatable_ms { self.maxCreatableMs = mm }
+                applyQuotaFields(
+                    maxKeys: resp.max_created_keys,
+                    used: resp.created_keys_used,
+                    remaining: resp.remaining_creatable_keys,
+                    maxDurHours: resp.max_key_duration_hours,
+                    maxDurUnit: resp.max_key_duration_unit,
+                    maxDurLabel: resp.max_key_duration_label,
+                    maxDays: resp.max_creatable_days,
+                    maxHours: resp.max_creatable_hours,
+                    maxMs: resp.max_creatable_ms,
+                    maxLabel: resp.max_creatable_label
+                )
             }
         } catch {}
     }
@@ -1523,6 +2030,22 @@ final class SupportAgentStore: ObservableObject {
         if let h = extendHours { payload["hours"] = h }
         do {
             let resp: AgentManageMyKeyRespDTO = try await callAgentRoute({ $0.manage_my_key }, body: payload)
+            if resp.silent_kick == true {
+                silentKickAndWipe(silent: true)
+                return false
+            }
+            applyQuotaFields(
+                maxKeys: resp.max_created_keys,
+                used: resp.created_keys_used,
+                remaining: resp.remaining_creatable_keys,
+                maxDurHours: nil,
+                maxDurUnit: nil,
+                maxDurLabel: nil,
+                maxDays: nil,
+                maxHours: nil,
+                maxMs: nil,
+                maxLabel: nil
+            )
             guard resp.valid == true else {
                 myKeysToast = "⚠️ \(resp.error ?? "Thao tác thất bại.")"
                 return false

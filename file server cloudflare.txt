@@ -305,6 +305,55 @@ function normalizeSupportPermissions(raw) {
   };
 }
 
+function normalizeSupportKeyLimits(raw) {
+  const obj = (raw && typeof raw === "object") ? raw : {};
+  const maxCreated = Math.max(0, Math.min(100000, parseInt(obj.max_created_keys, 10) || 0));
+  const unitRaw = String(obj.max_key_duration_unit || "").trim().toLowerCase();
+  let rawHours = parseFloat(obj.max_key_duration_hours);
+  if (isNaN(rawHours) || rawHours < 0) rawHours = 0;
+  if (rawHours <= 0 && obj.max_key_duration_value !== undefined) {
+    const val = parseFloat(obj.max_key_duration_value);
+    if (!isNaN(val) && val > 0) {
+      rawHours = (unitRaw === "days" || unitRaw === "day") ? (val * 24) : val;
+    }
+  }
+  const clampedHours = Math.min(87600, Math.round(rawHours * 100) / 100);
+  const unit = (unitRaw === "days" || unitRaw === "day")
+    ? "days"
+    : ((unitRaw === "hours" || unitRaw === "hour")
+      ? "hours"
+      : (clampedHours >= 24 && clampedHours % 24 === 0 ? "days" : "hours"));
+  return {
+    max_created_keys: maxCreated,           // 0 = không giới hạn số lượng key được tạo
+    max_key_duration_hours: clampedHours,   // 0 = giới hạn theo hạn còn lại của Key Support
+    max_key_duration_unit: unit,            // "hours" | "days"
+  };
+}
+
+function formatDurationCapVi(ms, preferredUnit = "") {
+  const safeMs = Math.max(0, Number(ms || 0));
+  if (safeMs <= 0) return "0 giờ";
+  const totalHours = safeMs / (3600 * 1000);
+  if (preferredUnit === "hours") {
+    const h = Math.floor(totalHours);
+    const remMin = Math.round((totalHours - h) * 60);
+    if (h <= 0) return `${Math.max(1, remMin)} phút`;
+    return remMin > 0 ? `${h} giờ ${remMin} phút` : `${h} giờ`;
+  }
+  if (totalHours >= 24 && Math.abs(totalHours - Math.round(totalHours / 24) * 24) < 0.01) {
+    return `${Math.round(totalHours / 24)} ngày`;
+  }
+  if (totalHours >= 24) {
+    const d = Math.floor(totalHours / 24);
+    const h = Math.floor(totalHours - d * 24);
+    return h > 0 ? `${d} ngày ${h} giờ` : `${d} ngày`;
+  }
+  const h = Math.floor(totalHours);
+  const remMin = Math.round((totalHours - h) * 60);
+  if (h <= 0) return `${Math.max(1, remMin)} phút`;
+  return remMin > 0 ? `${h} giờ ${remMin} phút` : `${h} giờ`;
+}
+
 const VALID_FEATURES = new Set(["tokens", "spam", "voice", "music", "live_mic", "fake_game", "bot_nuke", "user_nuke", "support"]);
 
 function applyLivePatchToFunctionalConfig(baseCfg, otaCfg) {
@@ -1094,13 +1143,25 @@ const DEFAULT_SEC_SETTINGS = {
   tamper_token_message: "Token Die — Phiên bản ứng dụng hoặc License không hợp lệ!",
   auto_lock_on_feature_abuse: true,
   max_feature_violation_strikes: 5,
+  // Bảo mật tối đa riêng cho App Đội Support (QTSupport.ipa)
+  enforce_support_source_sig: false,
+  allowed_support_source_sigs: [],
+  enforce_support_code_seal: false,
+  allowed_support_code_seals: [],
+  enforce_support_binary_hash: false,
+  allowed_support_hashes: [],
+  enforce_support_anti_proxy: false,
+  auto_lock_support_on_abuse: true,
+  max_support_violation_strikes: 5,
 };
 
 const MEM_KEY_AUTH_FLOOD = new Map(); // licenseKey -> { count, windowStart }
+const MEM_SUP_LOGIN_RL = new Map();   // ip -> { count, windowStart }
 
 let MEM_SEC_SETTINGS = null;
 let MEM_SEC_SETTINGS_EXP = 0;
 let MEM_OBSERVED_LIST = null;
+let MEM_SUP_OBSERVED_LIST = null;
 let MEM_ALERTS_LIST = null;
 let MEM_TOKEN_STATUS_LIST = null;
 const MEM_ALERT_THROTTLE = new Map();
@@ -1218,6 +1279,138 @@ async function recordObservedBuild(env, integrity) {
   });
   if (list.length > 12) list.length = 12;
   await sysPutRaw(env, "SEC:OBSERVED", JSON.stringify(list), { bestEffort: true });
+}
+
+async function getObservedSupportBuilds(env) {
+  if (Array.isArray(MEM_SUP_OBSERVED_LIST)) return MEM_SUP_OBSERVED_LIST;
+  const raw = await sysGetRaw(env, "SEC:SUP_OBSERVED");
+  try { MEM_SUP_OBSERVED_LIST = raw ? JSON.parse(raw) : []; } catch { MEM_SUP_OBSERVED_LIST = []; }
+  if (!Array.isArray(MEM_SUP_OBSERVED_LIST)) MEM_SUP_OBSERVED_LIST = [];
+  return MEM_SUP_OBSERVED_LIST;
+}
+
+async function recordObservedSupportBuild(env, integrity) {
+  if (!integrity || (!integrity.text_hash && !integrity.source_sig && !integrity.code_seal)) return;
+  const list = await getObservedSupportBuilds(env);
+  const textHash = String(integrity.text_hash || "");
+  const sourceSig = String(integrity.source_sig || "");
+  const codeSeal = String(integrity.code_seal || "");
+  const bundleId = String(integrity.bundle_id || "");
+  const idx = list.findIndex(x => x.text_hash === textHash && x.source_sig === sourceSig && (x.code_seal || "") === codeSeal);
+  if (idx >= 0) {
+    list[idx].last_seen = nowMs();
+    list[idx].count = (list[idx].count || 1) + 1;
+    return;
+  }
+  list.unshift({
+    text_hash: textHash,
+    source_sig: sourceSig,
+    code_seal: codeSeal,
+    bundle_id: bundleId,
+    last_seen: nowMs(),
+    count: 1,
+  });
+  if (list.length > 12) list.length = 12;
+  await sysPutRaw(env, "SEC:SUP_OBSERVED", JSON.stringify(list), { bestEffort: true });
+}
+
+function checkSupportLoginRateLimit(ip) {
+  const now = nowMs();
+  const rec = MEM_SUP_LOGIN_RL.get(ip);
+  if (!rec) return { blocked: false, count: 0 };
+  if (now - rec.windowStart > 10 * 60 * 1000) {
+    MEM_SUP_LOGIN_RL.delete(ip);
+    return { blocked: false, count: 0 };
+  }
+  return { blocked: rec.count >= 15, count: rec.count };
+}
+
+function recordSupportLoginFailure(ip) {
+  const now = nowMs();
+  if (MEM_SUP_LOGIN_RL.size > 2000) MEM_SUP_LOGIN_RL.clear();
+  const rec = MEM_SUP_LOGIN_RL.get(ip);
+  if (!rec || now - rec.windowStart > 10 * 60 * 1000) {
+    MEM_SUP_LOGIN_RL.set(ip, { count: 1, windowStart: now });
+  } else {
+    rec.count += 1;
+  }
+}
+
+async function verifySupportAppIntegrity(req, env, body) {
+  const integrity = body && typeof body.integrity === "object" ? body.integrity : null;
+  const key = String(body.support_key || body.license_key || "").trim().toUpperCase();
+  const mid = String(body.machine_id || "").trim();
+
+  if (!integrity) {
+    await logSecurityAlert(env, req, "[QTSupport] Thiếu trường integrity (client giả mạo / bản cũ)", { key, mid });
+    return { ok: false, cracked: true, error: "Thiếu dữ liệu bảo mật ứng dụng Support." };
+  }
+
+  await recordObservedSupportBuild(env, integrity);
+
+  const BENIGN_SIDELOAD_LIBS = [
+    "substrate", "mobilesubstrate", "substitute", "ellekit", "libhooker",
+    "tweakinject", "cynject", "alderis", "sideload", "livecontainer", "altstore"
+  ];
+  if (integrity.tampered === true) {
+    const rawReasons = Array.isArray(integrity.reasons) ? integrity.reasons : ["tamper"];
+    const realReasons = rawReasons.filter(r => {
+      const lower = String(r).toLowerCase();
+      if (lower.startsWith("injected_dylib:")) {
+        const libs = lower.replace("injected_dylib:", "").split(",").map(x => x.trim()).filter(Boolean);
+        const dangerous = libs.filter(lib => !BENIGN_SIDELOAD_LIBS.some(ok => lib.includes(ok)));
+        return dangerous.length > 0;
+      }
+      return true;
+    });
+    if (realReasons.length > 0) {
+      const reasonStr = realReasons.join(", ");
+      await logSecurityAlert(env, req, `[QTSupport] Phát hiện công cụ bẻ khóa/can thiệp: ${reasonStr}`, { key, mid, text_hash: integrity.text_hash });
+      return { ok: false, cracked: true, error: "Phát hiện công cụ can thiệp trái phép trên App Support!" };
+    }
+  }
+
+  const settings = await getSecSettings(env);
+  let sourceVerified = false;
+  if (settings.enforce_support_source_sig && Array.isArray(settings.allowed_support_source_sigs) && settings.allowed_support_source_sigs.length > 0) {
+    const s = String(integrity.source_sig || "").toLowerCase();
+    const allowed = settings.allowed_support_source_sigs.map(x => String(x).toLowerCase());
+    if (!s || !allowed.includes(s)) {
+      await logSecurityAlert(env, req, "[QTSupport] Sai chữ ký mã nguồn (Source Signature bị chỉnh sửa)", { key, mid, source_sig: s });
+      return { ok: false, cracked: true, error: "Mã nguồn App Support đã bị thay đổi trái phép!" };
+    }
+    sourceVerified = true;
+  }
+
+  if (settings.enforce_support_code_seal && Array.isArray(settings.allowed_support_code_seals) && settings.allowed_support_code_seals.length > 0) {
+    const cs = String(integrity.code_seal || "").toLowerCase();
+    const allowedSeals = settings.allowed_support_code_seals.map(x => String(x).toLowerCase());
+    if (!cs || !allowedSeals.includes(cs)) {
+      await logSecurityAlert(env, req, "[QTSupport] Sai chữ ký Lớp 5 Code Seal (Module Support bị sửa đổi)", { key, mid, code_seal: cs });
+      return { ok: false, cracked: true, error: "Phát hiện sửa đổi mã nguồn App Support (Lớp 5 Code Seal)!" };
+    }
+    sourceVerified = true;
+  }
+
+  if (settings.enforce_support_binary_hash && !sourceVerified && Array.isArray(settings.allowed_support_hashes) && settings.allowed_support_hashes.length > 0) {
+    const h = String(integrity.text_hash || "").toLowerCase();
+    const allowed = settings.allowed_support_hashes.map(x => String(x).toLowerCase());
+    if (!h || !allowed.includes(h)) {
+      await logSecurityAlert(env, req, "[QTSupport] Sai mã băm __TEXT Binary", { key, mid, text_hash: h });
+      return { ok: false, cracked: true, error: "File thực thi App Support không hợp lệ hoặc đã bị chỉnh sửa!" };
+    }
+  }
+
+  if (settings.enforce_support_anti_proxy && integrity.proxy_active === true) {
+    const proxyDetail = String(integrity.proxy_detail || "");
+    const isLocalVpnTunnel = proxyDetail.startsWith("127.0.0.1:") || proxyDetail.startsWith("localhost:") || proxyDetail.startsWith("::1:");
+    if (!isLocalVpnTunnel) {
+      await logSecurityAlert(env, req, `[QTSupport] Phát hiện Proxy MITM bắt gói tin (${proxyDetail || "HTTP Proxy"})`, { key, mid });
+      return { ok: false, cracked: false, error: "Vui lòng tắt HTTP Proxy bắt gói tin trên Wi-Fi trước khi dùng App Support!" };
+    }
+  }
+
+  return { ok: true };
 }
 
 async function getSecurityAlerts(env) {
@@ -2105,13 +2298,70 @@ function renderAdminDashboardPage(csrfToken) {
       <label style="margin-top:8px;">SỐ LẦN CỐ VƯỢT QUYỀN TÍNH NĂNG TỐI ĐA TRƯỚC KHI KHÓA KEY (Mặc định: 5)</label>
       <input type="number" id="secMaxStrikes" value="5" min="2" max="50" style="max-width:180px;">
 
+      <div style="margin-top:18px;padding-top:14px;border-top:1px solid var(--border);">
+        <h3 style="font-size:14px;font-weight:800;color:#38bdf8;margin-bottom:8px;">🎧 Khiên Bảo Mật Tối Đa Riêng Cho App Đội Support (QTSupport.ipa)</h3>
+        <p style="font-size:11.5px;color:var(--muted);margin-bottom:10px;">Niêm phong riêng chữ ký Mã Nguồn, Lớp 5 Multi-Module Code Seal, chống MITM Proxy và tự động khóa im lặng Key Support nếu có dấu hiệu crack / vượt hạn mức tạo Key.</p>
+
+        <div class="toggle-row">
+          <div>
+            <div style="font-size:13px;font-weight:700;color:#34d399;">✅ QTSupport: Bật kiểm tra Source Signature chính chủ</div>
+            <div style="font-size:11px;color:var(--muted);">Tương thích 100% mọi chứng chỉ ký IPA (ESign / Feather / Sideloadly).</div>
+          </div>
+          <input type="checkbox" id="secSupEnforceSrc">
+        </div>
+        <label>DANH SÁCH SOURCE SIGNATURE QTSUPPORT ĐƯỢC PHÉP (Mỗi dòng 1 mã)</label>
+        <textarea id="secSupAllowedSigs" rows="2" class="mono" placeholder="Bấm Ghim ở bảng Build QTSupport bên dưới..."></textarea>
+
+        <div class="toggle-row" style="margin-top:10px;">
+          <div>
+            <div style="font-size:13px;font-weight:700;color:#38bdf8;">🔒 QTSupport Lớp 5: Bật Niêm Phong Đa Module (Code Seal + X-QT-Seal)</div>
+            <div style="font-size:11px;color:var(--muted);">Bắt buộc mọi yêu cầu từ App Support phải gửi kèm chữ ký X-QT-Seal gắn chặt với cả 2 module Core + Views.</div>
+          </div>
+          <input type="checkbox" id="secSupEnforceSeal">
+        </div>
+        <label>DANH SÁCH CODE SEAL LỚP 5 QTSUPPORT ĐƯỢC PHÉP (Mỗi dòng 1 mã)</label>
+        <textarea id="secSupAllowedSeals" rows="2" class="mono" placeholder="Bấm Ghim ở bảng Build QTSupport bên dưới..."></textarea>
+
+        <div class="toggle-row" style="margin-top:10px;">
+          <div>
+            <div style="font-size:13px;font-weight:700;">QTSupport: Kiểm tra mã băm __TEXT Binary (Tự động nhường nếu Source/Code Seal đã khớp)</div>
+          </div>
+          <input type="checkbox" id="secSupEnforceBin">
+        </div>
+        <label>DANH SÁCH __TEXT HASH QTSUPPORT (Tùy chọn)</label>
+        <textarea id="secSupAllowedHashes" rows="2" class="mono" placeholder="Tùy chọn..."></textarea>
+
+        <div class="toggle-row" style="margin-top:10px;">
+          <div>
+            <div style="font-size:13px;font-weight:700;">🛡️ QTSupport: Chặn HTTP Proxy MITM (Reqable / Charles / Proxyman / HTTP Catcher)</div>
+          </div>
+          <input type="checkbox" id="secSupEnforceProxy">
+        </div>
+
+        <div class="toggle-row" style="margin-top:10px;">
+          <div>
+            <div style="font-size:13px;font-weight:700;color:#f87171;">🔒 Tự Động Khóa Im Lặng Key Support Khi Cố Vượt Quyền / Spam Vượt Hạn Mức / Giả Mạo Seal</div>
+            <div style="font-size:11px;color:var(--muted);">Vượt số lần vi phạm bên dưới sẽ tự động khóa Key Support, xóa RAM/Keychain và kick im lặng khỏi App Support.</div>
+          </div>
+          <input type="checkbox" id="secSupAutoLock" checked>
+        </div>
+        <label style="margin-top:6px;">SỐ LẦN VI PHẠM TỐI ĐA CỦA KEY SUPPORT TRƯỚC KHI AUTO-BAN (Mặc định: 5)</label>
+        <input type="number" id="secSupMaxStrikes" value="5" min="2" max="50" style="max-width:180px;">
+      </div>
+
       <button class="btn btn-primary" style="margin-top:14px;" onclick="saveSecSettings()">💾 Lưu Cấu Hình Chống Crack</button>
     </div>
 
     <div class="card">
-      <h2>📱 Mã Băm Build Ghi Nhận Từ App Thực Tế</h2>
+      <h2>📱 Mã Băm Build Ghi Nhận Từ App Chính (Discord.ipa)</h2>
       <p class="desc">Mở app sau khi cài bản build mới nhất, mã băm sẽ tự xuất hiện tại đây để bạn ghim chỉ bằng 1 chạm.</p>
       <div id="observedBox"><p style="color:var(--muted);font-size:13px;">Chưa có dữ liệu.</p></div>
+    </div>
+
+    <div class="card">
+      <h2>🎧 Mã Băm Build Ghi Nhận Từ App Đội Support (QTSupport.ipa)</h2>
+      <p class="desc">Mở App QTSupport sau khi build, chữ ký Source Signature + Lớp 5 Code Seal + __TEXT của QTSupport sẽ tự xuất hiện tại đây để bạn ghim chỉ bằng 1 chạm.</p>
+      <div id="observedSupportBox"><p style="color:var(--muted);font-size:13px;">Chưa có dữ liệu từ App Support.</p></div>
     </div>
 
     <div class="card">
@@ -2179,6 +2429,47 @@ function renderAdminDashboardPage(csrfToken) {
           <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" id="supPermCreate" style="width:auto;"> ⚡ Tạo Key Khách Mới (Full / Lẻ)</label>
           <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" id="supPermManage" style="width:auto;"> 🛠️ Mở Khóa Key Bị Khóa / Reset HWID</label>
         </div>
+      </div>
+
+      <div style="padding:12px;border-radius:12px;background:rgba(14,165,233,0.08);border:1px solid rgba(56,189,248,0.32);margin-bottom:12px;">
+        <label style="margin-bottom:8px;color:#38bdf8;">📦 GIỚI HẠN TẠO KEY KHÁCH CHO KEY SUPPORT NÀY (CHẶN LẠM DỤNG 100% TRÊN SERVER):</label>
+        <div class="grid-3" style="gap:10px;margin-bottom:8px;">
+          <div>
+            <label>Số Key Tối Đa Được Tạo (0 = Không giới hạn)</label>
+            <input type="number" id="supMaxCreatedKeys" value="0" min="0" max="100000" placeholder="0 = Không giới hạn">
+          </div>
+          <div>
+            <label>Thời Hạn Tối Đa Mỗi Key (0 = Theo hạn Support)</label>
+            <input type="number" id="supMaxKeyDurVal" value="0" min="0" max="87600" placeholder="0 = Theo hạn Key Support">
+          </div>
+          <div>
+            <label>Đơn Vị Giới Hạn Thời Hạn Mỗi Key</label>
+            <select id="supMaxKeyDurUnit" style="width:100%;padding:10px 12px;border-radius:10px;border:1px solid var(--border);background:rgba(2,6,23,0.65);color:#e2e8f0;font-size:13px;">
+              <option value="hours">⏱️ Giờ (Hours)</option>
+              <option value="days" selected>📅 Ngày (Days)</option>
+            </select>
+          </div>
+        </div>
+        <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px;">
+          <span style="font-size:11px;color:var(--muted);align-self:center;margin-right:4px;">Số lượng nhanh:</span>
+          <button type="button" class="chip" onclick="setSupKeyQuota(0)">∞ Không GH</button>
+          <button type="button" class="chip" onclick="setSupKeyQuota(5)">5 Key</button>
+          <button type="button" class="chip" onclick="setSupKeyQuota(10)">10 Key</button>
+          <button type="button" class="chip" onclick="setSupKeyQuota(30)">30 Key</button>
+          <button type="button" class="chip" onclick="setSupKeyQuota(100)">100 Key</button>
+        </div>
+        <div style="display:flex;flex-wrap:wrap;gap:6px;">
+          <span style="font-size:11px;color:var(--muted);align-self:center;margin-right:4px;">Trần hạn/Key:</span>
+          <button type="button" class="chip" onclick="setSupKeyDurCap(0,'days')">Theo hạn Support</button>
+          <button type="button" class="chip" onclick="setSupKeyDurCap(3,'hours')">≤ 3 Giờ</button>
+          <button type="button" class="chip" onclick="setSupKeyDurCap(6,'hours')">≤ 6 Giờ</button>
+          <button type="button" class="chip" onclick="setSupKeyDurCap(12,'hours')">≤ 12 Giờ</button>
+          <button type="button" class="chip" onclick="setSupKeyDurCap(1,'days')">≤ 1 Ngày</button>
+          <button type="button" class="chip" onclick="setSupKeyDurCap(3,'days')">≤ 3 Ngày</button>
+          <button type="button" class="chip" onclick="setSupKeyDurCap(7,'days')">≤ 7 Ngày</button>
+          <button type="button" class="chip" onclick="setSupKeyDurCap(30,'days')">≤ 30 Ngày</button>
+        </div>
+        <div style="font-size:11px;color:var(--muted);margin-top:8px;">⚠️ Chống xóa Key để reset lượt: Server đếm tổng lũy kế vĩnh viễn (Support tự xóa Key khách sẽ KHÔNG được cộng lại lượt tạo; chỉ Admin mới reset được trong nút Sửa Quyền &amp; Giới Hạn).</div>
       </div>
 
       <div class="toggle-row">
@@ -2500,6 +2791,44 @@ function renderAdminDashboardPage(csrfToken) {
   </div>
 </div>
 
+<div id="supPermModal" class="qr-modal-backdrop" onclick="if(event.target===this)closeSupPermModal()">
+  <div class="qr-modal-box" style="max-width:480px;text-align:left;">
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
+      <div style="font-size:15px;font-weight:800;color:#e2e8f0;">⚙️ Sửa Quyền &amp; Giới Hạn Key Support</div>
+      <button class="btn-sm btn-slate" onclick="closeSupPermModal()">✕ Đóng</button>
+    </div>
+    <div id="supPermModalKey" class="mono" style="font-size:13px;font-weight:800;color:#38bdf8;margin-bottom:10px;"></div>
+    <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:12px;">
+      <label style="display:flex;align-items:center;gap:8px;text-transform:none;font-size:13px;color:var(--text);cursor:pointer;"><input type="checkbox" id="editSupUnlock" style="width:auto;"> 🔓 Mở Khóa Chức Năng Cho Key Khách</label>
+      <label style="display:flex;align-items:center;gap:8px;text-transform:none;font-size:13px;color:var(--text);cursor:pointer;"><input type="checkbox" id="editSupCreate" style="width:auto;"> ⚡ Tạo Key Khách Mới Trong App Support</label>
+      <label style="display:flex;align-items:center;gap:8px;text-transform:none;font-size:13px;color:var(--text);cursor:pointer;"><input type="checkbox" id="editSupManage" style="width:auto;"> 🛠️ Mở Khóa Key Bị Khóa / Reset HWID</label>
+    </div>
+    <div style="padding:10px;border-radius:10px;background:rgba(14,165,233,0.08);border:1px solid rgba(56,189,248,0.28);margin-bottom:12px;">
+      <div id="editSupUsedInfo" style="font-size:12px;color:#fbbf24;font-weight:700;margin-bottom:8px;"></div>
+      <label>SỐ KEY KHÁCH TỐI ĐA ĐƯỢC TẠO (0 = Không giới hạn)</label>
+      <input type="number" id="editSupMaxKeys" value="0" min="0" max="100000" style="margin-bottom:8px;">
+      <div class="grid-2" style="gap:8px;">
+        <div>
+          <label>THỜI HẠN TỐI ĐA MỖI KEY (0 = Theo hạn Support)</label>
+          <input type="number" id="editSupMaxDurVal" value="0" min="0" max="87600">
+        </div>
+        <div>
+          <label>ĐƠN VỊ</label>
+          <select id="editSupMaxDurUnit" style="width:100%;padding:10px 12px;border-radius:10px;border:1px solid var(--border);background:rgba(2,6,23,0.65);color:#e2e8f0;font-size:13px;">
+            <option value="hours">⏱️ Giờ (Hours)</option>
+            <option value="days">📅 Ngày (Days)</option>
+          </select>
+        </div>
+      </div>
+    </div>
+    <div style="display:flex;flex-direction:column;gap:6px;margin-bottom:14px;">
+      <label style="display:flex;align-items:center;gap:8px;text-transform:none;font-size:12.5px;color:#fbbf24;cursor:pointer;"><input type="checkbox" id="editSupResetCount" style="width:auto;"> 🔄 Reset bộ đếm số Key đã tạo về 0</label>
+      <label style="display:flex;align-items:center;gap:8px;text-transform:none;font-size:12.5px;color:#34d399;cursor:pointer;"><input type="checkbox" id="editSupResetStrikes" style="width:auto;"> 🛡️ Xóa điểm vi phạm (Strikes) &amp; gỡ tự động khóa</label>
+    </div>
+    <button class="btn btn-primary" onclick="saveSupPermModal()">💾 Lưu Quyền &amp; Hạn Mức Support</button>
+  </div>
+</div>
+
 <div id="toast" class="toast"></div>
 
 <script>
@@ -2507,7 +2836,9 @@ function renderAdminDashboardPage(csrfToken) {
   let lastGenerated = [];
   let lastGeneratedSub = '';
   let allKeys = [];
+  let allSupportKeys = [];
   let allTokenLogs = [];
+  let currentSupPermKey = '';
   let currentQrKey = '';
   let currentQrDataUrl = '';
 
@@ -2944,6 +3275,17 @@ function renderAdminDashboardPage(csrfToken) {
     if (el) el.classList.add('active');
   }
 
+  function setSupKeyQuota(val) {
+    document.getElementById('supMaxCreatedKeys').value = val;
+    if (val > 0) document.getElementById('supPermCreate').checked = true;
+  }
+
+  function setSupKeyDurCap(val, unit) {
+    document.getElementById('supMaxKeyDurVal').value = val;
+    document.getElementById('supMaxKeyDurUnit').value = unit || 'days';
+    if (val > 0) document.getElementById('supPermCreate').checked = true;
+  }
+
   async function generateSupportKeys() {
     const agent_name = document.getElementById('supAgentName').value.trim() || 'Nhân Viên Support';
     const days = parseInt(document.getElementById('supDays').value) || 0;
@@ -2956,6 +3298,12 @@ function renderAdminDashboardPage(csrfToken) {
     const can_unlock_features = document.getElementById('supPermUnlock').checked;
     const can_create_keys = document.getElementById('supPermCreate').checked;
     const can_manage_keys = document.getElementById('supPermManage').checked;
+    const max_created_keys = Math.max(0, parseInt(document.getElementById('supMaxCreatedKeys').value, 10) || 0);
+    const max_key_duration_value = Math.max(0, parseFloat(document.getElementById('supMaxKeyDurVal').value) || 0);
+    const max_key_duration_unit = document.getElementById('supMaxKeyDurUnit').value === 'hours' ? 'hours' : 'days';
+    const max_key_duration_hours = max_key_duration_value > 0
+      ? (max_key_duration_unit === 'days' ? max_key_duration_value * 24 : max_key_duration_value)
+      : 0;
 
     if (days === 0 && hours === 0) {
       toast('Thời hạn Key Support phải lớn hơn 0!', true);
@@ -2968,7 +3316,8 @@ function renderAdminDashboardPage(csrfToken) {
     try {
       const d = await api('/admin/support/generate', {
         agent_name, days, hours, minutes: 0, quantity, max_devices, prefix, push_url, start_on_activate,
-        can_unlock_features, can_create_keys, can_manage_keys
+        can_unlock_features, can_create_keys, can_manage_keys,
+        max_created_keys, max_key_duration_hours, max_key_duration_value, max_key_duration_unit
       });
       if (!d.valid || !Array.isArray(d.keys)) throw new Error(d.error || 'Lỗi tạo Key Support');
       const sub = 'KEY ĐỘI SUPPORT • ' + agent_name + ' (' + d.duration_label + ')';
@@ -3078,6 +3427,7 @@ function renderAdminDashboardPage(csrfToken) {
     try {
       const d = await api('/admin/support/list', {});
       const keys = d.keys || [];
+      allSupportKeys = keys;
       const tickets = d.tickets || [];
       const st = d.settings || {};
       const ai = d.ai_settings || {};
@@ -3110,6 +3460,12 @@ function renderAdminDashboardPage(csrfToken) {
           const devs = Array.isArray(it.machine_ids) ? it.machine_ids.length : 0;
           const subLabel = 'KEY SUPPORT • ' + (it.agent_name || 'Support');
           const p = it.permissions || { can_unlock_features: true, can_create_keys: false, can_manage_keys: false };
+          const q = it.quota || {};
+          const maxK = Number(q.max_created_keys || (it.key_limits && it.key_limits.max_created_keys) || 0);
+          const usedK = Number(q.created_keys_used || it.created_keys_total || 0);
+          const quotaTxt = maxK > 0 ? (usedK + '/' + maxK + ' Key') : (usedK + '/∞ Key');
+          const capTxt = q.max_key_duration_label || 'Theo hạn Support';
+          const strikes = Number(it.violation_strikes || 0);
           const permBadges = [
             p.can_unlock_features ? '🔓 Mở chức năng' : null,
             p.can_create_keys ? '⚡ Tạo Key Khách' : null,
@@ -3121,12 +3477,15 @@ function renderAdminDashboardPage(csrfToken) {
             + '<span>📱 Thiết bị: ' + devs + '/' + (it.max_devices || 2) + '</span>'
             + '<span>⏱️ Hạn: ' + (it.expires_at ? new Date(it.expires_at).toLocaleString('vi-VN') : fmtDur(it.duration_ms)) + '</span>'
             + '<span style="color:#38bdf8;font-weight:700;">🛡️ Quyền: ' + permBadges + '</span>'
+            + '<span style="color:#fbbf24;font-weight:700;">📦 Đã tạo: ' + escHtml(quotaTxt) + '</span>'
+            + '<span style="color:#a78bfa;font-weight:700;">⏳ Trần/Key: ' + escHtml(capTxt) + '</span>'
+            + (strikes > 0 ? '<span style="color:#f87171;font-weight:800;">🚨 Vi phạm: ' + strikes + ' lần</span>' : '')
             + (it.last_seen_at ? '<span>🟢 Online cuối: ' + new Date(it.last_seen_at).toLocaleString('vi-VN') + '</span>' : '')
             + '</div>'
             + '<div class="actions">'
             + '<button class="btn-sm btn-green" onclick="showKeyQr(\\'' + it.key + '\\', \\'' + escHtml(subLabel) + '\\')">📱 Mã QR</button>'
             + '<button class="btn-sm btn-slate" onclick="copyOne(\\'' + it.key + '\\')">Copy Key</button>'
-            + '<button class="btn-sm btn-blue" onclick="editSupportPerms(\\'' + it.key + '\\', ' + (p.can_unlock_features ? 'true' : 'false') + ', ' + (p.can_create_keys ? 'true' : 'false') + ', ' + (p.can_manage_keys ? 'true' : 'false') + ')">⚙️ Sửa Quyền</button>'
+            + '<button class="btn-sm btn-blue" onclick="openSupPermModal(\\'' + it.key + '\\')">⚙️ Quyền &amp; Giới Hạn</button>'
             + '<button class="btn-sm btn-blue" onclick="extendSupportKey(\\'' + it.key + '\\')">+ Gia Hạn</button>'
             + '<button class="btn-sm btn-amber" onclick="resetSupportHwid(\\'' + it.key + '\\')">Reset Máy</button>'
             + '<button class="btn-sm ' + (it.disabled ? 'btn-green' : 'btn-amber') + '" onclick="toggleSupportKey(\\'' + it.key + '\\')">' + (it.disabled ? 'Mở Khóa' : 'Khóa Key') + '</button>'
@@ -3189,12 +3548,66 @@ function renderAdminDashboardPage(csrfToken) {
     toast('Đã đóng phiên hỗ trợ!');
     loadSupportAdminData();
   }
-  async function editSupportPerms(k, curUnlock, curCreate, curManage) {
-    const can_unlock_features = confirm('Key Support ' + k + ':\\n\\nBấm OK để CHO PHÉP [🔓 Mở Khóa Chức Năng Cho Key Khách]\\n(Hiện tại: ' + (curUnlock ? 'ĐANG BẬT' : 'TẮT') + ')');
-    const can_create_keys = confirm('Key Support ' + k + ':\\n\\nBấm OK để CHO PHÉP [⚡ Tạo Key Khách Mới trong App Support]\\n(Hiện tại: ' + (curCreate ? 'ĐANG BẬT' : 'TẮT') + ')');
-    const can_manage_keys = confirm('Key Support ' + k + ':\\n\\nBấm OK để CHO PHÉP [🛠️ Mở Khóa Key Bị Khóa / Reset HWID]\\n(Hiện tại: ' + (curManage ? 'ĐANG BẬT' : 'TẮT') + ')');
-    const d = await api('/admin/support/update_perms', { key: k, can_unlock_features, can_create_keys, can_manage_keys });
-    if (d.success) { toast('Đã cập nhật phân quyền cho Key Support ' + k); loadSupportAdminData(); }
+  function openSupPermModal(k) {
+    const it = allSupportKeys.find(x => x.key === k);
+    if (!it) return;
+    currentSupPermKey = k;
+    const p = it.permissions || { can_unlock_features: true, can_create_keys: false, can_manage_keys: false };
+    const q = it.quota || {};
+    const lim = it.key_limits || {};
+    const maxK = Number(q.max_created_keys || lim.max_created_keys || 0);
+    const usedK = Number(q.created_keys_used || it.created_keys_total || 0);
+    const maxHrs = Number(q.max_key_duration_hours || lim.max_key_duration_hours || 0);
+    const unit = (q.max_key_duration_unit || lim.max_key_duration_unit || (maxHrs >= 24 && maxHrs % 24 === 0 ? 'days' : 'hours'));
+    const displayVal = maxHrs > 0 ? (unit === 'days' ? Math.round((maxHrs / 24) * 100) / 100 : maxHrs) : 0;
+
+    document.getElementById('supPermModalKey').textContent = '🎧 ' + (it.agent_name || 'Support') + ' — ' + k;
+    document.getElementById('editSupUnlock').checked = p.can_unlock_features !== false;
+    document.getElementById('editSupCreate').checked = p.can_create_keys === true;
+    document.getElementById('editSupManage').checked = p.can_manage_keys === true;
+    document.getElementById('editSupMaxKeys').value = maxK;
+    document.getElementById('editSupMaxDurVal').value = displayVal;
+    document.getElementById('editSupMaxDurUnit').value = unit === 'hours' ? 'hours' : 'days';
+    document.getElementById('editSupResetCount').checked = false;
+    document.getElementById('editSupResetStrikes').checked = false;
+    document.getElementById('editSupUsedInfo').textContent = '📊 Đã tạo lũy kế: ' + usedK + ' / ' + (maxK > 0 ? maxK : '∞') + ' Key • Vi phạm: ' + (it.violation_strikes || 0) + ' lần';
+    document.getElementById('supPermModal').style.display = 'flex';
+  }
+  function closeSupPermModal() {
+    document.getElementById('supPermModal').style.display = 'none';
+  }
+  async function saveSupPermModal() {
+    if (!currentSupPermKey) return;
+    const can_unlock_features = document.getElementById('editSupUnlock').checked;
+    const can_create_keys = document.getElementById('editSupCreate').checked;
+    const can_manage_keys = document.getElementById('editSupManage').checked;
+    const max_created_keys = Math.max(0, parseInt(document.getElementById('editSupMaxKeys').value, 10) || 0);
+    const max_key_duration_value = Math.max(0, parseFloat(document.getElementById('editSupMaxDurVal').value) || 0);
+    const max_key_duration_unit = document.getElementById('editSupMaxDurUnit').value === 'hours' ? 'hours' : 'days';
+    const max_key_duration_hours = max_key_duration_value > 0
+      ? (max_key_duration_unit === 'days' ? max_key_duration_value * 24 : max_key_duration_value)
+      : 0;
+    const reset_created_count = document.getElementById('editSupResetCount').checked;
+    const reset_strikes = document.getElementById('editSupResetStrikes').checked;
+    const d = await api('/admin/support/update_perms', {
+      key: currentSupPermKey,
+      can_unlock_features,
+      can_create_keys,
+      can_manage_keys,
+      max_created_keys,
+      max_key_duration_hours,
+      max_key_duration_value,
+      max_key_duration_unit,
+      reset_created_count,
+      reset_strikes
+    });
+    if (d.success) {
+      closeSupPermModal();
+      toast('Đã cập nhật quyền & giới hạn cho Key Support ' + currentSupPermKey);
+      loadSupportAdminData();
+    } else {
+      toast(d.error || 'Lỗi cập nhật Key Support', true);
+    }
   }
 
   function toggleGenFeaturesBox() {
@@ -3572,6 +3985,15 @@ function renderAdminDashboardPage(csrfToken) {
     document.getElementById('secEnforceProxy').checked = !!s.enforce_anti_proxy;
     document.getElementById('secAutoLockAbuse').checked = (s.auto_lock_on_feature_abuse !== false);
     document.getElementById('secMaxStrikes').value = s.max_feature_violation_strikes || 5;
+    document.getElementById('secSupEnforceSrc').checked = !!s.enforce_support_source_sig;
+    document.getElementById('secSupAllowedSigs').value = (s.allowed_support_source_sigs || []).join('\\n');
+    document.getElementById('secSupEnforceSeal').checked = !!s.enforce_support_code_seal;
+    document.getElementById('secSupAllowedSeals').value = (s.allowed_support_code_seals || []).join('\\n');
+    document.getElementById('secSupEnforceBin').checked = !!s.enforce_support_binary_hash;
+    document.getElementById('secSupAllowedHashes').value = (s.allowed_support_hashes || []).join('\\n');
+    document.getElementById('secSupEnforceProxy').checked = !!s.enforce_support_anti_proxy;
+    document.getElementById('secSupAutoLock').checked = (s.auto_lock_support_on_abuse !== false);
+    document.getElementById('secSupMaxStrikes').value = s.max_support_violation_strikes || 5;
 
     const obs = d.observed || [];
     document.getElementById('observedBox').innerHTML = obs.length ? obs.map(o =>
@@ -3581,6 +4003,18 @@ function renderAdminDashboardPage(csrfToken) {
       + '<div class="meta"><span>Bundle: ' + escHtml(o.bundle_id || '-') + '</span><span>Lượt: ' + (o.count || 1) + '</span><span>' + new Date(o.last_seen).toLocaleString('vi-VN') + '</span></div>'
       + '<button class="btn-sm btn-green" onclick="pinObserved(\\'' + (o.text_hash || '') + '\\',\\'' + (o.source_sig || '') + '\\',\\'' + (o.code_seal || '') + '\\')">📌 Ghim Chữ Ký Build Này</button></div>'
     ).join('') : '<p style="color:var(--muted);font-size:13px;">Mở app iOS 1 lần để server ghi nhận mã băm build chính chủ.</p>';
+
+    const obsSup = d.observed_support || [];
+    const obsSupEl = document.getElementById('observedSupportBox');
+    if (obsSupEl) {
+      obsSupEl.innerHTML = obsSup.length ? obsSup.map(o =>
+        '<div class="key-card"><div class="mono" style="color:#a5b4fc;">__TEXT: ' + escHtml(o.text_hash || 'N/A') + '</div>'
+        + '<div class="mono" style="color:#34d399;margin-top:4px;">SUPPORT SOURCE: ' + escHtml(o.source_sig || 'N/A') + '</div>'
+        + '<div class="mono" style="color:#38bdf8;margin-top:4px;">SUPPORT CODE SEAL (Lớp 5): ' + escHtml(o.code_seal || 'N/A') + '</div>'
+        + '<div class="meta"><span>Bundle: ' + escHtml(o.bundle_id || '-') + '</span><span>Lượt: ' + (o.count || 1) + '</span><span>' + new Date(o.last_seen).toLocaleString('vi-VN') + '</span></div>'
+        + '<button class="btn-sm btn-green" onclick="pinSupportObserved(\\'' + (o.text_hash || '') + '\\',\\'' + (o.source_sig || '') + '\\',\\'' + (o.code_seal || '') + '\\')">📌 Ghim Chữ Ký App Support Này</button></div>'
+      ).join('') : '<p style="color:var(--muted);font-size:13px;">Mở App QTSupport 1 lần để server ghi nhận mã băm &amp; Code Seal chính chủ.</p>';
+    }
 
     const alerts = d.alerts || [];
     document.getElementById('alertsBox').innerHTML = alerts.length ? alerts.map(a =>
@@ -3613,6 +4047,30 @@ function renderAdminDashboardPage(csrfToken) {
     toast('Đã ghim chữ ký mã nguồn + Lớp 5 Code Seal — bấm Lưu Cấu Hình để áp dụng!');
   }
 
+  function pinSupportObserved(binHash, srcSig, codeSeal) {
+    if (srcSig) {
+      const el = document.getElementById('secSupAllowedSigs');
+      const set = new Set(el.value.split(/\\r?\\n/).map(x => x.trim()).filter(Boolean));
+      set.add(srcSig);
+      el.value = Array.from(set).join('\\n');
+      document.getElementById('secSupEnforceSrc').checked = true;
+    }
+    if (codeSeal) {
+      const el = document.getElementById('secSupAllowedSeals');
+      const set = new Set(el.value.split(/\\r?\\n/).map(x => x.trim()).filter(Boolean));
+      set.add(codeSeal);
+      el.value = Array.from(set).join('\\n');
+      document.getElementById('secSupEnforceSeal').checked = true;
+    }
+    if (binHash) {
+      const el = document.getElementById('secSupAllowedHashes');
+      const set = new Set(el.value.split(/\\r?\\n/).map(x => x.trim()).filter(Boolean));
+      set.add(binHash);
+      el.value = Array.from(set).join('\\n');
+    }
+    toast('Đã ghim Source Signature + Lớp 5 Code Seal cho App QTSupport — bấm Lưu Cấu Hình để áp dụng!');
+  }
+
   async function saveSecSettings() {
     const custom_token_die_on_tamper = document.getElementById('secCustomDieMode').checked;
     const tamper_token_message = document.getElementById('secTamperMsg').value.trim() || 'Token Die — Phiên bản ứng dụng hoặc License không hợp lệ!';
@@ -3625,6 +4083,15 @@ function renderAdminDashboardPage(csrfToken) {
     const enforce_anti_proxy = document.getElementById('secEnforceProxy').checked;
     const auto_lock_on_feature_abuse = document.getElementById('secAutoLockAbuse').checked;
     const max_feature_violation_strikes = Math.min(50, Math.max(2, parseInt(document.getElementById('secMaxStrikes').value, 10) || 5));
+    const enforce_support_source_sig = document.getElementById('secSupEnforceSrc').checked;
+    const allowed_support_source_sigs = document.getElementById('secSupAllowedSigs').value.split(/\\r?\\n/).map(x => x.trim()).filter(Boolean);
+    const enforce_support_code_seal = document.getElementById('secSupEnforceSeal').checked;
+    const allowed_support_code_seals = document.getElementById('secSupAllowedSeals').value.split(/\\r?\\n/).map(x => x.trim()).filter(Boolean);
+    const enforce_support_binary_hash = document.getElementById('secSupEnforceBin').checked;
+    const allowed_support_hashes = document.getElementById('secSupAllowedHashes').value.split(/\\r?\\n/).map(x => x.trim()).filter(Boolean);
+    const enforce_support_anti_proxy = document.getElementById('secSupEnforceProxy').checked;
+    const auto_lock_support_on_abuse = document.getElementById('secSupAutoLock').checked;
+    const max_support_violation_strikes = Math.min(50, Math.max(2, parseInt(document.getElementById('secSupMaxStrikes').value, 10) || 5));
     const d = await api('/admin/security/save', {
       custom_token_die_on_tamper,
       tamper_token_message,
@@ -3636,9 +4103,18 @@ function renderAdminDashboardPage(csrfToken) {
       allowed_code_seals,
       enforce_anti_proxy,
       auto_lock_on_feature_abuse,
-      max_feature_violation_strikes
+      max_feature_violation_strikes,
+      enforce_support_source_sig,
+      allowed_support_source_sigs,
+      enforce_support_code_seal,
+      allowed_support_code_seals,
+      enforce_support_binary_hash,
+      allowed_support_hashes,
+      enforce_support_anti_proxy,
+      auto_lock_support_on_abuse,
+      max_support_violation_strikes
     });
-    if (d.success) toast('Đã lưu cấu hình bảo mật & thông báo Token Die!');
+    if (d.success) toast('Đã lưu cấu hình bảo mật tối đa cho App Chính & App Support!');
     else toast(d.error || 'Lỗi lưu', true);
   }
 
@@ -4007,11 +4483,13 @@ async function handleSecGet(req, env) {
 
   const settings = await getSecSettings(env);
   const observed = await getObservedBuilds(env);
+  const observedSupport = await getObservedSupportBuilds(env);
   const alerts = await getSecurityAlerts(env);
   return json({
     ok: true,
     settings,
     observed,
+    observed_support: observedSupport,
     alerts,
   });
 }
@@ -4021,6 +4499,7 @@ async function handleSecSave(req, env) {
   if (guard.res) return guard.res;
 
   const body = await req.json().catch(() => ({}));
+  const prev = await getSecSettings(env);
   const next = {
     custom_token_die_on_tamper: body.custom_token_die_on_tamper !== false,
     tamper_token_message: String(body.tamper_token_message || DEFAULT_SEC_SETTINGS.tamper_token_message).trim().slice(0, 200),
@@ -4033,6 +4512,17 @@ async function handleSecSave(req, env) {
     enforce_anti_proxy: !!body.enforce_anti_proxy,
     auto_lock_on_feature_abuse: body.auto_lock_on_feature_abuse !== false,
     max_feature_violation_strikes: Math.min(50, Math.max(2, parseInt(body.max_feature_violation_strikes, 10) || 5)),
+    enforce_support_source_sig: body.enforce_support_source_sig !== undefined ? !!body.enforce_support_source_sig : !!prev.enforce_support_source_sig,
+    allowed_support_source_sigs: Array.isArray(body.allowed_support_source_sigs) ? body.allowed_support_source_sigs : (prev.allowed_support_source_sigs || []),
+    enforce_support_code_seal: body.enforce_support_code_seal !== undefined ? !!body.enforce_support_code_seal : !!prev.enforce_support_code_seal,
+    allowed_support_code_seals: Array.isArray(body.allowed_support_code_seals) ? body.allowed_support_code_seals : (prev.allowed_support_code_seals || []),
+    enforce_support_binary_hash: body.enforce_support_binary_hash !== undefined ? !!body.enforce_support_binary_hash : !!prev.enforce_support_binary_hash,
+    allowed_support_hashes: Array.isArray(body.allowed_support_hashes) ? body.allowed_support_hashes : (prev.allowed_support_hashes || []),
+    enforce_support_anti_proxy: body.enforce_support_anti_proxy !== undefined ? !!body.enforce_support_anti_proxy : !!prev.enforce_support_anti_proxy,
+    auto_lock_support_on_abuse: body.auto_lock_support_on_abuse !== undefined ? (body.auto_lock_support_on_abuse !== false) : (prev.auto_lock_support_on_abuse !== false),
+    max_support_violation_strikes: body.max_support_violation_strikes !== undefined
+      ? Math.min(50, Math.max(2, parseInt(body.max_support_violation_strikes, 10) || 5))
+      : (prev.max_support_violation_strikes || 5),
   };
   MEM_SEC_SETTINGS = next;
   MEM_SEC_SETTINGS_EXP = nowMs() + 60000;
@@ -5389,18 +5879,55 @@ function canSupportAccessTicket(ticket, agentKey) {
   return owner === String(agentKey || "").trim().toUpperCase();
 }
 
-function computeSupportMaxCreatableDuration(supRecord) {
+function computeSupportCreationQuota(supRecord, actualExistingCount = 0) {
   const now = nowMs();
   const totalMs = Math.max(0, Number(supRecord?.duration_ms || 0));
   const remMs = supRecord?.expires_at ? Math.max(0, supRecord.expires_at - now) : totalMs;
   const dayMs = 24 * 3600 * 1000;
   const remDaysCeil = remMs > 0 ? Math.ceil(remMs / dayMs) : 0;
-  const maxMs = totalMs > 0
+  const supportCapMs = totalMs > 0
     ? Math.min(totalMs, Math.max(remMs, remDaysCeil * dayMs))
     : remMs;
-  const maxDays = maxMs >= dayMs ? Math.floor(maxMs / dayMs) : 0;
-  const maxHours = Math.floor(maxMs / (3600 * 1000));
-  return { max_creatable_ms: maxMs, max_creatable_days: maxDays, max_creatable_hours: maxHours };
+
+  const limits = normalizeSupportKeyLimits(supRecord?.key_limits || supRecord);
+  const adminCapMs = limits.max_key_duration_hours > 0
+    ? Math.round(limits.max_key_duration_hours * 3600 * 1000)
+    : 0;
+  const effectiveMaxMs = adminCapMs > 0
+    ? Math.min(supportCapMs, adminCapMs)
+    : supportCapMs;
+
+  const maxDays = effectiveMaxMs >= dayMs ? Math.floor(effectiveMaxMs / dayMs) : 0;
+  const maxHours = Math.floor(effectiveMaxMs / (3600 * 1000));
+  const createdUsed = Math.max(
+    Math.max(0, parseInt(supRecord?.created_keys_total, 10) || 0),
+    Math.max(0, parseInt(actualExistingCount, 10) || 0)
+  );
+  const maxKeys = limits.max_created_keys; // 0 = không giới hạn
+  const remainingKeys = maxKeys > 0 ? Math.max(0, maxKeys - createdUsed) : -1;
+  const capUnit = adminCapMs > 0 && effectiveMaxMs === adminCapMs ? limits.max_key_duration_unit : "";
+  const maxCreatableLabel = formatDurationCapVi(effectiveMaxMs, capUnit);
+  const maxKeyDurationLabel = limits.max_key_duration_hours > 0
+    ? formatDurationCapVi(adminCapMs, limits.max_key_duration_unit)
+    : "Theo hạn Key Support";
+
+  return {
+    max_created_keys: maxKeys,
+    created_keys_used: createdUsed,
+    remaining_creatable_keys: remainingKeys,
+    max_key_duration_hours: limits.max_key_duration_hours,
+    max_key_duration_unit: limits.max_key_duration_unit,
+    max_key_duration_ms: adminCapMs,
+    max_key_duration_label: maxKeyDurationLabel,
+    max_creatable_ms: effectiveMaxMs,
+    max_creatable_days: maxDays,
+    max_creatable_hours: maxHours,
+    max_creatable_label: maxCreatableLabel,
+  };
+}
+
+function computeSupportMaxCreatableDuration(supRecord) {
+  return computeSupportCreationQuota(supRecord, 0);
 }
 
 async function listLicensesCreatedBySupport(env, rawSupKey) {
@@ -5521,29 +6048,66 @@ async function verifyCustomerSupportAccess(req, env, body, nonce, ts) {
   return { ok: true, key: ev.key, machineId: ev.machineId, expiresAt: ev.expires_at };
 }
 
-// ---------- Xác thực Key Support & Lớp 4 cho App Đội Support (/support-agent/*) ----------
+// ---------- Xác thực Key Support & Lớp 4+5 Cho App Đội Support (/support-agent/*) ----------
+async function recordSupportViolationStrike(req, env, supKey, supRecord, reason) {
+  const settings = await getSecSettings(env);
+  const maxStrikes = Math.max(2, Math.min(50, parseInt(settings.max_support_violation_strikes, 10) || 5));
+  const autoLock = settings.auto_lock_support_on_abuse !== false;
+  const nextStrikes = (Number(supRecord?.violation_strikes) || 0) + 1;
+  if (supRecord) {
+    supRecord.violation_strikes = nextStrikes;
+    supRecord.last_violation_reason = String(reason || "").slice(0, 180);
+    supRecord.last_violation_at = nowMs();
+  }
+  await logSecurityAlert(env, req, `[QTSupport Strike ${nextStrikes}/${maxStrikes}] ${reason}`, { key: supKey });
+  if (autoLock && nextStrikes >= maxStrikes && supRecord) {
+    supRecord.disabled = true;
+    supRecord.auto_locked = true;
+    supRecord.silent_banned = true;
+    supRecord.lock_reason = `Tự động khóa sau ${nextStrikes} lần vi phạm bảo mật/vượt giới hạn: ${String(reason || "").slice(0, 120)}`;
+    await putSupportKey(env, supKey, supRecord);
+    await logSecurityAlert(env, req, `🔒 AUTO-BAN KEY SUPPORT ${supKey} sau ${nextStrikes} lần vi phạm (${reason})`, { key: supKey });
+    return { locked: true, silent_kick: true, strikes: nextStrikes };
+  }
+  if (supRecord) {
+    await putSupportKey(env, supKey, supRecord);
+  }
+  return { locked: false, silent_kick: false, strikes: nextStrikes };
+}
+
 async function evaluateSupportKeyForAgentApp(req, env, body, allowBindHwid = true) {
   const key = String(body.support_key || body.license_key || "").trim().toUpperCase();
   const machineId = String(body.machine_id || "").trim();
-  const integrity = body && typeof body.integrity === "object" ? body.integrity : null;
+  const ip = getClientIP(req);
 
-  if (!integrity) {
-    return { valid: false, cracked: true, error: "Thiếu dữ liệu bảo mật ứng dụng Support." };
+  if (allowBindHwid) {
+    const rl = checkSupportLoginRateLimit(ip);
+    if (rl.blocked) {
+      await logSecurityAlert(env, req, `[QTSupport] Chặn Brute-Force đăng nhập quá ${rl.count} lần sai`, { key, mid: machineId });
+      return { valid: false, cracked: true, error: "Bạn đã thử sai Key Support quá nhiều lần. Vui lòng thử lại sau 10 phút." };
+    }
   }
-  if (integrity.tampered === true) {
-    await logSecurityAlert(env, req, "Phát hiện can thiệp trên App Support", { key, mid: machineId });
-    return { valid: false, cracked: true, error: "Phát hiện công cụ can thiệp trái phép trên App Support!" };
+
+  const integCheck = await verifySupportAppIntegrity(req, env, body);
+  if (!integCheck.ok) {
+    return { valid: false, cracked: !!integCheck.cracked, error: integCheck.error };
   }
+
   if (!key || !machineId) {
+    if (allowBindHwid) recordSupportLoginFailure(ip);
     return { valid: false, error: "Vui lòng nhập Key Support hợp lệ." };
   }
 
   const sup = await getSupportKey(env, key);
   if (!sup) {
+    if (allowBindHwid) recordSupportLoginFailure(ip);
     return { valid: false, error: "Key Support không tồn tại! Chỉ Key Support tạo trong Admin mới đăng nhập được App Support." };
   }
   if (sup.disabled) {
-    return { valid: false, cracked: true, error: "Key Support này đã bị Admin tạm khóa." };
+    if (sup.silent_banned === true) {
+      return { valid: false, cracked: true, key_locked: true, silent_kick: true, error: "" };
+    }
+    return { valid: false, cracked: true, key_locked: true, error: "Key Support này đã bị Admin tạm khóa." };
   }
 
   let dirty = false;
@@ -5573,6 +6137,10 @@ async function evaluateSupportKeyForAgentApp(req, env, body, allowBindHwid = tru
     mids.push(machineId);
     sup.machine_ids = mids;
     dirty = true;
+  }
+
+  if (allowBindHwid) {
+    MEM_SUP_LOGIN_RL.delete(ip);
   }
 
   if (nowMs() - (sup.last_seen_at || 0) > 120000) {
@@ -5625,8 +6193,38 @@ async function verifySupportAgentLayer4(req, env, body, nonce, ts) {
 
   const ev = await evaluateSupportKeyForAgentApp(req, env, normalizedBody, false);
   if (!ev.valid) {
-    return { ok: false, cracked: !!ev.cracked, expired: !!ev.expired, error: ev.error };
+    return {
+      ok: false,
+      cracked: !!ev.cracked,
+      expired: !!ev.expired,
+      silent_kick: !!ev.silent_kick,
+      key_locked: !!ev.key_locked,
+      error: ev.error,
+    };
   }
+
+  // Lớp 5: Ràng buộc chữ ký động X-QT-Seal gắn chặt Code Seal + Source Sig + Ephemeral Key trên từng request!
+  const clientSeal = String(req.headers.get("X-QT-Seal") || "").trim();
+  const secSettings = await getSecSettings(env);
+  if (clientSeal || secSettings.enforce_support_code_seal) {
+    const mid = String(normalizedBody.machine_id || "").trim();
+    const sTok = String(normalizedBody.session_token || "").trim();
+    const codeSeal = String(body.integrity?.code_seal || "").trim().toLowerCase();
+    const sourceSig = String(body.integrity?.source_sig || "").trim().toLowerCase();
+    if (!clientSeal || !codeSeal || !sourceSig) {
+      const st = await recordSupportViolationStrike(req, env, ev.key, ev.sup_record, "Thiếu chữ ký niêm phong X-QT-Seal Lớp 5");
+      if (st.silent_kick) return { ok: false, cracked: true, silent_kick: true, key_locked: true, error: "" };
+      return { ok: false, cracked: true, error: "Thiếu chữ ký niêm phong Lớp 5 (X-QT-Seal) của App Support!" };
+    }
+    const ephKey = await deriveEphemeralKey(ev.key, mid, sTok, SERVER_MASTER_SECRET);
+    const expectedSeal = await hmacSign(`${codeSeal}:${sourceSig}:${nonce}:${ts}`, ephKey);
+    if (!(await timingSafeEqualStr(clientSeal.toLowerCase(), expectedSeal.toLowerCase()))) {
+      const st = await recordSupportViolationStrike(req, env, ev.key, ev.sup_record, "Giả mạo chữ ký động X-QT-Seal Lớp 5");
+      if (st.silent_kick) return { ok: false, cracked: true, silent_kick: true, key_locked: true, error: "" };
+      return { ok: false, cracked: true, error: "Xác thực niêm phong Lớp 5 (X-QT-Seal) thất bại!" };
+    }
+  }
+
   return { ok: true, key: ev.key, agent_name: ev.agent_name, sup_record: ev.sup_record };
 }
 
@@ -5993,21 +6591,36 @@ async function handleSupportAgentActivate(req, env) {
   return handleEncryptedAppEndpoint(req, env, async (body) => {
     const ev = await evaluateSupportKeyForAgentApp(req, env, body, true);
     if (!ev.valid) return ev;
-    const cap = computeSupportMaxCreatableDuration(ev.sup_record);
+    const sup = ev.sup_record;
+    if (sup && typeof sup.created_keys_total !== "number") {
+      const existing = await listLicensesCreatedBySupport(env, ev.key);
+      sup.created_keys_total = existing.length;
+      await putSupportKey(env, ev.key, sup);
+    }
+    const quota = computeSupportCreationQuota(sup, 0);
     return {
       valid: true,
+      server_ts: nowMs(),
+      security_level: "L5-MAX",
       support_key: ev.key,
       agent_name: ev.agent_name,
       created_at: ev.created_at,
       expires_at: ev.expires_at,
       used_ms: ev.used_ms,
       remaining_ms: ev.remaining_ms,
-      max_creatable_days: cap.max_creatable_days,
-      max_creatable_hours: cap.max_creatable_hours,
-      max_creatable_ms: cap.max_creatable_ms,
+      max_created_keys: quota.max_created_keys,
+      created_keys_used: quota.created_keys_used,
+      remaining_creatable_keys: quota.remaining_creatable_keys,
+      max_key_duration_hours: quota.max_key_duration_hours,
+      max_key_duration_unit: quota.max_key_duration_unit,
+      max_key_duration_label: quota.max_key_duration_label,
+      max_creatable_days: quota.max_creatable_days,
+      max_creatable_hours: quota.max_creatable_hours,
+      max_creatable_ms: quota.max_creatable_ms,
+      max_creatable_label: quota.max_creatable_label,
       session_token: ev.session_token,
       ephemeral_key: ev.ephemeral_key,
-      permissions: ev.permissions || normalizeSupportPermissions(ev.sup_record?.permissions),
+      permissions: ev.permissions || normalizeSupportPermissions(sup?.permissions),
       support_config: {
         poll_active_ms: REMOTE_SUPPORT_CONFIG.poll_active_ms,
         poll_idle_ms: REMOTE_SUPPORT_CONFIG.poll_idle_ms,
@@ -6043,18 +6656,26 @@ async function handleSupportAgentPollAlerts(req, env) {
     const visibleTickets = allTickets.filter(t => canSupportAccessTicket(t, auth.key));
     const waitingCount = visibleTickets.filter(t => t.status === "waiting").length;
     const unreadCount = visibleTickets.filter(t => t.status !== "closed" && (t.unread_agent || 0) > 0).length;
-    const cap = computeSupportMaxCreatableDuration(auth.sup_record);
+    const quota = computeSupportCreationQuota(auth.sup_record, 0);
 
     return {
       valid: true,
       server_ts: nowMs(),
+      security_level: "L5-MAX",
       waiting_count: waitingCount,
       unread_tickets_count: unreadCount,
       alerts: fresh.slice(0, 20),
       permissions: normalizeSupportPermissions(auth.sup_record?.permissions),
-      max_creatable_days: cap.max_creatable_days,
-      max_creatable_hours: cap.max_creatable_hours,
-      max_creatable_ms: cap.max_creatable_ms,
+      max_created_keys: quota.max_created_keys,
+      created_keys_used: quota.created_keys_used,
+      remaining_creatable_keys: quota.remaining_creatable_keys,
+      max_key_duration_hours: quota.max_key_duration_hours,
+      max_key_duration_unit: quota.max_key_duration_unit,
+      max_key_duration_label: quota.max_key_duration_label,
+      max_creatable_days: quota.max_creatable_days,
+      max_creatable_hours: quota.max_creatable_hours,
+      max_creatable_ms: quota.max_creatable_ms,
+      max_creatable_label: quota.max_creatable_label,
     };
   });
 }
@@ -6437,6 +7058,8 @@ async function handleSupportAgentUpdateUserFeatures(req, env) {
 
     const perms = normalizeSupportPermissions(auth.sup_record?.permissions);
     if (!perms.can_unlock_features) {
+      const st = await recordSupportViolationStrike(req, env, auth.key, auth.sup_record, "Cố mở khóa chức năng khách khi chưa có quyền can_unlock_features");
+      if (st.silent_kick) return { valid: false, silent_kick: true, key_locked: true, error: "" };
       return { valid: false, error: "Key Support của bạn chưa được Admin cấp quyền Mở Khóa Chức Năng cho khách!" };
     }
 
@@ -6447,6 +7070,8 @@ async function handleSupportAgentUpdateUserFeatures(req, env) {
     if (!lic) return { valid: false, error: "Không tìm thấy License Key này trên hệ thống." };
     const ownerSup = String(lic.created_by_support_key || "").trim().toUpperCase();
     if (ownerSup && ownerSup !== auth.key) {
+      const st = await recordSupportViolationStrike(req, env, auth.key, auth.sup_record, `Cố can thiệp chức năng Key thuộc Support khác (${targetKey})`);
+      if (st.silent_kick) return { valid: false, silent_kick: true, key_locked: true, error: "" };
       return { valid: false, error: "Key này do nhân viên Support khác tạo và quản lý riêng." };
     }
 
@@ -6524,14 +7149,17 @@ async function handleSupportAgentUpdateUserFeatures(req, env) {
   });
 }
 
-// /support-agent/create-user-key: Nhân viên Support tạo Key khách (Full hoặc Chức năng lẻ) nếu Key Support đủ quyền!
+// /support-agent/create-user-key: Nhân viên Support tạo Key khách (Full hoặc Chức năng lẻ) có kiểm soát Hạn Mức Số Lượng & Trần Thời Hạn (Giờ/Ngày)!
 async function handleSupportAgentCreateUserKey(req, env) {
   return handleEncryptedAppEndpoint(req, env, async (body, nonce, ts) => {
     const auth = await verifySupportAgentLayer4(req, env, body, nonce, ts);
     if (!auth.ok) return { valid: false, ...auth };
 
-    const perms = normalizeSupportPermissions(auth.sup_record?.permissions);
+    const sup = auth.sup_record;
+    const perms = normalizeSupportPermissions(sup?.permissions);
     if (!perms.can_create_keys) {
+      const st = await recordSupportViolationStrike(req, env, auth.key, sup, "Cố tạo Key khách khi chưa có quyền can_create_keys");
+      if (st.silent_kick) return { valid: false, silent_kick: true, key_locked: true, error: "" };
       return { valid: false, error: "Key Support của bạn chưa đủ quyền Tạo Key Khách! Hãy liên hệ Admin để bật quyền này." };
     }
 
@@ -6555,15 +7183,46 @@ async function handleSupportAgentCreateUserKey(req, env) {
       return { valid: false, error: "Thời hạn Key phải lớn hơn 0." };
     }
 
-    // CHỈ CHO TẠO KEY CÓ SỐ NGÀY / THỜI HẠN <= THỜI HẠN CỦA KEY SUPPORT!
-    const cap = computeSupportMaxCreatableDuration(auth.sup_record);
-    if (cap.max_creatable_ms <= 0 || durationMs > cap.max_creatable_ms) {
-      const capLabel = cap.max_creatable_days > 0
-        ? `${cap.max_creatable_days} ngày`
-        : `${cap.max_creatable_hours} giờ`;
+    // Đồng bộ bộ đếm lũy kế cho Key cũ (nếu chưa có field created_keys_total) -> CHỐNG XÓA KEY ĐỂ RESET LƯỢT!
+    let existingCount = 0;
+    if (typeof sup.created_keys_total !== "number") {
+      const existingList = await listLicensesCreatedBySupport(env, auth.key);
+      existingCount = existingList.length;
+      sup.created_keys_total = existingCount;
+    }
+
+    const quota = computeSupportCreationQuota(sup, existingCount);
+
+    // 1) Kiểm tra giới hạn SỐ LƯỢNG KEY được phép tạo của Key Support
+    if (quota.max_created_keys > 0 && (quota.created_keys_used + quantity > quota.max_created_keys)) {
+      const st = await recordSupportViolationStrike(
+        req, env, auth.key, sup,
+        `Cố tạo ${quantity} Key vượt hạn mức (${quota.created_keys_used}/${quota.max_created_keys})`
+      );
+      if (st.silent_kick) return { valid: false, silent_kick: true, key_locked: true, error: "" };
       return {
         valid: false,
-        error: `⛔ Chỉ được tạo Key có thời hạn bằng hoặc thấp hơn thời hạn Key Support của bạn (tối đa ${capLabel})!`,
+        max_created_keys: quota.max_created_keys,
+        created_keys_used: quota.created_keys_used,
+        remaining_creatable_keys: quota.remaining_creatable_keys,
+        error: quota.remaining_creatable_keys <= 0
+          ? `⛔ Key Support của bạn đã dùng hết hạn mức tạo Key (${quota.created_keys_used}/${quota.max_created_keys} Key)! Hãy liên hệ Admin để cấp thêm.`
+          : `⛔ Bạn chỉ còn được tạo tối đa ${quota.remaining_creatable_keys} Key nữa (đã dùng ${quota.created_keys_used}/${quota.max_created_keys} Key)!`,
+      };
+    }
+
+    // 2) Kiểm tra giới hạn THỜI HẠN TỐI ĐA MỖI KEY (không vượt quá cả trần Admin đặt theo Giờ/Ngày LẪN hạn còn lại của Key Support!)
+    if (quota.max_creatable_ms <= 0 || durationMs > quota.max_creatable_ms) {
+      const st = await recordSupportViolationStrike(
+        req, env, auth.key, sup,
+        `Cố tạo Key vượt trần thời hạn tối đa (${quota.max_creatable_label})`
+      );
+      if (st.silent_kick) return { valid: false, silent_kick: true, key_locked: true, error: "" };
+      return {
+        valid: false,
+        max_creatable_ms: quota.max_creatable_ms,
+        max_creatable_label: quota.max_creatable_label,
+        error: `⛔ Thời hạn mỗi Key không được vượt quá mức cho phép (tối đa ${quota.max_creatable_label})!`,
       };
     }
 
@@ -6597,6 +7256,11 @@ async function handleSupportAgentCreateUserKey(req, env) {
       keys.push(k);
     }
 
+    // Tăng bộ đếm lũy kế vĩnh viễn trên Key Support (KHÔNG BAO GIỜ giảm khi Support tự xóa Key!)
+    sup.created_keys_total = quota.created_keys_used + keys.length;
+    await putSupportKey(env, auth.key, sup);
+    const updatedQuota = computeSupportCreationQuota(sup, 0);
+
     return {
       valid: true,
       keys,
@@ -6606,6 +7270,16 @@ async function handleSupportAgentCreateUserKey(req, env) {
       allowed_features: allowedFeatures,
       allowed_features_label: formatAllowedFeaturesSummary(allowedFeatures),
       created_by: auth.agent_name,
+      max_created_keys: updatedQuota.max_created_keys,
+      created_keys_used: updatedQuota.created_keys_used,
+      remaining_creatable_keys: updatedQuota.remaining_creatable_keys,
+      max_key_duration_hours: updatedQuota.max_key_duration_hours,
+      max_key_duration_unit: updatedQuota.max_key_duration_unit,
+      max_key_duration_label: updatedQuota.max_key_duration_label,
+      max_creatable_days: updatedQuota.max_creatable_days,
+      max_creatable_hours: updatedQuota.max_creatable_hours,
+      max_creatable_ms: updatedQuota.max_creatable_ms,
+      max_creatable_label: updatedQuota.max_creatable_label,
     };
   });
 }
@@ -6618,6 +7292,8 @@ async function handleSupportAgentResetUserHwid(req, env) {
 
     const perms = normalizeSupportPermissions(auth.sup_record?.permissions);
     if (!perms.can_manage_keys) {
+      const st = await recordSupportViolationStrike(req, env, auth.key, auth.sup_record, "Cố Reset HWID/Mở khóa Key khách khi chưa có quyền can_manage_keys");
+      if (st.silent_kick) return { valid: false, silent_kick: true, key_locked: true, error: "" };
       return { valid: false, error: "Key Support của bạn chưa được Admin cấp quyền Mở Khóa / Reset HWID Key khách!" };
     }
 
@@ -6626,6 +7302,8 @@ async function handleSupportAgentResetUserHwid(req, env) {
     if (!lic) return { valid: false, error: "Không tìm thấy License Key này." };
     const ownerSup = String(lic.created_by_support_key || "").trim().toUpperCase();
     if (ownerSup && ownerSup !== auth.key) {
+      const st = await recordSupportViolationStrike(req, env, auth.key, auth.sup_record, `Cố Reset HWID Key thuộc Support khác (${targetKey})`);
+      if (st.silent_kick) return { valid: false, silent_kick: true, key_locked: true, error: "" };
       return { valid: false, error: "Key này do nhân viên Support khác tạo và quản lý riêng." };
     }
 
@@ -6653,19 +7331,31 @@ async function handleSupportAgentMyKeys(req, env) {
     if (!auth.ok) return { valid: false, ...auth };
 
     const keys = await listLicensesCreatedBySupport(env, auth.key);
-    const cap = computeSupportMaxCreatableDuration(auth.sup_record);
+    const sup = auth.sup_record;
+    if (sup && typeof sup.created_keys_total !== "number") {
+      sup.created_keys_total = keys.length;
+      await putSupportKey(env, auth.key, sup);
+    }
+    const quota = computeSupportCreationQuota(sup, keys.length);
     return {
       valid: true,
       keys,
       count: keys.length,
-      max_creatable_days: cap.max_creatable_days,
-      max_creatable_hours: cap.max_creatable_hours,
-      max_creatable_ms: cap.max_creatable_ms,
+      max_created_keys: quota.max_created_keys,
+      created_keys_used: quota.created_keys_used,
+      remaining_creatable_keys: quota.remaining_creatable_keys,
+      max_key_duration_hours: quota.max_key_duration_hours,
+      max_key_duration_unit: quota.max_key_duration_unit,
+      max_key_duration_label: quota.max_key_duration_label,
+      max_creatable_days: quota.max_creatable_days,
+      max_creatable_hours: quota.max_creatable_hours,
+      max_creatable_ms: quota.max_creatable_ms,
+      max_creatable_label: quota.max_creatable_label,
     };
   });
 }
 
-// /support-agent/manage-my-key: Quản lý trực tiếp Key do chính Support này tạo (Khóa/Mở, Reset HWID, Sửa chức năng, Gia hạn <= hạn Support, Xóa)
+// /support-agent/manage-my-key: Quản lý trực tiếp Key do chính Support này tạo (Khóa/Mở, Reset HWID, Sửa chức năng, Gia hạn <= trần thời hạn, Xóa)
 async function handleSupportAgentManageMyKey(req, env) {
   return handleEncryptedAppEndpoint(req, env, async (body, nonce, ts) => {
     const auth = await verifySupportAgentLayer4(req, env, body, nonce, ts);
@@ -6679,12 +7369,23 @@ async function handleSupportAgentManageMyKey(req, env) {
     if (!lic) return { valid: false, error: "Key không tồn tại hoặc đã bị xóa." };
     const ownerSup = String(lic.created_by_support_key || "").trim().toUpperCase();
     if (ownerSup !== auth.key) {
+      const st = await recordSupportViolationStrike(req, env, auth.key, auth.sup_record, `Cố quản lý Key không phải do mình tạo (${targetKey}, action=${action})`);
+      if (st.silent_kick) return { valid: false, silent_kick: true, key_locked: true, error: "" };
       return { valid: false, error: "⛔ Bạn chỉ được quản lý những Key do chính Key Support của bạn tạo ra!" };
     }
 
     if (action === "delete") {
+      // KHÔNG giảm sup.created_keys_total khi xóa Key để chống gian lận reset hạn mức!
       await deleteLicense(env, targetKey);
-      return { valid: true, deleted: true, target_key: targetKey };
+      const quota = computeSupportCreationQuota(auth.sup_record, 0);
+      return {
+        valid: true,
+        deleted: true,
+        target_key: targetKey,
+        max_created_keys: quota.max_created_keys,
+        created_keys_used: quota.created_keys_used,
+        remaining_creatable_keys: quota.remaining_creatable_keys,
+      };
     }
 
     if (action === "toggle") {
@@ -6718,13 +7419,17 @@ async function handleSupportAgentManageMyKey(req, env) {
         return { valid: false, error: "Số giờ gia hạn không hợp lệ." };
       }
       const addMs = Math.round(addHours * 3600 * 1000);
-      const cap = computeSupportMaxCreatableDuration(auth.sup_record);
+      const quota = computeSupportCreationQuota(auth.sup_record, 0);
       const now = nowMs();
       const waiting = !!(lic.start_on_activate && !lic.activated_at && !lic.expires_at);
       const currentRemMs = waiting ? (lic.duration_ms || 0) : Math.max(0, (lic.expires_at || now) - now);
-      if (currentRemMs + addMs > cap.max_creatable_ms) {
-        const capLabel = cap.max_creatable_days > 0 ? `${cap.max_creatable_days} ngày` : `${cap.max_creatable_hours} giờ`;
-        return { valid: false, error: `⛔ Tổng thời hạn Key sau gia hạn không được vượt quá hạn Key Support của bạn (tối đa ${capLabel})!` };
+      if (quota.max_creatable_ms <= 0 || currentRemMs + addMs > quota.max_creatable_ms) {
+        const st = await recordSupportViolationStrike(
+          req, env, auth.key, auth.sup_record,
+          `Cố gia hạn Key ${targetKey} vượt trần tối đa (${quota.max_creatable_label})`
+        );
+        if (st.silent_kick) return { valid: false, silent_kick: true, key_locked: true, error: "" };
+        return { valid: false, error: `⛔ Tổng thời hạn Key sau gia hạn không được vượt quá trần tối đa cho phép (${quota.max_creatable_label})!` };
       }
       if (waiting) {
         lic.duration_ms = (lic.duration_ms || 0) + addMs;
@@ -6765,6 +7470,7 @@ async function handleAdminSupportGenerateKey(req, env) {
     can_create_keys: body.can_create_keys === true,
     can_manage_keys: body.can_manage_keys === true,
   });
+  const keyLimits = normalizeSupportKeyLimits(body.key_limits || body);
 
   const durationMs = ((days * 24 + hours) * 60 + minutes) * 60 * 1000;
   if (durationMs <= 0) {
@@ -6794,8 +7500,14 @@ async function handleAdminSupportGenerateKey(req, env) {
       max_devices: maxDevices,
       machine_ids: [],
       disabled: false,
+      auto_locked: false,
+      silent_banned: false,
+      violation_strikes: 0,
+      lock_reason: "",
       last_seen_at: 0,
       permissions,
+      key_limits: keyLimits,
+      created_keys_total: 0,
     });
     keys.push(key);
   }
@@ -6807,6 +7519,7 @@ async function handleAdminSupportGenerateKey(req, env) {
     duration_label: durationLabel,
     max_devices: maxDevices,
     permissions,
+    key_limits: keyLimits,
   });
 }
 
@@ -6822,15 +7535,46 @@ async function handleAdminSupportUpdatePerms(req, env) {
     can_create_keys: body.can_create_keys === true,
     can_manage_keys: body.can_manage_keys === true,
   });
+  if (
+    body.max_created_keys !== undefined ||
+    body.max_key_duration_hours !== undefined ||
+    body.max_key_duration_value !== undefined ||
+    body.key_limits !== undefined
+  ) {
+    sup.key_limits = normalizeSupportKeyLimits(body.key_limits || body);
+  }
+  if (body.reset_created_count === true) {
+    sup.created_keys_total = 0;
+  }
+  if (body.reset_strikes === true) {
+    sup.violation_strikes = 0;
+    sup.auto_locked = false;
+    sup.silent_banned = false;
+    sup.lock_reason = "";
+    sup.disabled = false;
+  }
   await putSupportKey(env, key, sup);
-  return json({ success: true, permissions: sup.permissions });
+  const quota = computeSupportCreationQuota(sup, 0);
+  return json({
+    success: true,
+    permissions: sup.permissions,
+    key_limits: normalizeSupportKeyLimits(sup.key_limits || sup),
+    quota,
+    violation_strikes: sup.violation_strikes || 0,
+    disabled: !!sup.disabled,
+  });
 }
 
 async function handleAdminSupportList(req, env) {
   const guard = await requireAdmin(req, env);
   if (guard.res) return guard.res;
 
-  const keys = await listSupportKeys(env);
+  const rawKeys = await listSupportKeys(env);
+  const keys = rawKeys.map(sk => ({
+    ...sk,
+    key_limits: normalizeSupportKeyLimits(sk.key_limits || sk),
+    quota: computeSupportCreationQuota(sk, 0),
+  }));
   const tickets = await listSupportTickets(env, 100);
   const settings = await getSupportSettings(env);
   const aiSettings = await getSupportAiSettings(env);
@@ -6846,6 +7590,12 @@ async function handleAdminSupportToggle(req, env) {
   const sup = await getSupportKey(env, key);
   if (!sup) return json({ error: "Key Support không tồn tại" }, 404);
   sup.disabled = !sup.disabled;
+  if (!sup.disabled) {
+    sup.auto_locked = false;
+    sup.silent_banned = false;
+    sup.violation_strikes = 0;
+    sup.lock_reason = "";
+  }
   await putSupportKey(env, key, sup);
   return json({ success: true, disabled: sup.disabled });
 }

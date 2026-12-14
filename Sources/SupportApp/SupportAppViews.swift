@@ -5,6 +5,10 @@ import PhotosUI
 import CoreImage
 import Vision
 
+extension SupportSealShards {
+    static let views: [UInt8] = [0x4B, 0x91, 0x2F, 0xE4, 0x6A, 0x1D, 0x83, 0xB2]
+}
+
 // ==============================================================================
 // MARK: - QT SUPPORT APP ENTRY & UNIVERSAL KEYBOARD DISMISS
 // ==============================================================================
@@ -154,10 +158,31 @@ struct QTSupportApp: App {
                 }
             }
             .supportDismissKeyboard()
+            .overlay {
+                if scenePhase != .active && store.authState == .authenticated {
+                    ZStack {
+                        Color(red: 0.04, green: 0.06, blue: 0.12)
+                            .opacity(0.96)
+                            .ignoresSafeArea()
+                        VStack(spacing: 12) {
+                            Image(systemName: "lock.shield.fill")
+                                .font(.system(size: 46))
+                                .foregroundColor(.cyan)
+                            Text("QT Support • Bảo Mật 5 Lớp")
+                                .font(.headline.bold())
+                                .foregroundColor(.white)
+                            Text("Nội dung được che tự động khi chuyển ứng dụng")
+                                .font(.caption)
+                                .foregroundColor(.white.opacity(0.7))
+                        }
+                    }
+                    .transition(.opacity)
+                }
+            }
             .onChange(of: scenePhase) { phase in
                 if phase == .active && store.authState == .authenticated {
+                    store.verifyOnForegroundResume()
                     Task {
-                        await store.pollAlertsOnce()
                         await store.loadTickets(showLoading: false)
                     }
                 } else if phase == .background && store.authState == .authenticated && store.backgroundSentinelOn {
@@ -1897,8 +1922,8 @@ struct SupportCreateUserKeyTab: View {
     @State private var keyToDeleteConfirm: String? = nil
 
     private let presets: [(label: String, d: Int, h: Int)] = [
-        ("1 Giờ", 0, 1), ("3 Giờ", 0, 3), ("12 Giờ", 0, 12),
-        ("1 Ngày", 1, 0), ("7 Ngày", 7, 0), ("1 Tháng", 30, 0), ("1 Năm", 365, 0)
+        ("1 Giờ", 0, 1), ("3 Giờ", 0, 3), ("6 Giờ", 0, 6), ("12 Giờ", 0, 12),
+        ("1 Ngày", 1, 0), ("3 Ngày", 3, 0), ("7 Ngày", 7, 0), ("1 Tháng", 30, 0), ("1 Năm", 365, 0)
     ]
 
     private func isPresetAllowed(_ p: (label: String, d: Int, h: Int)) -> Bool {
@@ -2098,7 +2123,7 @@ struct SupportCreateUserKeyTab: View {
                         VStack(alignment: .leading, spacing: 14) {
                             Text("Gia hạn thêm giờ cho Key: \(item.key ?? "")")
                                 .font(.subheadline.bold())
-                            Text("⏳ Tổng hạn Key sau gia hạn không được vượt quá hạn Key Support của bạn (tối đa \(store.maxCreatableLabel)).")
+                            Text("⏳ Tổng hạn Key sau gia hạn không được vượt quá trần tối đa cho phép (\(store.maxCreatableLabel)).")
                                 .font(.caption)
                                 .foregroundColor(.orange)
                             TextField("Số giờ cộng thêm (VD: 24 = 1 ngày)", text: $extendHoursInput)
@@ -2292,23 +2317,74 @@ struct SupportCreateUserKeyTab: View {
         .buttonStyle(.plain)
     }
 
+    private var supportQuotaCard: some View {
+        let exhausted = store.isQuotaExhausted
+        let accent: Color = exhausted ? .red : (store.hasKeyCountQuota && store.quotaProgressRatio >= 0.8 ? .orange : .cyan)
+        return VStack(alignment: .leading, spacing: 9) {
+            HStack {
+                Label(
+                    store.hasKeyCountQuota
+                        ? "Hạn Mức: Đã tạo \(store.createdKeysUsed)/\(store.maxCreatedKeys) Key"
+                        : "Hạn Mức: Không giới hạn (Đã tạo \(store.createdKeysUsed) Key)",
+                    systemImage: exhausted ? "exclamationmark.octagon.fill" : "speedometer"
+                )
+                .font(.system(size: 12.5, weight: .heavy, design: .rounded))
+                .foregroundColor(accent)
+                Spacer()
+                if store.hasKeyCountQuota {
+                    Text(exhausted ? "HẾT LƯỢT" : "Còn \(max(0, store.remainingCreatableKeys))")
+                        .font(.system(size: 10, weight: .black, design: .rounded))
+                        .foregroundColor(accent)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(accent.opacity(0.16), in: Capsule())
+                }
+            }
+
+            if store.hasKeyCountQuota {
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(Color.secondary.opacity(0.18))
+                        Capsule()
+                            .fill(accent)
+                            .frame(width: max(0, geo.size.width * CGFloat(store.quotaProgressRatio)))
+                    }
+                }
+                .frame(height: 7)
+            }
+
+            HStack(spacing: 6) {
+                Image(systemName: "clock.fill")
+                    .font(.caption)
+                    .foregroundColor(.orange)
+                Text("Thời hạn tối đa mỗi Key: \(store.maxCreatableLabel) • Chỉ riêng bạn nhận đơn hỗ trợ từ Key bạn tạo.")
+                    .font(.caption2.bold())
+                    .foregroundColor(.orange)
+            }
+
+            if exhausted {
+                Text("⛔ Key Support đã dùng hết hạn mức tạo Key (xóa Key cũ không cộng lại lượt). Liên hệ Admin để cấp thêm.")
+                    .font(.caption2.bold())
+                    .foregroundColor(.red)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(accent.opacity(0.28), lineWidth: 1)
+        )
+    }
+
     private var createKeyFormBody: some View {
         ScrollView(showsIndicators: false) {
             VStack(spacing: 14) {
-                // Thông báo giới hạn thời hạn Key Support
-                HStack(spacing: 8) {
-                    Image(systemName: "clock.fill")
-                        .foregroundColor(.orange)
-                    Text("Giới hạn tạo Key: bằng hoặc thấp hơn hạn Key Support của bạn (tối đa \(store.maxCreatableLabel)). Chỉ riêng bạn nhận đơn hỗ trợ từ Key bạn tạo.")
-                        .font(.caption.bold())
-                        .foregroundColor(.orange)
-                }
-                .padding(11)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                supportQuotaCard
 
                 VStack(alignment: .leading, spacing: 12) {
-                    Text("CHỌN NHANH THỜI HẠN KEY (≤ \(store.maxCreatableLabel))")
+                    Text("CHỌN NHANH THỜI HẠN KEY (TỐI ĐA ≤ \(store.maxCreatableLabel))")
                         .font(.system(size: 10.5, weight: .bold))
                         .foregroundStyle(.secondary)
 
@@ -2407,18 +2483,30 @@ struct SupportCreateUserKeyTab: View {
 
                 Button {
                     SupportKeyboardObserver.hide()
+                    if store.isQuotaExhausted {
+                        store.createKeyError = "⛔ Bạn đã dùng hết hạn mức tạo Key (\(store.createdKeysUsed)/\(store.maxCreatedKeys) Key)!"
+                        return
+                    }
                     let d = max(0, Int(daysStr) ?? 0)
                     let h = max(0, Int(hoursStr) ?? 0)
                     let q = min(20, max(1, Int(qtyStr) ?? 1))
                     let mDev = min(20, max(1, Int(maxDevStr) ?? 1))
+                    if store.hasKeyCountQuota && q > store.remainingCreatableKeys {
+                        store.createKeyError = "⛔ Bạn chỉ còn được tạo tối đa \(max(0, store.remainingCreatableKeys)) Key nữa (đã dùng \(store.createdKeysUsed)/\(store.maxCreatedKeys))!"
+                        return
+                    }
                     let features = isFullFeatures ? ["all"] : Array(selectedFeatureIds).sorted()
                     guard isFullFeatures || !features.isEmpty else {
                         store.createKeyError = "Vui lòng chọn ít nhất 1 chức năng cho Key lẻ!"
                         return
                     }
                     let reqMs = Double((d * 24 + h) * 3600) * 1000.0
+                    if reqMs <= 0 {
+                        store.createKeyError = "Thời hạn Key phải lớn hơn 0 (nhập Ngày hoặc Giờ)!"
+                        return
+                    }
                     if store.maxCreatableMs > 0 && reqMs > store.maxCreatableMs {
-                        store.createKeyError = "⛔ Chỉ được tạo Key bằng hoặc thấp hơn hạn Key Support của bạn (tối đa \(store.maxCreatableLabel))!"
+                        store.createKeyError = "⛔ Thời hạn mỗi Key không được vượt quá mức cho phép (tối đa \(store.maxCreatableLabel))!"
                         return
                     }
                     Task {
@@ -2437,19 +2525,27 @@ struct SupportCreateUserKeyTab: View {
                 } label: {
                     HStack(spacing: 8) {
                         if store.isCreatingKeys { ProgressView().tint(.white) }
-                        else { Image(systemName: "plus.circle.fill") }
-                        Text(store.isCreatingKeys ? "ĐANG TẠO KEY..." : "TẠO KEY KHÁCH & XUẤT MÃ QR")
+                        else { Image(systemName: store.isQuotaExhausted ? "lock.fill" : "plus.circle.fill") }
+                        Text(
+                            store.isCreatingKeys
+                                ? "ĐANG TẠO KEY..."
+                                : (store.isQuotaExhausted ? "ĐÃ HẾT HẠN MỨC TẠO KEY" : "TẠO KEY KHÁCH & XUẤT MÃ QR")
+                        )
                             .font(.system(size: 14.5, weight: .black, design: .rounded))
                     }
                     .foregroundColor(.white)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 15)
                     .background(
-                        LinearGradient(colors: [.cyan, .indigo], startPoint: .leading, endPoint: .trailing),
+                        LinearGradient(
+                            colors: store.isQuotaExhausted ? [.gray, .secondary] : [.cyan, .indigo],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        ),
                         in: RoundedRectangle(cornerRadius: 15, style: .continuous)
                     )
                 }
-                .disabled(store.isCreatingKeys)
+                .disabled(store.isCreatingKeys || store.isQuotaExhausted)
 
                 if let res = store.lastCreatedKeysResult, let keys = res.keys, !keys.isEmpty {
                     VStack(alignment: .leading, spacing: 10) {
@@ -2563,10 +2659,34 @@ struct SupportProfileAndSentinelTab: View {
                             permPill("🛠️ Reset/Mở Key", active: store.permissions.canManageKeys)
                         }
                         .padding(.top, 4)
+
+                        Divider().padding(.vertical, 2)
+
+                        HStack {
+                            Text("📦 Hạn mức tạo Key:")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text(store.hasKeyCountQuota ? "\(store.createdKeysUsed)/\(store.maxCreatedKeys) Key" : "\(store.createdKeysUsed) / Không giới hạn")
+                                .font(.caption.bold())
+                                .foregroundColor(store.isQuotaExhausted ? .red : .cyan)
+                        }
+
+                        HStack {
+                            Text("⏳ Thời hạn tối đa / Key:")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text(store.maxCreatableLabel)
+                                .font(.caption.bold())
+                                .foregroundColor(.orange)
+                        }
                     }
                     .padding(16)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(Color(UIColor.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+
+                    supportSecurityShieldCard
 
                     VStack(alignment: .leading, spacing: 12) {
                         Toggle(isOn: $store.backgroundSentinelOn) {
@@ -2661,6 +2781,34 @@ struct SupportProfileAndSentinelTab: View {
                 if pushUrlInput.isEmpty { pushUrlInput = store.personalPushUrl }
             }
         }
+    }
+
+    private var supportSecurityShieldCard: some View {
+        let sealShort = String(SupportIntegrityAuditor.shared.computeSupportCodeSeal().prefix(12)).uppercased()
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label("Khiên Bảo Mật Tối Đa", systemImage: "checkmark.shield.fill")
+                    .font(.system(size: 14, weight: .bold, design: .rounded))
+                    .foregroundColor(.green)
+                Spacer()
+                Text(store.securityLevelBadge)
+                    .font(.system(size: 9.5, weight: .black, design: .monospaced))
+                    .foregroundColor(.green)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Color.green.opacity(0.15), in: Capsule())
+            }
+            Text("• Keychain AES-256-GCM ThisDeviceOnly (Zero Plaintext)\n• Mã hóa AES-GCM + HMAC + X-QT-Proof + X-QT-Seal (Lớp 5)\n• Anti-Debug / Anti-Frida / Anti-MITM Proxy / Anti-Clock-Skew\n• Màn chắn bảo mật tự động che nội dung khi chuyển ứng dụng")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Text("Code Seal Fingerprint: \(sealShort)…")
+                .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                .foregroundColor(.cyan)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(UIColor.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
 
     private func permPill(_ label: String, active: Bool) -> some View {
