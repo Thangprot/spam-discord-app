@@ -2701,20 +2701,15 @@ function renderAdminDashboardPage(csrfToken) {
     <div class="card">
       <h2>📲 Nâng Cấp Cài Đè Bản Core Native IPA (Tùy Chọn — Cài Đè Trực Tiếp Không Xóa App Cũ)</h2>
       <p class="desc">Chỉ cần điền khi bạn có build file <code>.ipa</code> mới chứa giao diện Swift mới. Cloudflare tự động tạo <code>manifest.plist</code> cài đè OTA chuẩn iOS + link cài đè 1 chạm cho TrollStore / SideStore / AltStore / Feather / ESign (giữ nguyên 100% Key &amp; Token của khách!).</p>
-      <div class="grid-3" style="margin-bottom:10px;">
+      <div class="grid-3" style="margin-bottom:14px;">
         <div>
           <label>Mã Core Build IPA (Mặc định: 200)</label>
           <input type="number" id="otaNativeBuild" value="200" min="100" max="999999">
         </div>
         <div style="grid-column: span 2;">
-          <label>Link File .IPA Hoặc Link GitHub Actions Artifact (.zip — Tự Giải Nén Ra .IPA!)</label>
-          <input type="text" id="otaIpaUrl" placeholder="https://github.com/owner/repo/actions/runs/.../artifacts/... hoặc https://.../Discord.ipa">
+          <label>Link Trực Tiếp File .IPA (HTTPS — Để trống nếu chỉ cập nhật nóng)</label>
+          <input type="text" id="otaIpaUrl" placeholder="https://.../Discord.ipa (tùy chọn)">
         </div>
-      </div>
-
-      <div style="margin-bottom:14px;">
-        <label>🔑 GitHub Personal Access Token (Tùy chọn — chỉ cần nếu Repo Private, lưu 100% trên Cloudflare, không gửi về app)</label>
-        <input type="password" id="otaGithubPat" placeholder="ghp_... hoặc github_pat_... (để trống nếu Repo Public)">
       </div>
 
       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px;">
@@ -3180,8 +3175,6 @@ function renderAdminDashboardPage(csrfToken) {
         : '';
       document.getElementById('otaNativeBuild').value = ota.native_build_number || 200;
       document.getElementById('otaIpaUrl').value = ota.ipa_download_url || '';
-      const patEl = document.getElementById('otaGithubPat');
-      if (patEl) patEl.value = ota.github_pat || '';
       const ui = d.ui_bundle || {};
       document.getElementById('uiAppName').value = ui.app_name || '';
       document.getElementById('uiAppTagline').value = ui.app_tagline || '';
@@ -3250,7 +3243,6 @@ function renderAdminDashboardPage(csrfToken) {
         extra_game_presets: extraGames,
         native_build_number: parseInt(document.getElementById('otaNativeBuild').value, 10) || 200,
         ipa_download_url: document.getElementById('otaIpaUrl').value.trim(),
-        github_pat: (document.getElementById('otaGithubPat')?.value || '').trim(),
         hotfix: {
           client_build_number: parseInt(document.getElementById('otaBuildNum').value, 10) || 305000,
           opus_bitrate: parseInt(document.getElementById('otaBitrate').value, 10) || 256000,
@@ -7723,7 +7715,6 @@ const DEFAULT_OTA_RELEASE = {
   maintenance_message: "🚧 Chức năng này đang được Admin nâng cấp / sửa lỗi, sẽ mở lại sau ít phút!",
   extra_game_presets: [],
   ipa_download_url: "",
-  github_pat: "",
   bundle_id: "com.quocthang.discord",
   app_title: "Quoc Thang Studio",
   released_at: 0,
@@ -7775,7 +7766,6 @@ function normalizeOtaRelease(raw) {
   }
   const rawIpa = String(src.ipa_download_url || "").trim();
   const cleanIpa = rawIpa.startsWith("https://") ? rawIpa.slice(0, 600) : "";
-  const cleanGhPat = String(src.github_pat || "").trim().slice(0, 260);
 
   return {
     enabled: src.enabled !== false,
@@ -7790,7 +7780,6 @@ function normalizeOtaRelease(raw) {
     maintenance_message: String(src.maintenance_message || DEFAULT_OTA_RELEASE.maintenance_message).trim().slice(0, 240) || DEFAULT_OTA_RELEASE.maintenance_message,
     extra_game_presets: cleanGames,
     ipa_download_url: cleanIpa,
-    github_pat: cleanGhPat,
     bundle_id: String(src.bundle_id || "com.quocthang.discord").trim().slice(0, 80) || "com.quocthang.discord",
     app_title: String(src.app_title || "Quoc Thang Studio").trim().slice(0, 80) || "Quoc Thang Studio",
     released_at: Number(src.released_at) || 0,
@@ -7881,8 +7870,6 @@ async function getOtaUpdatedDevicesCount(env, rev) {
   return 0;
 }
 
-const MEM_GH_OTA_TOKENS = new Map(); // id -> { record, expSec }
-
 function isSafePublicHttpsUrl(rawUrl) {
   try {
     const u = new URL(String(rawUrl || "").trim());
@@ -7896,644 +7883,7 @@ function isSafePublicHttpsUrl(rawUrl) {
   }
 }
 
-function parseGitHubUpdateInput(rawUrl) {
-  const s = String(rawUrl || "").trim();
-  if (!isSafePublicHttpsUrl(s)) return null;
-  let u;
-  try { u = new URL(s); } catch { return null; }
-  const host = u.hostname.toLowerCase();
-  const path = u.pathname.replace(/\/+$/, "");
-
-  // 1) https://github.com/{owner}/{repo}/actions/runs/{run_id}/artifacts/{artifact_id}
-  if (host === "github.com" || host === "www.github.com") {
-    let m = path.match(/^\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/actions\/runs\/(\d+)\/artifacts\/(\d+)$/);
-    if (m) {
-      return { kind: "github_artifact", owner: m[1], repo: m[2], run_id: m[3], artifact_id: m[4], raw_url: s };
-    }
-    // 2) https://github.com/{owner}/{repo}/suites/{suite_id}/artifacts/{artifact_id}
-    m = path.match(/^\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/suites\/(\d+)\/artifacts\/(\d+)$/);
-    if (m) {
-      return { kind: "github_artifact", owner: m[1], repo: m[2], suite_id: m[3], artifact_id: m[4], raw_url: s };
-    }
-    // 3) https://github.com/{owner}/{repo}/actions/runs/{run_id}
-    m = path.match(/^\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/actions\/runs\/(\d+)$/);
-    if (m) {
-      return { kind: "github_run", owner: m[1], repo: m[2], run_id: m[3], raw_url: s };
-    }
-    // 4) https://github.com/{owner}/{repo}/releases/download/...
-    if (/^\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/releases\/download\//.test(path)) {
-      return { kind: path.toLowerCase().endsWith(".ipa") ? "direct_ipa" : "direct_zip", url: s, raw_url: s };
-    }
-    // 5) https://github.com/{owner}/{repo} (hoặc /actions, /releases)
-    m = path.match(/^\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)(?:\/(?:actions|releases(?:\/latest)?))?$/);
-    if (m) {
-      return { kind: "github_repo", owner: m[1], repo: m[2], raw_url: s };
-    }
-  }
-
-  // 6) https://api.github.com/repos/{owner}/{repo}/actions/artifacts/{artifact_id}/zip
-  if (host === "api.github.com") {
-    const m = path.match(/^\/repos\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/actions\/artifacts\/(\d+)(?:\/zip)?$/);
-    if (m) {
-      return { kind: "github_artifact", owner: m[1], repo: m[2], artifact_id: m[3], raw_url: s };
-    }
-  }
-
-  // 7) https://nightly.link/...
-  if (host === "nightly.link") {
-    return { kind: "direct_zip", url: s, raw_url: s };
-  }
-
-  // 8) Link HTTPS trực tiếp (.zip hoặc .ipa)
-  if (path.toLowerCase().endsWith(".zip")) {
-    return { kind: "direct_zip", url: s, raw_url: s };
-  }
-  if (path.toLowerCase().endsWith(".ipa")) {
-    return { kind: "direct_ipa", url: s, raw_url: s };
-  }
-  return { kind: "direct_zip", url: s, raw_url: s };
-}
-
-function buildGitHubApiHeaders(ghToken) {
-  const h = {
-    "Accept": "application/vnd.github+json",
-    "User-Agent": "QuocThangStudio-OTA/2.0",
-    "X-GitHub-Api-Version": "2022-11-28",
-  };
-  if (ghToken) h["Authorization"] = `Bearer ${ghToken}`;
-  return h;
-}
-
-async function fetchFollowingGitHubRedirect(targetUrl, useGhAuth, ghToken, extraHeaders = {}, method = "GET") {
-  const firstHeaders = {
-    "User-Agent": "QuocThangStudio-OTA/2.0",
-    ...(useGhAuth ? buildGitHubApiHeaders(ghToken) : {}),
-    ...extraHeaders,
-  };
-  let curUrl = targetUrl;
-  let curHeaders = firstHeaders;
-  for (let hop = 0; hop < 6; hop++) {
-    const resp = await fetch(curUrl, { method, headers: curHeaders, redirect: "manual" });
-    if (resp.status >= 300 && resp.status < 400) {
-      const loc = resp.headers.get("Location") || resp.headers.get("location");
-      if (!loc) return { resp, finalUrl: curUrl };
-      const nextUrl = new URL(loc, curUrl).toString();
-      if (!isSafePublicHttpsUrl(nextUrl)) {
-        return { resp: new Response("Unsafe redirect blocked", { status: 403 }), finalUrl: curUrl };
-      }
-      curUrl = nextUrl;
-      // Tuyệt đối không chuyển tiếp header Authorization sang Azure Blob / CDN SAS URL!
-      curHeaders = { "User-Agent": "QuocThangStudio-OTA/2.0", ...extraHeaders };
-      continue;
-    }
-    return { resp, finalUrl: curUrl };
-  }
-  return { resp: new Response("Too many redirects", { status: 502 }), finalUrl: curUrl };
-}
-
-function pickBestIpaArtifact(artifacts) {
-  const valid = (Array.isArray(artifacts) ? artifacts : []).filter(a => a && a.expired !== true);
-  if (!valid.length) return null;
-  const preferred = valid.find(a => /discord/i.test(a.name || "") && !/support/i.test(a.name || ""));
-  if (preferred) return preferred;
-  const anyIpa = valid.find(a => /ipa/i.test(a.name || "") && !/support/i.test(a.name || ""));
-  return anyIpa || valid[0];
-}
-
-async function resolveGitHubDownloadPlan(parsed, ghToken) {
-  if (!parsed) return { ok: false, error: "Link GitHub hoặc link tải không hợp lệ (bắt buộc HTTPS)." };
-
-  if (parsed.kind === "direct_ipa") {
-    const fileName = decodeURIComponent((new URL(parsed.url).pathname.split("/").pop() || "Discord.ipa")).replace(/[^A-Za-z0-9._-]/g, "_") || "Discord.ipa";
-    return {
-      ok: true,
-      source_kind: "direct_ipa",
-      source_label: "File .IPA trực tiếp",
-      artifact_name: fileName,
-      ipa_filename: fileName.toLowerCase().endsWith(".ipa") ? fileName : `${fileName}.ipa`,
-      archive_size_bytes: 0,
-      candidates: [{ url: parsed.url, use_gh_auth: false, is_raw_ipa: true }],
-      direct_zip_url: parsed.url,
-    };
-  }
-
-  if (parsed.kind === "direct_zip") {
-    const rawName = decodeURIComponent((new URL(parsed.url).pathname.split("/").pop() || "Discord-IPA.zip"));
-    return {
-      ok: true,
-      source_kind: "direct_zip",
-      source_label: "File .ZIP (tự động giải nén ra .IPA)",
-      artifact_name: rawName,
-      ipa_filename: "Discord.ipa",
-      archive_size_bytes: 0,
-      candidates: [{ url: parsed.url, use_gh_auth: false, is_raw_ipa: false }],
-      direct_zip_url: parsed.url,
-    };
-  }
-
-  const owner = parsed.owner;
-  const repo = parsed.repo;
-  let artifactId = parsed.artifact_id || "";
-  let runId = parsed.run_id || "";
-  let artifactName = "Discord-IPA";
-  let archiveSize = 0;
-
-  if (parsed.kind === "github_run") {
-    const apiRes = await fetch(
-      `https://api.github.com/repos/${owner}/${repo}/actions/runs/${runId}/artifacts`,
-      { headers: buildGitHubApiHeaders(ghToken) }
-    );
-    if (!apiRes.ok) {
-      return {
-        ok: false,
-        error: apiRes.status === 404 || apiRes.status === 401 || apiRes.status === 403
-          ? "Không đọc được danh sách Artifact từ GitHub Run này. Nếu Repo đang ở chế độ Riêng tư (Private), hãy nhập GitHub Token!"
-          : `GitHub API trả về mã lỗi ${apiRes.status}.`,
-      };
-    }
-    const data = await apiRes.json().catch(() => ({}));
-    const picked = pickBestIpaArtifact(data.artifacts);
-    if (!picked) {
-      return { ok: false, error: "Không tìm thấy Artifact còn hạn nào trong lần build GitHub Actions này!" };
-    }
-    artifactId = String(picked.id);
-    artifactName = String(picked.name || "Discord-IPA");
-    archiveSize = Number(picked.size_in_bytes || 0);
-  } else if (parsed.kind === "github_repo") {
-    const apiRes = await fetch(
-      `https://api.github.com/repos/${owner}/${repo}/actions/artifacts?per_page=25`,
-      { headers: buildGitHubApiHeaders(ghToken) }
-    );
-    if (apiRes.ok) {
-      const data = await apiRes.json().catch(() => ({}));
-      const picked = pickBestIpaArtifact(data.artifacts);
-      if (picked) {
-        artifactId = String(picked.id);
-        artifactName = String(picked.name || "Discord-IPA");
-        archiveSize = Number(picked.size_in_bytes || 0);
-        if (picked.workflow_run && picked.workflow_run.id) runId = String(picked.workflow_run.id);
-      }
-    }
-    if (!artifactId) {
-      // Thử fallback sang GitHub Releases Latest (.ipa hoặc .zip)
-      const relRes = await fetch(
-        `https://api.github.com/repos/${owner}/${repo}/releases/latest`,
-        { headers: buildGitHubApiHeaders(ghToken) }
-      );
-      if (relRes.ok) {
-        const rel = await relRes.json().catch(() => ({}));
-        const assets = Array.isArray(rel.assets) ? rel.assets : [];
-        const ipaAsset = assets.find(a => /\.ipa$/i.test(a.name || "")) || assets.find(a => /\.zip$/i.test(a.name || ""));
-        if (ipaAsset && ipaAsset.browser_download_url) {
-          const isIpa = /\.ipa$/i.test(ipaAsset.name || "");
-          return {
-            ok: true,
-            source_kind: isIpa ? "direct_ipa" : "direct_zip",
-            source_label: `GitHub Release ${rel.tag_name || "Latest"}`,
-            artifact_name: ipaAsset.name,
-            ipa_filename: isIpa ? ipaAsset.name : "Discord.ipa",
-            archive_size_bytes: Number(ipaAsset.size || 0),
-            candidates: [{ url: ipaAsset.browser_download_url, use_gh_auth: false, is_raw_ipa: isIpa }],
-            direct_zip_url: ipaAsset.browser_download_url,
-          };
-        }
-      }
-      return { ok: false, error: "Không tìm thấy Artifact bản build nào còn hạn trong kho GitHub này (hoặc Repo ở chế độ Riêng tư cần GitHub Token)." };
-    }
-  } else if (parsed.kind === "github_artifact") {
-    try {
-      const metaRes = await fetch(
-        `https://api.github.com/repos/${owner}/${repo}/actions/artifacts/${artifactId}`,
-        { headers: buildGitHubApiHeaders(ghToken) }
-      );
-      if (metaRes.ok) {
-        const meta = await metaRes.json().catch(() => ({}));
-        if (meta.expired === true) {
-          return { ok: false, error: "Link GitHub Artifact này đã hết hạn trên GitHub (>90 ngày). Hãy lấy link bản build mới hơn!" };
-        }
-        if (meta.name) artifactName = String(meta.name);
-        if (meta.size_in_bytes) archiveSize = Number(meta.size_in_bytes);
-        if (!runId && meta.workflow_run && meta.workflow_run.id) runId = String(meta.workflow_run.id);
-      }
-    } catch {}
-  }
-
-  const candidates = [];
-  if (ghToken) {
-    candidates.push({
-      url: `https://api.github.com/repos/${owner}/${repo}/actions/artifacts/${artifactId}/zip`,
-      use_gh_auth: true,
-      is_raw_ipa: false,
-    });
-  }
-  const nightlyArtifactUrl = `https://nightly.link/${owner}/${repo}/actions/artifacts/${artifactId}.zip`;
-  candidates.push({
-    url: nightlyArtifactUrl,
-    use_gh_auth: false,
-    is_raw_ipa: false,
-  });
-  if (runId && artifactName) {
-    candidates.push({
-      url: `https://nightly.link/${owner}/${repo}/actions/runs/${runId}/${encodeURIComponent(artifactName)}.zip`,
-      use_gh_auth: false,
-      is_raw_ipa: false,
-    });
-  }
-
-  const ipaFilename = /support/i.test(artifactName) ? "QTSupport.ipa" : "Discord.ipa";
-  return {
-    ok: true,
-    source_kind: "github_artifact",
-    source_label: `GitHub Actions • ${owner}/${repo} #${artifactId}`,
-    owner,
-    repo,
-    run_id: runId,
-    artifact_id: artifactId,
-    artifact_name: artifactName,
-    ipa_filename: ipaFilename,
-    archive_size_bytes: archiveSize,
-    candidates,
-    direct_zip_url: nightlyArtifactUrl,
-  };
-}
-
-// ---------- Zero-RAM Streaming PKZIP Central Directory Parser + .IPA Extractor ----------
-function readU16LE(b, o) { return b[o] | (b[o + 1] << 8); }
-function readU32LE(b, o) { return (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) >>> 0; }
-function readU64LE(b, o) {
-  const lo = readU32LE(b, o);
-  const hi = readU32LE(b, o + 4);
-  return hi * 4294967296 + lo;
-}
-
-function parseZipCentralDirectoryForIpa(tailBytes, totalZipSize) {
-  if (!tailBytes || tailBytes.length < 22) return null;
-  let eocdPos = -1;
-  const minPos = Math.max(0, tailBytes.length - 65557);
-  for (let i = tailBytes.length - 22; i >= minPos; i--) {
-    if (readU32LE(tailBytes, i) === 0x06054b50) {
-      eocdPos = i;
-      break;
-    }
-  }
-  if (eocdPos < 0) return null;
-
-  let cdSize = readU32LE(tailBytes, eocdPos + 12);
-  let cdOffset = readU32LE(tailBytes, eocdPos + 16);
-  const tailStartOffset = totalZipSize - tailBytes.length;
-
-  // Hỗ trợ ZIP64 EOCD Locator (0x07064b50) ngay trước EOCD
-  if ((cdOffset === 0xffffffff || cdSize === 0xffffffff) && eocdPos >= 20 && readU32LE(tailBytes, eocdPos - 20) === 0x07064b50) {
-    const zip64EocdOffset = readU64LE(tailBytes, eocdPos - 12);
-    const zPos = zip64EocdOffset - tailStartOffset;
-    if (zPos >= 0 && zPos + 56 <= tailBytes.length && readU32LE(tailBytes, zPos) === 0x06064b50) {
-      cdSize = readU64LE(tailBytes, zPos + 40);
-      cdOffset = readU64LE(tailBytes, zPos + 48);
-    }
-  }
-
-  const cdStart = cdOffset - tailStartOffset;
-  if (cdStart < 0 || cdStart >= tailBytes.length) return null;
-
-  const entries = [];
-  let pos = cdStart;
-  const cdEnd = Math.min(tailBytes.length, cdStart + cdSize);
-  while (pos + 46 <= cdEnd && readU32LE(tailBytes, pos) === 0x02014b50) {
-    const method = readU16LE(tailBytes, pos + 10);
-    let compSize = readU32LE(tailBytes, pos + 20);
-    let uncompSize = readU32LE(tailBytes, pos + 24);
-    const nameLen = readU16LE(tailBytes, pos + 28);
-    const extraLen = readU16LE(tailBytes, pos + 30);
-    const commentLen = readU16LE(tailBytes, pos + 32);
-    let localOffset = readU32LE(tailBytes, pos + 42);
-    if (pos + 46 + nameLen + extraLen > tailBytes.length) break;
-
-    const name = dec.decode(tailBytes.subarray(pos + 46, pos + 46 + nameLen));
-    // Đọc ZIP64 extra field (0x0001) nếu có field 0xFFFFFFFF
-    let exPos = pos + 46 + nameLen;
-    const exEnd = exPos + extraLen;
-    while (exPos + 4 <= exEnd) {
-      const hdrId = readU16LE(tailBytes, exPos);
-      const dataSz = readU16LE(tailBytes, exPos + 2);
-      exPos += 4;
-      if (hdrId === 0x0001 && exPos + dataSz <= exEnd) {
-        let p = exPos;
-        if (uncompSize === 0xffffffff && p + 8 <= exPos + dataSz) { uncompSize = readU64LE(tailBytes, p); p += 8; }
-        if (compSize === 0xffffffff && p + 8 <= exPos + dataSz) { compSize = readU64LE(tailBytes, p); p += 8; }
-        if (localOffset === 0xffffffff && p + 8 <= exPos + dataSz) { localOffset = readU64LE(tailBytes, p); p += 8; }
-      }
-      exPos += dataSz;
-    }
-
-    entries.push({ name, method, compSize, uncompSize, localOffset });
-    pos += 46 + nameLen + extraLen + commentLen;
-  }
-
-  const ipaEntries = entries.filter(e =>
-    !e.name.startsWith("__MACOSX/") &&
-    !e.name.endsWith("/") &&
-    e.name.toLowerCase().endsWith(".ipa")
-  );
-  if (ipaEntries.length > 0) {
-    const picked = ipaEntries.find(e => /discord\.ipa$/i.test(e.name)) || ipaEntries[0];
-    return { alreadyIpa: false, entry: picked };
-  }
-  // Nếu chính file .zip đã là 1 file .ipa (chứa Payload/*.app/...) -> trả thẳng!
-  if (entries.some(e => e.name.startsWith("Payload/"))) {
-    return { alreadyIpa: true };
-  }
-  return null;
-}
-
-function makeFixedSliceStream(sourceBody, skipBytes, maxEmitBytes) {
-  let toSkip = skipBytes;
-  let remaining = maxEmitBytes; // -1 = unlimited
-  const reader = sourceBody.getReader();
-  return new ReadableStream({
-    async pull(controller) {
-      while (true) {
-        if (remaining === 0) {
-          try { await reader.cancel(); } catch {}
-          controller.close();
-          return;
-        }
-        const { value, done } = await reader.read();
-        if (done) {
-          controller.close();
-          return;
-        }
-        let chunk = value;
-        if (toSkip > 0) {
-          if (chunk.byteLength <= toSkip) {
-            toSkip -= chunk.byteLength;
-            continue;
-          }
-          chunk = chunk.subarray(toSkip);
-          toSkip = 0;
-        }
-        if (remaining > 0 && chunk.byteLength > remaining) {
-          chunk = chunk.subarray(0, remaining);
-        }
-        if (remaining > 0) remaining -= chunk.byteLength;
-        if (chunk.byteLength > 0) {
-          controller.enqueue(chunk);
-          return;
-        }
-      }
-    },
-    async cancel() {
-      try { await reader.cancel(); } catch {}
-    },
-  });
-}
-
-async function readExactPrefixFromStream(body, minBytes) {
-  const reader = body.getReader();
-  const chunks = [];
-  let total = 0;
-  let eof = false;
-  while (total < minBytes) {
-    const { value, done } = await reader.read();
-    if (done) { eof = true; break; }
-    chunks.push(value);
-    total += value.byteLength;
-  }
-  const merged = new Uint8Array(total);
-  let off = 0;
-  for (const c of chunks) { merged.set(c, off); off += c.byteLength; }
-
-  const restStream = new ReadableStream({
-    async pull(controller) {
-      if (eof) { controller.close(); return; }
-      const { value, done } = await reader.read();
-      if (done) { controller.close(); return; }
-      controller.enqueue(value);
-    },
-    async cancel() {
-      try { await reader.cancel(); } catch {}
-    },
-  });
-  return { prefix: merged, restStream };
-}
-
-function prependBytesToStream(firstChunk, restStream) {
-  let sentFirst = false;
-  const reader = restStream.getReader();
-  return new ReadableStream({
-    async pull(controller) {
-      if (!sentFirst) {
-        sentFirst = true;
-        if (firstChunk && firstChunk.byteLength > 0) {
-          controller.enqueue(firstChunk);
-          return;
-        }
-      }
-      const { value, done } = await reader.read();
-      if (done) { controller.close(); return; }
-      controller.enqueue(value);
-    },
-    async cancel() {
-      try { await reader.cancel(); } catch {}
-    },
-  });
-}
-
-async function streamExtractedIpaFromCandidate(candidate, ghToken, headOnly, preferredFilename) {
-  // Nếu đã là link .ipa trực tiếp -> chuyển tiếp luồng nguyên bản
-  if (candidate.is_raw_ipa) {
-    const { resp } = await fetchFollowingGitHubRedirect(candidate.url, candidate.use_gh_auth, ghToken, {}, headOnly ? "HEAD" : "GET");
-    if (!resp.ok) return { ok: false, status: resp.status };
-    const headers = new Headers({
-      "Content-Type": "application/octet-stream",
-      "Content-Disposition": `attachment; filename="${preferredFilename || "Discord.ipa"}"`,
-      "Cache-Control": "no-store",
-    });
-    const cl = resp.headers.get("Content-Length");
-    if (cl) headers.set("Content-Length", cl);
-    return { ok: true, response: new Response(headOnly ? null : resp.body, { status: 200, headers }) };
-  }
-
-  // Bước 1: Thử đọc 64KB cuối của file .ZIP bằng Range request để lấy Central Directory chính xác (xử lý 100% actions/upload-artifact@v4!)
-  const tailAttempt = await fetchFollowingGitHubRedirect(candidate.url, candidate.use_gh_auth, ghToken, { Range: "bytes=-65536" }, "GET");
-  if (!tailAttempt.resp.ok && tailAttempt.resp.status !== 206) {
-    return { ok: false, status: tailAttempt.resp.status };
-  }
-
-  const finalZipUrl = tailAttempt.finalUrl;
-  let parsedCd = null;
-  let totalZipSize = 0;
-
-  if (tailAttempt.resp.status === 206) {
-    const cr = tailAttempt.resp.headers.get("Content-Range") || "";
-    const m = cr.match(/\/(\d+)$/);
-    totalZipSize = m ? parseInt(m[1], 10) : 0;
-    const tailBuf = new Uint8Array(await tailAttempt.resp.arrayBuffer());
-    if (totalZipSize <= 0) totalZipSize = tailBuf.byteLength;
-    parsedCd = parseZipCentralDirectoryForIpa(tailBuf, totalZipSize);
-  } else {
-    // Máy chủ nguồn không hỗ trợ Range -> đọc trực tiếp Local File Header từ stream 200 OK!
-    if (headOnly) {
-      try { await tailAttempt.resp.body?.cancel(); } catch {}
-      return {
-        ok: true,
-        response: new Response(null, {
-          status: 200,
-          headers: {
-            "Content-Type": "application/octet-stream",
-            "Content-Disposition": `attachment; filename="${preferredFilename || "Discord.ipa"}"`,
-            "Cache-Control": "no-store",
-          },
-        }),
-      };
-    }
-    const { prefix, restStream } = await readExactPrefixFromStream(tailAttempt.resp.body, 512);
-    if (prefix.length >= 30 && readU32LE(prefix, 0) === 0x04034b50) {
-      const method = readU16LE(prefix, 8);
-      const compSize = readU32LE(prefix, 18);
-      const uncompSize = readU32LE(prefix, 22);
-      const nameLen = readU16LE(prefix, 26);
-      const extraLen = readU16LE(prefix, 28);
-      const dataOff = 30 + nameLen + extraLen;
-      const entryName = dec.decode(prefix.subarray(30, Math.min(prefix.length, 30 + nameLen)));
-      if (entryName.startsWith("Payload/")) {
-        const fullBody = prependBytesToStream(prefix, restStream);
-        return {
-          ok: true,
-          response: new Response(fullBody, {
-            status: 200,
-            headers: {
-              "Content-Type": "application/octet-stream",
-              "Content-Disposition": `attachment; filename="${preferredFilename || "Discord.ipa"}"`,
-              "Cache-Control": "no-store",
-            },
-          }),
-        };
-      }
-      const cleanName = entryName.split("/").pop().replace(/[^A-Za-z0-9._-]/g, "_") || preferredFilename || "Discord.ipa";
-      const remainingFirst = prefix.subarray(Math.min(prefix.length, dataOff));
-      const skipInRest = Math.max(0, dataOff - prefix.length);
-      const rawDataStream = skipInRest > 0
-        ? makeFixedSliceStream(restStream, skipInRest, compSize > 0 ? compSize : -1)
-        : makeFixedSliceStream(prependBytesToStream(remainingFirst, restStream), 0, compSize > 0 ? compSize : -1);
-      const outStream = method === 8
-        ? rawDataStream.pipeThrough(new DecompressionStream("deflate-raw"))
-        : rawDataStream;
-      const headers = new Headers({
-        "Content-Type": "application/octet-stream",
-        "Content-Disposition": `attachment; filename="${cleanName}"`,
-        "Cache-Control": "no-store",
-      });
-      if (uncompSize > 0) headers.set("Content-Length", String(uncompSize));
-      return { ok: true, response: new Response(outStream, { status: 200, headers }) };
-    }
-    try { await restStream.cancel(); } catch {}
-    return { ok: false, status: 422, error: "File tải về không phải định dạng .ZIP hợp lệ chứa .IPA." };
-  }
-
-  if (!parsedCd) {
-    return { ok: false, status: 422, error: "Không tìm thấy file .IPA nào bên trong file .ZIP của GitHub!" };
-  }
-
-  // Nếu file đã là .ipa sẵn -> stream thẳng
-  if (parsedCd.alreadyIpa) {
-    const r = await fetch(finalZipUrl, { method: headOnly ? "HEAD" : "GET", headers: { "User-Agent": "QuocThangStudio-OTA/2.0" } });
-    const headers = new Headers({
-      "Content-Type": "application/octet-stream",
-      "Content-Disposition": `attachment; filename="${preferredFilename || "Discord.ipa"}"`,
-      "Content-Length": String(totalZipSize),
-      "Cache-Control": "no-store",
-    });
-    return { ok: true, response: new Response(headOnly ? null : r.body, { status: 200, headers }) };
-  }
-
-  const entry = parsedCd.entry;
-  const outName = (entry.name.split("/").pop() || preferredFilename || "Discord.ipa").replace(/[^A-Za-z0-9._-]/g, "_");
-  const respHeaders = new Headers({
-    "Content-Type": "application/octet-stream",
-    "Content-Disposition": `attachment; filename="${outName}"`,
-    "Cache-Control": "no-store",
-  });
-  if (entry.uncompSize > 0) {
-    respHeaders.set("Content-Length", String(entry.uncompSize));
-  }
-  if (headOnly) {
-    return { ok: true, response: new Response(null, { status: 200, headers: respHeaders }) };
-  }
-
-  // Bước 2: Stream đúng vùng Local Header + Compressed Data của file .ipa từ Azure Blob / CDN (tốn ~0 MB RAM!)
-  const rangeEnd = Math.min(totalZipSize - 1, entry.localOffset + 30 + 1024 + entry.compSize);
-  const dataResp = await fetch(finalZipUrl, {
-    method: "GET",
-    headers: {
-      "User-Agent": "QuocThangStudio-OTA/2.0",
-      "Range": `bytes=${entry.localOffset}-${rangeEnd}`,
-    },
-  });
-  if (!dataResp.ok && dataResp.status !== 206) {
-    return { ok: false, status: dataResp.status };
-  }
-
-  const { prefix, restStream } = await readExactPrefixFromStream(dataResp.body, 512);
-  if (prefix.length < 30 || readU32LE(prefix, 0) !== 0x04034b50) {
-    try { await restStream.cancel(); } catch {}
-    return { ok: false, status: 502, error: "Local File Header của file .IPA trong .ZIP bị hỏng." };
-  }
-  const localNameLen = readU16LE(prefix, 26);
-  const localExtraLen = readU16LE(prefix, 28);
-  const dataOff = 30 + localNameLen + localExtraLen;
-  const remainingFirst = prefix.subarray(Math.min(prefix.length, dataOff));
-  const skipInRest = Math.max(0, dataOff - prefix.length);
-  const compressedStream = skipInRest > 0
-    ? makeFixedSliceStream(restStream, skipInRest, entry.compSize)
-    : makeFixedSliceStream(prependBytesToStream(remainingFirst, restStream), 0, entry.compSize);
-
-  let outBody;
-  if (entry.method === 0) {
-    outBody = compressedStream;
-  } else if (entry.method === 8) {
-    outBody = compressedStream.pipeThrough(new DecompressionStream("deflate-raw"));
-  } else {
-    try { await compressedStream.cancel(); } catch {}
-    return { ok: false, status: 415, error: `Phương thức nén ZIP (${entry.method}) chưa được hỗ trợ.` };
-  }
-  return { ok: true, response: new Response(outBody, { status: 200, headers: respHeaders }) };
-}
-
-async function createGitHubOtaProxyToken(env, record) {
-  const id = `${nowMs().toString(36).toUpperCase()}${randomChunk(6)}`;
-  const expSec = Math.floor(nowMs() / 1000) + 7200;
-  const sig = await hmacSign(`GH_OTA:${id}:${expSec}`, SERVER_MASTER_SECRET);
-  if (MEM_GH_OTA_TOKENS.size > 200) {
-    const first = MEM_GH_OTA_TOKENS.keys().next().value;
-    if (first) MEM_GH_OTA_TOKENS.delete(first);
-  }
-  MEM_GH_OTA_TOKENS.set(id, { record, expSec });
-  await sysPutRaw(env, `OTA:GH:${id}`, JSON.stringify(record), { bestEffort: true, ttlSec: 7200 });
-  return `${id}.${expSec}.${sig}`;
-}
-
-async function readGitHubOtaProxyToken(env, token) {
-  const parts = String(token || "").trim().split(".");
-  if (parts.length !== 3) return null;
-  const [id, expStr, sig] = parts;
-  const expSec = parseInt(expStr, 10) || 0;
-  if (Math.floor(nowMs() / 1000) > expSec) return null;
-  const expected = await hmacSign(`GH_OTA:${id}:${expSec}`, SERVER_MASTER_SECRET);
-  if (!(await timingSafeEqualStr(sig, expected))) return null;
-  const cached = MEM_GH_OTA_TOKENS.get(id);
-  if (cached && cached.record) return cached.record;
-  const raw = await sysGetRaw(env, `OTA:GH:${id}`);
-  if (!raw) return null;
-  try {
-    const parsed = JSON.parse(raw);
-    MEM_GH_OTA_TOKENS.set(id, { record: parsed, expSec });
-    return parsed;
-  } catch {
-    return null;
-  }
-}
-
-function buildNativeInstallLinks(origin, manifestUrl, ipaUrl) {
+function buildNativeInstallLinks(manifestUrl, ipaUrl) {
   const encIpa = encodeURIComponent(ipaUrl);
   return {
     ota_itms_url: `itms-services://?action=download-manifest&url=${encodeURIComponent(manifestUrl)}`,
@@ -8551,15 +7901,9 @@ async function buildOtaClientManifest(req, otaCfg) {
   if (cfg.enabled !== false && cfg.ipa_download_url && cfg.ipa_download_url.startsWith("https://")) {
     const origin = new URL(req.url).origin;
     const expSec = Math.floor(nowMs() / 1000) + 3600;
-    const parsed = parseGitHubUpdateInput(cfg.ipa_download_url);
-    let effectiveIpaUrl = cfg.ipa_download_url;
-    if (parsed && parsed.kind !== "direct_ipa") {
-      const admSig = await hmacSign(`OTA_ADM_GH:${expSec}:${cfg.patch_revision}:${cfg.ipa_download_url}`, SERVER_MASTER_SECRET);
-      effectiveIpaUrl = `${origin}/ota/github-ipa?adm=${expSec}.${cfg.patch_revision}.${admSig}`;
-    }
     const sig = await hmacSign(`OTA_MANIFEST:${expSec}:${cfg.patch_revision}:${cfg.ipa_download_url}`, SERVER_MASTER_SECRET);
     const manifestUrl = `${origin}/ota/manifest.plist?t=${expSec}.${cfg.patch_revision}.${sig}`;
-    nativeLinks = buildNativeInstallLinks(origin, manifestUrl, effectiveIpaUrl);
+    nativeLinks = buildNativeInstallLinks(manifestUrl, cfg.ipa_download_url);
   }
   return {
     enabled: cfg.enabled !== false,
@@ -8576,7 +7920,7 @@ async function buildOtaClientManifest(req, otaCfg) {
     min_spam_delay_ms: cfg.hotfix?.min_spam_delay_ms || 0,
     check_route: "/app-update/check",
     apply_route: "/app-update/apply",
-    github_resolve_route: "/app-update/github-resolve",
+    ipa_link_route: "/app-update/ipa-link",
     native_links: nativeLinks,
   };
 }
@@ -8625,18 +7969,28 @@ function buildAppleOtaManifestXml(ipaUrl, bundleId, versionStr, title) {
 </plist>`;
 }
 
-// GET /ota/manifest.plist?t=<exp>.<rev>.<hmac> HOẶC ?gh=<token>: Phục vụ Apple Wireless OTA Manifest cài đè trực tiếp không xóa app cũ!
+// GET /ota/manifest.plist?t=<exp>.<rev>.<hmac> HOẶC ?u=<b64url>&e=<exp>&s=<hmac>: Phục vụ Apple Wireless OTA Manifest cài đè trực tiếp không xóa app cũ!
 async function handleServeOtaAppleManifest(req, env) {
   const url = new URL(req.url);
-  const origin = url.origin;
   const otaCfg = await getOtaRelease(env);
 
-  // Chế độ 1: Người dùng nhập link GitHub trong App -> manifest trỏ về /ota/github-ipa?t=<ghToken>
-  const ghToken = String(url.searchParams.get("gh") || "").trim();
-  if (ghToken) {
-    const rec = await readGitHubOtaProxyToken(env, ghToken);
-    if (!rec) return new Response("GitHub OTA manifest link expired or invalid", { status: 403 });
-    const ipaUrl = `${origin}/ota/github-ipa?t=${encodeURIComponent(ghToken)}`;
+  // Chế độ 1: Link .IPA trực tiếp người dùng nhập trong App
+  const uParam = String(url.searchParams.get("u") || "").trim();
+  const eParam = parseInt(url.searchParams.get("e") || "0", 10) || 0;
+  const sParam = String(url.searchParams.get("s") || "").trim();
+  if (uParam && eParam > 0 && sParam) {
+    if (Math.floor(nowMs() / 1000) > eParam) {
+      return new Response("OTA manifest link expired", { status: 403 });
+    }
+    const expected = await hmacSign(`OTA_DIRECT_IPA:${eParam}:${uParam}`, SERVER_MASTER_SECRET);
+    if (!(await timingSafeEqualStr(sParam, expected))) {
+      return new Response("Invalid OTA signature", { status: 403 });
+    }
+    let ipaUrl = "";
+    try { ipaUrl = dec.decode(base64ToUint8(uParam)); } catch {}
+    if (!isSafePublicHttpsUrl(ipaUrl)) {
+      return new Response("Invalid IPA URL", { status: 400 });
+    }
     const xml = buildAppleOtaManifestXml(ipaUrl, otaCfg.bundle_id, otaCfg.version_label, otaCfg.app_title);
     return new Response(xml, {
       status: 200,
@@ -8662,13 +8016,7 @@ async function handleServeOtaAppleManifest(req, env) {
     return new Response("Invalid OTA signature", { status: 403 });
   }
 
-  let effectiveIpaUrl = otaCfg.ipa_download_url;
-  const parsed = parseGitHubUpdateInput(otaCfg.ipa_download_url);
-  if (parsed && parsed.kind !== "direct_ipa") {
-    const admSig = await hmacSign(`OTA_ADM_GH:${expSec}:${rev}:${otaCfg.ipa_download_url}`, SERVER_MASTER_SECRET);
-    effectiveIpaUrl = `${origin}/ota/github-ipa?adm=${expSec}.${rev}.${admSig}`;
-  }
-  const xml = buildAppleOtaManifestXml(effectiveIpaUrl, otaCfg.bundle_id, otaCfg.version_label, otaCfg.app_title);
+  const xml = buildAppleOtaManifestXml(otaCfg.ipa_download_url, otaCfg.bundle_id, otaCfg.version_label, otaCfg.app_title);
   return new Response(xml, {
     status: 200,
     headers: {
@@ -8678,101 +8026,30 @@ async function handleServeOtaAppleManifest(req, env) {
   });
 }
 
-// GET / HEAD /ota/github-ipa?t=<token> HOẶC ?adm=<exp>.<rev>.<sig>: Tự động tải .ZIP từ GitHub và stream giải nén trực tiếp ra file .IPA!
-async function handleServeGitHubExtractedIpa(req, env) {
-  const url = new URL(req.url);
-  const headOnly = req.method === "HEAD";
-  const otaCfg = await getOtaRelease(env);
-
-  let plan = null;
-  let ghToken = otaCfg.github_pat || "";
-
-  const admParam = String(url.searchParams.get("adm") || "").trim();
-  const tokParam = String(url.searchParams.get("t") || "").trim();
-
-  if (admParam) {
-    const parts = admParam.split(".");
-    if (parts.length !== 3) return new Response("Invalid admin OTA token", { status: 403 });
-    const expSec = parseInt(parts[0], 10) || 0;
-    const rev = parseInt(parts[1], 10) || 0;
-    if (Math.floor(nowMs() / 1000) > expSec) return new Response("OTA link expired", { status: 403 });
-    const expected = await hmacSign(`OTA_ADM_GH:${expSec}:${rev}:${otaCfg.ipa_download_url}`, SERVER_MASTER_SECRET);
-    if (!(await timingSafeEqualStr(parts[2], expected))) return new Response("Invalid signature", { status: 403 });
-    const parsed = parseGitHubUpdateInput(otaCfg.ipa_download_url);
-    plan = await resolveGitHubDownloadPlan(parsed, ghToken);
-  } else if (tokParam) {
-    const rec = await readGitHubOtaProxyToken(env, tokParam);
-    if (!rec) return new Response("GitHub OTA token expired or invalid", { status: 403 });
-    if (rec.gh_token_override) ghToken = rec.gh_token_override;
-    plan = rec.plan;
-  } else {
-    return new Response("Missing OTA token", { status: 400 });
-  }
-
-  if (!plan || !plan.ok || !Array.isArray(plan.candidates) || !plan.candidates.length) {
-    return new Response(plan?.error || "Unable to resolve GitHub update source", { status: 404 });
-  }
-
-  let lastErr = "Không thể tải file .ZIP từ GitHub Artifact.";
-  for (const cand of plan.candidates) {
-    try {
-      const res = await streamExtractedIpaFromCandidate(cand, ghToken, headOnly, plan.ipa_filename);
-      if (res.ok && res.response) return res.response;
-      if (res.error) lastErr = res.error;
-      else if (res.status === 401 || res.status === 403) {
-        lastErr = "GitHub từ chối truy cập Artifact (401/403). Nếu Repo ở chế độ Riêng tư, hãy nhập GitHub Token có quyền actions:read!";
-      } else if (res.status === 404) {
-        lastErr = "Artifact không tồn tại hoặc đã hết hạn trên GitHub (404).";
-      }
-    } catch (e) {
-      lastErr = e.message || lastErr;
-    }
-  }
-  return new Response(lastErr, { status: 502, headers: { "Content-Type": "text/plain; charset=utf-8" } });
-}
-
-// POST /app-update/github-resolve (Layer-4 Encrypted): Người dùng nhập link GitHub Artifact / Run / Release -> Cloudflare phân tích & tạo link cài đè .IPA tự giải nén!
-async function handleAppUpdateGitHubResolve(req, env) {
+// POST /app-update/ipa-link (Layer-4 Encrypted): Người dùng dán link file .IPA trực tiếp -> Cloudflare ký manifest.plist & trả link cài đè 1 chạm!
+async function handleAppUpdateDirectIpaLink(req, env) {
   return handleEncryptedAppEndpoint(req, env, async (body, nonce, ts) => {
     const auth = await verifyCustomerSupportAccess(req, env, body, nonce, ts);
     if (!auth.ok) return { valid: false, ...auth };
 
-    const rawUrl = String(body.github_url || "").trim();
-    const userGhToken = String(body.github_token || "").trim().slice(0, 260);
-    const parsed = parseGitHubUpdateInput(rawUrl);
-    if (!parsed) {
-      return {
-        valid: false,
-        error: "Link không hợp lệ! Hãy dán link GitHub Actions Artifact (VD: https://github.com/user/repo/actions/runs/.../artifacts/...), link Release hoặc link .zip/.ipa HTTPS.",
-      };
+    const rawUrl = String(body.ipa_url || "").trim();
+    if (!isSafePublicHttpsUrl(rawUrl)) {
+      return { valid: false, error: "Link file .IPA không hợp lệ! Vui lòng dán link HTTPS trực tiếp tới file .ipa." };
     }
+    const pathname = new URL(rawUrl).pathname;
+    const rawName = decodeURIComponent((pathname.split("/").pop() || "Discord.ipa")).replace(/[^A-Za-z0-9._-]/g, "_") || "Discord.ipa";
+    const ipaFilename = rawName.toLowerCase().endsWith(".ipa") ? rawName : `${rawName}.ipa`;
 
-    const otaCfg = await getOtaRelease(env);
-    const effectiveToken = userGhToken || otaCfg.github_pat || "";
-    const plan = await resolveGitHubDownloadPlan(parsed, effectiveToken);
-    if (!plan.ok) {
-      return { valid: false, error: plan.error || "Không phân tích được link GitHub." };
-    }
-
-    // Lưu token tạm 2 giờ (chỉ lưu token người dùng trong bản ghi tạm nếu người dùng nhập cho Repo Private)
-    const token = await createGitHubOtaProxyToken(env, {
-      plan,
-      gh_token_override: userGhToken || "",
-      created_by_key: auth.key,
-    });
     const origin = new URL(req.url).origin;
-    const ipaStreamUrl = `${origin}/ota/github-ipa?t=${encodeURIComponent(token)}`;
-    const manifestUrl = `${origin}/ota/manifest.plist?gh=${encodeURIComponent(token)}`;
-    const nativeLinks = buildNativeInstallLinks(origin, manifestUrl, ipaStreamUrl);
+    const expSec = Math.floor(nowMs() / 1000) + 3600;
+    const uB64 = uint8ToBase64(enc.encode(rawUrl));
+    const sig = await hmacSign(`OTA_DIRECT_IPA:${expSec}:${uB64}`, SERVER_MASTER_SECRET);
+    const manifestUrl = `${origin}/ota/manifest.plist?u=${encodeURIComponent(uB64)}&e=${expSec}&s=${sig}`;
+    const nativeLinks = buildNativeInstallLinks(manifestUrl, rawUrl);
 
     return {
       valid: true,
-      source_kind: plan.source_kind,
-      source_label: plan.source_label,
-      artifact_name: plan.artifact_name,
-      ipa_filename: plan.ipa_filename,
-      archive_size_bytes: plan.archive_size_bytes || 0,
-      direct_zip_url: plan.direct_zip_url || "",
+      ipa_filename: ipaFilename,
       native_links: nativeLinks,
     };
   });
@@ -8974,9 +8251,6 @@ export default {
       if (req.method === "GET" && url.pathname === "/ota/manifest.plist") {
         return await handleServeOtaAppleManifest(req, env);
       }
-      if ((req.method === "GET" || req.method === "HEAD") && url.pathname === "/ota/github-ipa") {
-        return await handleServeGitHubExtractedIpa(req, env);
-      }
       switch (url.pathname) {
         case "/":                           return new Response("Quoc Thang Studio — Secure Anti-Crack Server v4", { headers: { "Content-Type": "text/plain; charset=utf-8" } });
         case "/admin":                      return await handleAdminPage(req, env);
@@ -9019,7 +8293,7 @@ export default {
         case "/game-asset":                 return await handleGameAssetUpload(req, env);
         case "/app-update/check":           return await handleAppUpdateCheck(req, env);
         case "/app-update/apply":           return await handleAppUpdateApply(req, env);
-        case "/app-update/github-resolve":  return await handleAppUpdateGitHubResolve(req, env);
+        case "/app-update/ipa-link":        return await handleAppUpdateDirectIpaLink(req, env);
         case "/ui-bundle":                  return await handleUserUiBundle(req, env);
         // User Live Support Chat Endpoints (Cloudflare Encrypted Envelope + Layer 4)
         case "/support/user/key-status":    return await handleUserSupportKeyStatus(req, env);

@@ -11,7 +11,6 @@ import MediaPlayer
 import Darwin
 import MachO
 import Network
-import Compression
 
 // ==========================================
 // MARK: - DOCUMENT PICKER
@@ -4019,7 +4018,7 @@ final class LiveUpdateManager: ObservableObject {
     private let patchRevKey = "QT_OTA_InstalledPatchRev"
     private let verLabelKey = "QT_OTA_InstalledVersionLabel"
     private let dismissedBannerKey = "QT_OTA_DismissedBanner"
-    private let savedGitHubUrlKey = "QT_OTA_LastGitHubUpdateURL"
+    private let savedIpaLinkKey = "QT_OTA_LastDirectIpaURL"
 
     @Published var latestManifest: RemoteOtaManifestDTO? = nil
     @Published var installedPatchRevision: Int
@@ -4035,17 +4034,15 @@ final class LiveUpdateManager: ObservableObject {
     @Published var showUpdateSheet: Bool = false
     @Published var dismissedAnnouncement: String
 
-    // Cập nhật tự động từ Link GitHub Artifact (.zip -> .ipa)
-    @Published var githubInputURL: String = ""
-    @Published var githubOptionalToken: String = ""
-    @Published var isResolvingGitHub: Bool = false
-    @Published var isDownloadingGitHubIpa: Bool = false
-    @Published var githubProgress: Double = 0.0
-    @Published var githubPhaseText: String = ""
-    @Published var githubError: String? = nil
-    @Published var githubSuccessMessage: String? = nil
-    @Published var resolvedGitHubUpdate: RemoteGitHubUpdateResolveResponseDTO? = nil
-    @Published var extractedLocalIpaURL: URL? = nil
+    // Cập nhật bằng file .IPA trực tiếp (chọn từ máy hoặc dán link .ipa)
+    @Published var customIpaLinkInput: String = ""
+    @Published var isPreparingIpaLink: Bool = false
+    @Published var customIpaNativeLinks: RemoteOtaNativeLinksDTO? = nil
+    @Published var customIpaFileName: String = ""
+    @Published var customIpaStatusMsg: String? = nil
+    @Published var customIpaError: String? = nil
+    @Published var importedLocalIpaURL: URL? = nil
+    @Published var importedLocalIpaSummary: String = ""
     @Published var showIpaShareSheet: Bool = false
 
     private init() {
@@ -4054,7 +4051,7 @@ final class LiveUpdateManager: ObservableObject {
         let savedVer = UserDefaults.standard.string(forKey: verLabelKey) ?? ""
         self.installedVersionLabel = savedVer.isEmpty ? Self.builtInCoreVersion : savedVer
         self.dismissedAnnouncement = UserDefaults.standard.string(forKey: dismissedBannerKey) ?? ""
-        self.githubInputURL = UserDefaults.standard.string(forKey: savedGitHubUrlKey) ?? ""
+        self.customIpaLinkInput = UserDefaults.standard.string(forKey: savedIpaLinkKey) ?? ""
     }
 
     var hasLivePatchUpdate: Bool {
@@ -4286,47 +4283,95 @@ final class LiveUpdateManager: ObservableObject {
         UIApplication.shared.open(url, options: [:], completionHandler: nil)
     }
 
-    /// Phân tích Link GitHub (Actions Artifact .zip, Run, Release hoặc .ipa) thông qua Cloudflare Worker (Layer-4 Encrypted)
-    func resolveGitHubUpdateLink() async -> Bool {
-        guard !isResolvingGitHub, !isDownloadingGitHubIpa else { return false }
-        let cleanUrl = githubInputURL.trimmingCharacters(in: .whitespacesAndNewlines)
+    /// Nhập trực tiếp file .IPA có sẵn từ máy (ứng dụng Tệp / iCloud) để cài đè bằng TrollStore / ESign / Feather / SideStore
+    func importLocalIpaFile(_ pickedURL: URL) {
+        customIpaError = nil
+        customIpaStatusMsg = nil
+
+        let scoped = pickedURL.startAccessingSecurityScopedResource()
+        defer { if scoped { pickedURL.stopAccessingSecurityScopedResource() } }
+
+        let fileName = pickedURL.lastPathComponent
+        guard fileName.lowercased().hasSuffix(".ipa") else {
+            customIpaError = "Vui lòng chọn đúng file có đuôi .ipa (hiện tại: \(fileName))."
+            return
+        }
+
+        let fm = FileManager.default
+        do {
+            let attrs = try fm.attributesOfItem(atPath: pickedURL.path)
+            let fileSize = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+            guard fileSize >= 4096 else {
+                customIpaError = "File .ipa quá nhỏ hoặc bị hỏng."
+                return
+            }
+
+            let fh = try FileHandle(forReadingFrom: pickedURL)
+            defer { try? fh.close() }
+            guard let magic = try fh.read(upToCount: 4),
+                  magic.count == 4,
+                  magic[0] == 0x50, magic[1] == 0x4B, magic[2] == 0x03, magic[3] == 0x04 else {
+                customIpaError = "File không đúng cấu trúc gói ứng dụng iOS (.ipa hợp lệ)."
+                return
+            }
+
+            let outDir = fm.temporaryDirectory.appendingPathComponent("QTImportedIPA", isDirectory: true)
+            try? fm.createDirectory(at: outDir, withIntermediateDirectories: true)
+            let destURL = outDir.appendingPathComponent(fileName)
+            if fm.fileExists(atPath: destURL.path) {
+                try? fm.removeItem(at: destURL)
+            }
+            try fm.copyItem(at: pickedURL, to: destURL)
+
+            let mbStr = String(format: "%.1f MB", Double(fileSize) / 1_048_576.0)
+            importedLocalIpaURL = destURL
+            importedLocalIpaSummary = "\(fileName) (\(mbStr))"
+            customIpaStatusMsg = "✅ Đã nạp file \(fileName) (\(mbStr)) — chọn TrollStore / ESign / Feather / SideStore để cài đè giữ nguyên Key & Token!"
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                self?.showIpaShareSheet = true
+            }
+        } catch {
+            customIpaError = "Không đọc được file .ipa: \(error.localizedDescription)"
+        }
+    }
+
+    /// Nhập link trực tiếp file .IPA (HTTPS) -> Cloudflare ký Apple OTA manifest.plist & tạo link cài đè 1 chạm!
+    func prepareDirectIpaLink() async {
+        guard !isPreparingIpaLink else { return }
+        let cleanUrl = customIpaLinkInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanUrl.isEmpty else {
-            githubError = "Vui lòng dán link GitHub Artifact hoặc link Release (.zip / .ipa)."
-            return false
+            customIpaError = "Vui lòng dán link tải trực tiếp file .ipa."
+            return
         }
         guard let key = LicenseManager.shared.licenseKey, !key.isEmpty else {
-            githubError = "Vui lòng kích hoạt License Key trước khi cập nhật."
-            return false
+            customIpaError = "Vui lòng kích hoạt License Key trước khi cập nhật."
+            return
         }
 
-        UserDefaults.standard.set(cleanUrl, forKey: savedGitHubUrlKey)
-        isResolvingGitHub = true
-        githubError = nil
-        githubSuccessMessage = nil
-        resolvedGitHubUpdate = nil
-        extractedLocalIpaURL = nil
-        defer { isResolvingGitHub = false }
+        UserDefaults.standard.set(cleanUrl, forKey: savedIpaLinkKey)
+        isPreparingIpaLink = true
+        customIpaError = nil
+        customIpaStatusMsg = nil
+        customIpaNativeLinks = nil
+        defer { isPreparingIpaLink = false }
 
-        if latestManifest?.github_resolve_route == nil {
+        if latestManifest?.ipa_link_route == nil {
             await LicenseManager.shared.refreshStatus(force: true)
         }
-        guard let route = latestManifest?.github_resolve_route, !route.isEmpty else {
-            githubError = "Máy chủ chưa bật kênh cập nhật GitHub. Vui lòng deploy lại bản Worker Cloudflare mới nhất!"
-            return false
+        guard let route = latestManifest?.ipa_link_route, !route.isEmpty else {
+            customIpaError = "Máy chủ chưa mở kênh cài đè .ipa. Hãy deploy lại Worker Cloudflare mới nhất!"
+            return
         }
 
         do {
-            var payload: [String: Any] = [
+            let payload: [String: Any] = [
                 "license_key": key,
                 "machine_id": MachineID.get(),
-                "github_url": cleanUrl,
+                "ipa_url": cleanUrl,
                 "integrity": AppIntegrityAuditor.shared.collectReport().payload
             ]
-            let optTok = githubOptionalToken.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !optTok.isEmpty {
-                payload["github_token"] = optTok
-            }
-            var resp: RemoteGitHubUpdateResolveResponseDTO = try await SecureAPIClient.shared.sendEncryptedRequest(
+            var resp: RemoteDirectIpaLinkResponseDTO = try await SecureAPIClient.shared.sendEncryptedRequest(
                 endpoint: route,
                 bodyDict: payload,
                 requireLayer4Proof: true
@@ -4339,417 +4384,17 @@ final class LiveUpdateManager: ObservableObject {
                     requireLayer4Proof: true
                 )
             }
-            guard resp.valid == true, resp.native_links != nil else {
-                githubError = resp.error ?? "Không phân tích được link GitHub này."
-                return false
-            }
-            resolvedGitHubUpdate = resp
-            let fname = resp.ipa_filename ?? "Discord.ipa"
-            githubSuccessMessage = "✅ Đã tìm thấy gói cập nhật (\(fname)) — chọn Cài Đè 1-Chạm hoặc Tải & Giải Nén ngay bên dưới!"
-            UINotificationFeedbackGenerator().notificationOccurred(.success)
-            return true
-        } catch {
-            githubError = "Lỗi kết nối máy chủ cập nhật: \(error.localizedDescription)"
-            return false
-        }
-    }
-
-    /// Tải gói .zip/.ipa về máy iPhone và tự động giải nén .zip -> .ipa bằng Apple Compression (Zero RAM spike), sau đó mở bảng Chia Sẻ / Cài Đè (TrollStore / ESign / Feather / Tệp)
-    func downloadAndExtractGitHubIpaOnDevice() async {
-        guard !isDownloadingGitHubIpa else { return }
-        if resolvedGitHubUpdate == nil {
-            let ok = await resolveGitHubUpdateLink()
-            if !ok { return }
-        }
-        guard let info = resolvedGitHubUpdate else { return }
-
-        var candidates: [String] = []
-        if let ipaStream = info.native_links?.direct_ipa_url, !ipaStream.isEmpty {
-            candidates.append(ipaStream)
-        }
-        if let zipFallback = info.direct_zip_url, !zipFallback.isEmpty, !candidates.contains(zipFallback) {
-            candidates.append(zipFallback)
-        }
-        guard !candidates.isEmpty else {
-            githubError = "Không tìm thấy nguồn tải file cài đặt."
-            return
-        }
-
-        isDownloadingGitHubIpa = true
-        githubError = nil
-        githubSuccessMessage = nil
-        githubProgress = 0.04
-        githubPhaseText = "Đang kết nối & tải gói cập nhật từ GitHub..."
-        defer { isDownloadingGitHubIpa = false }
-
-        let preferredName = info.ipa_filename ?? "Discord.ipa"
-        var lastErr = "Không thể tải file cập nhật."
-
-        for rawStr in candidates {
-            guard let url = URL(string: rawStr) else { continue }
-            do {
-                let downloadedFile = try await OTAFileDownloader.download(from: url) { [weak self] frac, written, total in
-                    Task { @MainActor [weak self] in
-                        guard let self = self else { return }
-                        self.githubProgress = min(0.76, max(0.05, frac * 0.75))
-                        let mbW = Double(written) / 1_048_576.0
-                        if total > 0 {
-                            let mbT = Double(total) / 1_048_576.0
-                            self.githubPhaseText = String(format: "Đang tải gói cập nhật: %.1f / %.1f MB", mbW, mbT)
-                        } else {
-                            self.githubPhaseText = String(format: "Đang tải gói cập nhật: %.1f MB...", mbW)
-                        }
-                    }
-                }
-                defer { try? FileManager.default.removeItem(at: downloadedFile) }
-
-                githubProgress = 0.78
-                githubPhaseText = "Đang kiểm tra & tự động giải nén .zip → .ipa..."
-                let finalIpa = try await Task.detached(priority: .userInitiated) {
-                    try NativeZipIpaExtractor.extractIpaIfNeeded(
-                        from: downloadedFile,
-                        preferredName: preferredName
-                    ) { extractFrac in
-                        Task { @MainActor [weak self] in
-                            self?.githubProgress = 0.78 + min(0.21, max(0.0, extractFrac * 0.21))
-                        }
-                    }
-                }.value
-
-                githubProgress = 1.0
-                githubPhaseText = "Hoàn tất giải nén \(finalIpa.lastPathComponent)!"
-                extractedLocalIpaURL = finalIpa
-                let fileSz = (try? FileManager.default.attributesOfItem(atPath: finalIpa.path)[.size] as? NSNumber)?.doubleValue ?? 0
-                let mbStr = String(format: "%.1f MB", fileSz / 1_048_576.0)
-                githubSuccessMessage = "🎉 Đã giải nén xong \(finalIpa.lastPathComponent) (\(mbStr)) — chọn TrollStore / ESign / Feather / Lưu Tệp để cài đè giữ nguyên dữ liệu!"
-                UINotificationFeedbackGenerator().notificationOccurred(.success)
-                showIpaShareSheet = true
+            guard resp.valid == true, let links = resp.native_links else {
+                customIpaError = resp.error ?? "Link file .ipa không hợp lệ."
                 return
-            } catch {
-                lastErr = error.localizedDescription
             }
-        }
-        githubError = "⚠️ \(lastErr)"
-    }
-}
-
-// ==============================================================================
-// MARK: - NATIVE DISK-BACKED DOWNLOADER & ZERO-DEPENDENCY SWIFT ZIP -> IPA EXTRACTOR
-// ==============================================================================
-
-private final class OTAFileDownloader: NSObject, URLSessionDownloadDelegate {
-    private var continuation: CheckedContinuation<URL, Error>?
-    private var onProgress: ((Double, Int64, Int64) -> Void)?
-    private var session: URLSession?
-    private var movedLocalURL: URL?
-
-    static func download(
-        from url: URL,
-        onProgress: @escaping (Double, Int64, Int64) -> Void
-    ) async throws -> URL {
-        let helper = OTAFileDownloader()
-        helper.onProgress = onProgress
-        return try await withCheckedThrowingContinuation { cont in
-            helper.continuation = cont
-            let cfg = URLSessionConfiguration.ephemeral
-            cfg.timeoutIntervalForRequest = 45
-            cfg.timeoutIntervalForResource = 300
-            let sess = URLSession(configuration: cfg, delegate: helper, delegateQueue: nil)
-            helper.session = sess
-            let task = sess.downloadTask(with: url)
-            task.resume()
-        }
-    }
-
-    func urlSession(
-        _ session: URLSession,
-        downloadTask: URLSessionDownloadTask,
-        didWriteData bytesWritten: Int64,
-        totalBytesWritten: Int64,
-        totalBytesExpectedToWrite: Int64
-    ) {
-        let frac: Double = totalBytesExpectedToWrite > 0
-            ? min(1.0, max(0.0, Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)))
-            : min(0.9, Double(totalBytesWritten) / 40_000_000.0)
-        onProgress?(frac, totalBytesWritten, totalBytesExpectedToWrite)
-    }
-
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
-        if let http = downloadTask.response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            let errText = (try? String(contentsOf: location, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let msg = !errText.isEmpty && errText.count < 220 ? errText : "Máy chủ tải trả về lỗi HTTP \(http.statusCode)."
-            finish(with: .failure(NSError(domain: "OTADownload", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: msg])))
-            return
-        }
-        let dest = FileManager.default.temporaryDirectory.appendingPathComponent("qt_gh_dl_\(UUID().uuidString).bin")
-        do {
-            if FileManager.default.fileExists(atPath: dest.path) {
-                try FileManager.default.removeItem(at: dest)
-            }
-            try FileManager.default.moveItem(at: location, to: dest)
-            movedLocalURL = dest
-            finish(with: .success(dest))
+            customIpaFileName = resp.ipa_filename ?? "Discord.ipa"
+            customIpaNativeLinks = links
+            customIpaStatusMsg = "✅ Đã tạo bộ link cài đè cho \(customIpaFileName) — chọn công cụ cài app của bạn ở bên dưới!"
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
         } catch {
-            finish(with: .failure(error))
+            customIpaError = "Lỗi kết nối máy chủ: \(error.localizedDescription)"
         }
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        if let err = error {
-            finish(with: .failure(err))
-        } else if movedLocalURL == nil {
-            finish(with: .failure(NSError(domain: "OTADownload", code: -1, userInfo: [NSLocalizedDescriptionKey: "Quá trình tải bị gián đoạn."])))
-        }
-    }
-
-    private func finish(with result: Result<URL, Error>) {
-        guard let cont = continuation else { return }
-        continuation = nil
-        session?.finishTasksAndInvalidate()
-        session = nil
-        cont.resume(with: result)
-    }
-}
-
-private enum NativeZipIpaExtractor {
-    private struct ZipEntry {
-        let name: String
-        let method: UInt16
-        let compSize: UInt64
-        let uncompSize: UInt64
-        let localOffset: UInt64
-    }
-
-    private static func u16(_ d: Data, _ o: Int) -> UInt16 {
-        UInt16(d[o]) | (UInt16(d[o + 1]) << 8)
-    }
-
-    private static func u32(_ d: Data, _ o: Int) -> UInt32 {
-        UInt32(d[o])
-            | (UInt32(d[o + 1]) << 8)
-            | (UInt32(d[o + 2]) << 16)
-            | (UInt32(d[o + 3]) << 24)
-    }
-
-    private static func u64(_ d: Data, _ o: Int) -> UInt64 {
-        let lo = UInt64(u32(d, o))
-        let hi = UInt64(u32(d, o + 4))
-        return (hi << 32) | lo
-    }
-
-    static func extractIpaIfNeeded(
-        from inputURL: URL,
-        preferredName: String,
-        onProgress: @escaping (Double) -> Void
-    ) throws -> URL {
-        let fm = FileManager.default
-        let attrs = try fm.attributesOfItem(atPath: inputURL.path)
-        let totalSize = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
-        guard totalSize >= 64 else {
-            throw NSError(domain: "ZipExtract", code: -1, userInfo: [NSLocalizedDescriptionKey: "File tải về quá nhỏ hoặc không hợp lệ."])
-        }
-
-        let inHandle = try FileHandle(forReadingFrom: inputURL)
-        defer { try? inHandle.close() }
-
-        let tailLen = min(totalSize, 65557)
-        let tailOffset = totalSize - tailLen
-        try inHandle.seek(toOffset: tailOffset)
-        guard let tailData = try inHandle.read(upToCount: Int(tailLen)), tailData.count >= 22 else {
-            throw NSError(domain: "ZipExtract", code: -2, userInfo: [NSLocalizedDescriptionKey: "Không đọc được phần mục lục file .ZIP."])
-        }
-
-        var eocdPos = -1
-        var scan = tailData.count - 22
-        while scan >= 0 {
-            if u32(tailData, scan) == 0x06054b50 {
-                eocdPos = scan
-                break
-            }
-            scan -= 1
-        }
-        guard eocdPos >= 0 else {
-            throw NSError(domain: "ZipExtract", code: -3, userInfo: [NSLocalizedDescriptionKey: "File tải về không đúng định dạng .ZIP / .IPA."])
-        }
-
-        var cdSize = UInt64(u32(tailData, eocdPos + 12))
-        var cdOffset = UInt64(u32(tailData, eocdPos + 16))
-        if (cdOffset == 0xFFFF_FFFF || cdSize == 0xFFFF_FFFF),
-           eocdPos >= 20,
-           u32(tailData, eocdPos - 20) == 0x07064b50 {
-            let z64Offset = u64(tailData, eocdPos - 12)
-            try inHandle.seek(toOffset: z64Offset)
-            if let z64 = try inHandle.read(upToCount: 56), z64.count >= 56, u32(z64, 0) == 0x06064b50 {
-                cdSize = u64(z64, 40)
-                cdOffset = u64(z64, 48)
-            }
-        }
-
-        guard cdSize > 0, cdSize <= 32 * 1024 * 1024, cdOffset + cdSize <= totalSize else {
-            throw NSError(domain: "ZipExtract", code: -4, userInfo: [NSLocalizedDescriptionKey: "Cấu trúc Central Directory của file .ZIP không hợp lệ."])
-        }
-
-        try inHandle.seek(toOffset: cdOffset)
-        guard let cdData = try inHandle.read(upToCount: Int(cdSize)), cdData.count >= 46 else {
-            throw NSError(domain: "ZipExtract", code: -5, userInfo: [NSLocalizedDescriptionKey: "Không đọc được danh sách file trong .ZIP."])
-        }
-
-        var entries: [ZipEntry] = []
-        var pos = 0
-        while pos + 46 <= cdData.count && u32(cdData, pos) == 0x02014b50 {
-            let method = u16(cdData, pos + 10)
-            var compSz = UInt64(u32(cdData, pos + 20))
-            var uncompSz = UInt64(u32(cdData, pos + 24))
-            let nameLen = Int(u16(cdData, pos + 28))
-            let extraLen = Int(u16(cdData, pos + 30))
-            let commentLen = Int(u16(cdData, pos + 32))
-            var localOff = UInt64(u32(cdData, pos + 42))
-            if pos + 46 + nameLen + extraLen > cdData.count { break }
-
-            let nameSlice = cdData.subdata(in: (pos + 46)..<(pos + 46 + nameLen))
-            let name = String(data: nameSlice, encoding: .utf8) ?? ""
-
-            var exPos = pos + 46 + nameLen
-            let exEnd = exPos + extraLen
-            while exPos + 4 <= exEnd {
-                let hdrId = u16(cdData, exPos)
-                let dataSz = Int(u16(cdData, exPos + 2))
-                exPos += 4
-                if hdrId == 0x0001 && exPos + dataSz <= exEnd {
-                    var p = exPos
-                    if uncompSz == 0xFFFF_FFFF && p + 8 <= exPos + dataSz { uncompSz = u64(cdData, p); p += 8 }
-                    if compSz == 0xFFFF_FFFF && p + 8 <= exPos + dataSz { compSz = u64(cdData, p); p += 8 }
-                    if localOff == 0xFFFF_FFFF && p + 8 <= exPos + dataSz { localOff = u64(cdData, p); p += 8 }
-                }
-                exPos += dataSz
-            }
-            entries.append(ZipEntry(name: name, method: method, compSize: compSz, uncompSize: uncompSz, localOffset: localOff))
-            pos += 46 + nameLen + extraLen + commentLen
-        }
-
-        let safeBaseName: String = {
-            let raw = (preferredName as NSString).lastPathComponent
-            let cleaned = raw.isEmpty ? "Discord.ipa" : raw
-            return cleaned.lowercased().hasSuffix(".ipa") ? cleaned : "\(cleaned).ipa"
-        }()
-
-        let outDir = fm.temporaryDirectory.appendingPathComponent("QTExtractedIPA", isDirectory: true)
-        try? fm.createDirectory(at: outDir, withIntermediateDirectories: true)
-
-        // Trường hợp 1: File tải về ĐÃ LÀ file .IPA hoàn chỉnh (có thư mục Payload/ bên trong) -> copy thẳng ra file .ipa!
-        let innerIpas = entries.filter { !$0.name.hasPrefix("__MACOSX/") && !$0.name.hasSuffix("/") && $0.name.lowercased().hasSuffix(".ipa") }
-        if innerIpas.isEmpty && entries.contains(where: { $0.name.hasPrefix("Payload/") }) {
-            let outURL = outDir.appendingPathComponent(safeBaseName)
-            if fm.fileExists(atPath: outURL.path) { try? fm.removeItem(at: outURL) }
-            try fm.copyItem(at: inputURL, to: outURL)
-            onProgress(1.0)
-            return outURL
-        }
-
-        // Trường hợp 2: File tải về là file .ZIP chứa file .IPA bên trong (chuẩn GitHub Actions Artifact!) -> giải nén thẳng ra .ipa!
-        guard let target = innerIpas.first(where: { $0.name.lowercased().hasSuffix("discord.ipa") }) ?? innerIpas.first else {
-            throw NSError(domain: "ZipExtract", code: -6, userInfo: [NSLocalizedDescriptionKey: "Không tìm thấy file .IPA nào bên trong gói .ZIP!"])
-        }
-
-        let outFileName = (target.name as NSString).lastPathComponent
-        let finalName = outFileName.lowercased().hasSuffix(".ipa") ? outFileName : safeBaseName
-        let outURL = outDir.appendingPathComponent(finalName)
-        if fm.fileExists(atPath: outURL.path) { try? fm.removeItem(at: outURL) }
-        fm.createFile(atPath: outURL.path, contents: nil)
-        let outHandle = try FileHandle(forWritingTo: outURL)
-        defer { try? outHandle.close() }
-
-        try inHandle.seek(toOffset: target.localOffset)
-        guard let lfh = try inHandle.read(upToCount: 30), lfh.count == 30, u32(lfh, 0) == 0x04034b50 else {
-            throw NSError(domain: "ZipExtract", code: -7, userInfo: [NSLocalizedDescriptionKey: "Header tệp .IPA trong .ZIP bị hỏng."])
-        }
-        let lfhNameLen = UInt64(u16(lfh, 26))
-        let lfhExtraLen = UInt64(u16(lfh, 28))
-        let dataStart = target.localOffset + 30 + lfhNameLen + lfhExtraLen
-        try inHandle.seek(toOffset: dataStart)
-
-        let chunkSize = 65536
-        var remaining = target.compSize
-        var processed: UInt64 = 0
-
-        if target.method == 0 {
-            // STORE (không nén)
-            while remaining > 0 {
-                let toRead = Int(min(UInt64(chunkSize), remaining))
-                guard let chunk = try inHandle.read(upToCount: toRead), !chunk.isEmpty else { break }
-                try outHandle.write(contentsOf: chunk)
-                remaining -= UInt64(chunk.count)
-                processed += UInt64(chunk.count)
-                if target.compSize > 0 {
-                    onProgress(Double(processed) / Double(target.compSize))
-                }
-            }
-        } else if target.method == 8 {
-            // DEFLATE (chuẩn nén mặc định của GitHub Actions actions/upload-artifact@v4!)
-            let streamPtr = UnsafeMutablePointer<compression_stream>.allocate(capacity: 1)
-            defer { streamPtr.deallocate() }
-            memset(streamPtr, 0, MemoryLayout<compression_stream>.stride)
-            guard compression_stream_init(streamPtr, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB) != COMPRESSION_STATUS_ERROR else {
-                throw NSError(domain: "ZipExtract", code: -8, userInfo: [NSLocalizedDescriptionKey: "Không khởi tạo được bộ giải nén DEFLATE."])
-            }
-            defer { compression_stream_destroy(streamPtr) }
-
-            let dstBufSize = 65536
-            let dstBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: dstBufSize)
-            defer { dstBuf.deallocate() }
-
-            var streamDone = false
-            while remaining > 0 && !streamDone {
-                let toRead = Int(min(UInt64(chunkSize), remaining))
-                guard let chunk = try inHandle.read(upToCount: toRead), !chunk.isEmpty else { break }
-                remaining -= UInt64(chunk.count)
-                processed += UInt64(chunk.count)
-                let flags: Int32 = (remaining == 0) ? Int32(COMPRESSION_STREAM_FINALIZE.rawValue) : 0
-
-                try chunk.withUnsafeBytes { rawBuf in
-                    guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return }
-                    streamPtr.pointee.src_ptr = base
-                    streamPtr.pointee.src_size = chunk.count
-                    while true {
-                        streamPtr.pointee.dst_ptr = dstBuf
-                        streamPtr.pointee.dst_size = dstBufSize
-                        let status = compression_stream_process(streamPtr, flags)
-                        let produced = dstBufSize - streamPtr.pointee.dst_size
-                        if produced > 0 {
-                            try outHandle.write(contentsOf: Data(bytes: dstBuf, count: produced))
-                        }
-                        if status == COMPRESSION_STATUS_ERROR {
-                            throw NSError(domain: "ZipExtract", code: -9, userInfo: [NSLocalizedDescriptionKey: "Lỗi giải nén dữ liệu DEFLATE trong file .ZIP."])
-                        }
-                        if status == COMPRESSION_STATUS_END {
-                            streamDone = true
-                            break
-                        }
-                        if flags == 0 && streamPtr.pointee.src_size == 0 && produced < dstBufSize {
-                            break
-                        }
-                        if flags != 0 && streamPtr.pointee.src_size == 0 && produced == 0 {
-                            break
-                        }
-                    }
-                }
-                if target.compSize > 0 {
-                    onProgress(Double(processed) / Double(target.compSize))
-                }
-            }
-        } else {
-            throw NSError(domain: "ZipExtract", code: -10, userInfo: [NSLocalizedDescriptionKey: "Phương thức nén ZIP (\(target.method)) chưa được hỗ trợ."])
-        }
-
-        // Xác minh file .ipa giải nén ra là gói ZIP/IPA hợp lệ (bắt đầu bằng PK\x03\x04)
-        let verifyHandle = try FileHandle(forReadingFrom: outURL)
-        defer { try? verifyHandle.close() }
-        guard let sig = try verifyHandle.read(upToCount: 4), sig.count == 4, u32(sig, 0) == 0x04034b50 else {
-            try? fm.removeItem(at: outURL)
-            throw NSError(domain: "ZipExtract", code: -11, userInfo: [NSLocalizedDescriptionKey: "File .IPA sau khi giải nén không hợp lệ."])
-        }
-        onProgress(1.0)
-        return outURL
     }
 }
 

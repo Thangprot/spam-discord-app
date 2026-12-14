@@ -1610,9 +1610,9 @@ struct AboutView: View {
                 updater.showUpdateSheet = true
             } label: {
                 HStack(spacing: 8) {
-                    Image(systemName: "link.badge.plus")
+                    Image(systemName: "arrow.down.app.fill")
                         .font(.system(size: 13.5, weight: .bold))
-                    Text("Tự Động Cập Nhật Từ Link GitHub (.zip → .ipa)")
+                    Text("Cập Nhật Bằng File .IPA (Chọn File Hoặc Dán Link)")
                         .font(.system(size: 12.5, weight: .bold, design: .rounded))
                     Spacer()
                     Image(systemName: "chevron.right")
@@ -1882,14 +1882,14 @@ struct AboutView: View {
 struct LiveUpdateSheetView: View {
     @ObservedObject private var updater = LiveUpdateManager.shared
     @Environment(\.dismiss) private var dismiss
-    @State private var showPrivateTokenField: Bool = false
+    @State private var showIpaFilePicker: Bool = false
 
     var body: some View {
         NavigationStack {
             ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 16) {
                     headerHeroCard
-                    githubAutoUpdateCard
+                    directIpaUpdateCard
                     changelogCard
 
                     if updater.hasLivePatchUpdate || !updater.hasNativeCoreUpdate {
@@ -1917,30 +1917,81 @@ struct LiveUpdateSheetView: View {
                 }
             }
             .sheet(isPresented: $updater.showIpaShareSheet) {
-                if let fileURL = updater.extractedLocalIpaURL {
+                if let fileURL = updater.importedLocalIpaURL {
                     ActivityShareSheetView(items: [fileURL])
                 }
             }
         }
     }
 
-    private var githubAutoUpdateCard: some View {
-        VStack(alignment: .leading, spacing: 11) {
+    private var directIpaUpdateCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
-                Image(systemName: "arrow.down.doc.fill")
+                Image(systemName: "arrow.down.app.fill")
                     .font(.system(size: 16, weight: .bold))
                     .foregroundColor(.cyan)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Tự Động Cập Nhật Từ Link GitHub")
+                    Text("Cập Nhật Bằng File .IPA")
                         .font(.system(size: 15, weight: .bold, design: .rounded))
-                    Text("Hỗ trợ link GitHub Actions Artifact (.zip → tự giải nén .ipa), Run hoặc Release")
+                    Text("Chọn file .ipa từ ứng dụng Tệp hoặc dán link .ipa trực tiếp để cài đè giữ nguyên dữ liệu")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
             }
 
+            // Cách 1: Chọn trực tiếp file .IPA có sẵn trên iPhone (ứng dụng Tệp / iCloud)
+            Button {
+                showIpaFilePicker = true
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "folder.badge.plus")
+                        .font(.system(size: 15, weight: .bold))
+                    Text("CHỌN FILE .IPA TỪ MÁY (TỆP / ICLOUD)")
+                        .font(.system(size: 13, weight: .black, design: .rounded))
+                }
+                .foregroundColor(.white)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 13)
+                .background(
+                    LinearGradient(colors: [.cyan, .indigo], startPoint: .leading, endPoint: .trailing),
+                    in: RoundedRectangle(cornerRadius: 13, style: .continuous)
+                )
+            }
+            .buttonStyle(.plain)
+            .sheet(isPresented: $showIpaFilePicker) {
+                DocumentPicker(contentTypes: [.item]) { picked in
+                    updater.importLocalIpaFile(picked)
+                }
+            }
+
+            if updater.importedLocalIpaURL != nil {
+                Button {
+                    updater.showIpaShareSheet = true
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "square.and.arrow.up")
+                        Text("Mở \(updater.importedLocalIpaSummary) bằng TrollStore / ESign / Feather")
+                            .font(.caption.bold())
+                            .lineLimit(1)
+                    }
+                    .foregroundColor(.green)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                    .padding(.horizontal, 10)
+                    .background(Color.green.opacity(0.14), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+
+            Divider()
+
+            // Cách 2: Hoặc dán link tải trực tiếp file .IPA để cài đè 1 chạm (OTA / TrollStore / Feather / SideStore / AltStore)
+            Text("HOẶC DÁN LINK FILE .IPA TRỰC TIẾP:")
+                .font(.system(size: 10.5, weight: .bold))
+                .foregroundStyle(.secondary)
+
             HStack(spacing: 6) {
-                TextField("Dán link GitHub Artifact / Run / Release...", text: $updater.githubInputURL)
+                TextField("Dán link trực tiếp file .ipa...", text: $updater.customIpaLinkInput)
                     .font(.system(size: 12.5, design: .monospaced))
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
@@ -1949,7 +2000,7 @@ struct LiveUpdateSheetView: View {
 
                 Button {
                     if let clip = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines), !clip.isEmpty {
-                        updater.githubInputURL = clip
+                        updater.customIpaLinkInput = clip
                     }
                 } label: {
                     Text("Dán")
@@ -1963,160 +2014,65 @@ struct LiveUpdateSheetView: View {
             }
 
             Button {
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    showPrivateTokenField.toggle()
-                }
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: showPrivateTokenField ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 10, weight: .bold))
-                    Text("Repo Riêng Tư? Nhập GitHub Token (tùy chọn — Repo công khai bỏ trống)")
-                        .font(.caption2.bold())
-                }
-                .foregroundStyle(.secondary)
-            }
-            .buttonStyle(.plain)
-
-            if showPrivateTokenField {
-                SecureField("GitHub Token (chỉ lưu tạm trong RAM, không lưu ổ cứng)", text: $updater.githubOptionalToken)
-                    .font(.system(size: 12, design: .monospaced))
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
-                    .padding(10)
-                    .background(Color(UIColor.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-            }
-
-            Button {
                 KeyboardVisibilityMonitor.dismiss(haptic: false)
-                Task { _ = await updater.resolveGitHubUpdateLink() }
+                Task { await updater.prepareDirectIpaLink() }
             } label: {
-                HStack(spacing: 8) {
-                    if updater.isResolvingGitHub {
-                        ProgressView().tint(.white)
+                HStack(spacing: 7) {
+                    if updater.isPreparingIpaLink {
+                        ProgressView().scaleEffect(0.8).tint(.white)
                     } else {
-                        Image(systemName: "wand.and.stars")
+                        Image(systemName: "bolt.fill")
                     }
-                    Text(updater.isResolvingGitHub ? "ĐANG PHÂN TÍCH LINK GITHUB..." : "PHÂN TÍCH LINK & CHUẨN BỊ FILE .IPA")
-                        .font(.system(size: 13, weight: .black, design: .rounded))
-                }
-                .foregroundColor(.white)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 13)
-                .background(
-                    LinearGradient(colors: [.cyan, .indigo], startPoint: .leading, endPoint: .trailing),
-                    in: RoundedRectangle(cornerRadius: 13, style: .continuous)
-                )
-            }
-            .buttonStyle(.plain)
-            .disabled(updater.isResolvingGitHub || updater.isDownloadingGitHubIpa)
-
-            if updater.isDownloadingGitHubIpa {
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack {
-                        ProgressView().scaleEffect(0.75)
-                        Text(updater.githubPhaseText)
-                            .font(.caption2.bold())
-                            .foregroundColor(.cyan)
-                        Spacer()
-                        Text("\(Int(updater.githubProgress * 100))%")
-                            .font(.caption2.monospacedDigit().bold())
-                            .foregroundColor(.cyan)
-                    }
-                    ProgressView(value: updater.githubProgress)
-                        .tint(.cyan)
-                }
-                .padding(10)
-                .background(Color.cyan.opacity(0.08), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-            }
-
-            if let ok = updater.githubSuccessMessage {
-                Text(ok)
-                    .font(.caption.bold())
-                    .foregroundColor(.green)
-            }
-            if let err = updater.githubError {
-                Text(err)
-                    .font(.caption.bold())
-                    .foregroundColor(.red)
-            }
-
-            if let resolved = updater.resolvedGitHubUpdate, let links = resolved.native_links {
-                githubResolvedActionsBox(resolved: resolved, links: links)
-            }
-        }
-        .studioCard()
-    }
-
-    private func githubResolvedActionsBox(
-        resolved: RemoteGitHubUpdateResolveResponseDTO,
-        links: RemoteOtaNativeLinksDTO
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Image(systemName: "shippingbox.fill")
-                    .font(.caption)
-                    .foregroundColor(.green)
-                Text("\(resolved.artifact_name ?? "Artifact") → \(resolved.ipa_filename ?? "Discord.ipa")")
-                    .font(.caption.bold())
-                    .foregroundColor(.green)
-                Spacer()
-                if let sz = resolved.archive_size_bytes, sz > 0 {
-                    Text(String(format: "%.1f MB", Double(sz) / 1_048_576.0))
-                        .font(.caption2.monospacedDigit().bold())
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            if let ota = links.ota_itms_url, !ota.isEmpty {
-                installLinkButton(title: "📲 Cài Đè Trực Tiếp Chuẩn iOS OTA (Tự Giải Nén .ZIP)", color: .blue, urlStr: ota)
-            }
-            if let ts = links.trollstore_url, !ts.isEmpty {
-                installLinkButton(title: "⚡ Cài Đè 1-Chạm Qua TrollStore", color: .indigo, urlStr: ts)
-            }
-            HStack(spacing: 6) {
-                if let ss = links.sidestore_url, !ss.isEmpty {
-                    installLinkButton(title: "SideStore", color: .purple, urlStr: ss)
-                }
-                if let alt = links.altstore_url, !alt.isEmpty {
-                    installLinkButton(title: "AltStore", color: .teal, urlStr: alt)
-                }
-                if let fea = links.feather_url, !fea.isEmpty {
-                    installLinkButton(title: "Feather", color: .pink, urlStr: fea)
-                }
-            }
-
-            Button {
-                Task { await updater.downloadAndExtractGitHubIpaOnDevice() }
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "doc.zipper")
-                    Text("Tải .ZIP & Tự Giải Nén Ra .IPA Ngay Trên iPhone (ESign / Tệp)")
-                        .font(.system(size: 12, weight: .heavy, design: .rounded))
+                    Text(updater.isPreparingIpaLink ? "ĐANG TẠO LINK CÀI ĐÈ..." : "TẠO LINK CÀI ĐÈ 1-CHẠM TỪ LINK .IPA")
+                        .font(.system(size: 12.5, weight: .heavy, design: .rounded))
                 }
                 .foregroundColor(.white)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 11)
-                .background(Color.orange.opacity(0.92), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .background(Color.indigo.opacity(0.92), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
             .buttonStyle(.plain)
-            .disabled(updater.isDownloadingGitHubIpa)
+            .disabled(updater.isPreparingIpaLink)
 
-            if updater.extractedLocalIpaURL != nil {
-                Button {
-                    updater.showIpaShareSheet = true
-                } label: {
-                    Label("Mở Lại File .IPA Đã Giải Nén (Chia Sẻ / ESign / Lưu Tệp)", systemImage: "square.and.arrow.up")
-                        .font(.caption.bold())
-                        .foregroundColor(.green)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 9)
-                        .background(Color.green.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            if let ok = updater.customIpaStatusMsg {
+                Text(ok)
+                    .font(.caption.bold())
+                    .foregroundColor(.green)
+            }
+            if let err = updater.customIpaError {
+                Text("⚠️ \(err)")
+                    .font(.caption.bold())
+                    .foregroundColor(.red)
+            }
+
+            if let links = updater.customIpaNativeLinks {
+                VStack(alignment: .leading, spacing: 7) {
+                    if let ota = links.ota_itms_url, !ota.isEmpty {
+                        installLinkButton(title: "📲 Cài Đè Trực Tiếp Chuẩn iOS OTA", color: .blue, urlStr: ota)
+                    }
+                    if let ts = links.trollstore_url, !ts.isEmpty {
+                        installLinkButton(title: "⚡ Cài Đè 1-Chạm Qua TrollStore", color: .indigo, urlStr: ts)
+                    }
+                    HStack(spacing: 6) {
+                        if let ss = links.sidestore_url, !ss.isEmpty {
+                            installLinkButton(title: "SideStore", color: .purple, urlStr: ss)
+                        }
+                        if let alt = links.altstore_url, !alt.isEmpty {
+                            installLinkButton(title: "AltStore", color: .teal, urlStr: alt)
+                        }
+                        if let fea = links.feather_url, !fea.isEmpty {
+                            installLinkButton(title: "Feather", color: .pink, urlStr: fea)
+                        }
+                    }
+                    if let raw = links.direct_ipa_url, !raw.isEmpty {
+                        installLinkButton(title: "⬇️ Tải File \(updater.customIpaFileName)", color: .orange, urlStr: raw)
+                    }
                 }
-                .buttonStyle(.plain)
+                .padding(10)
+                .background(Color.green.opacity(0.07), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
         }
-        .padding(11)
-        .background(Color.green.opacity(0.07), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+        .studioCard()
     }
 
     private var headerHeroCard: some View {

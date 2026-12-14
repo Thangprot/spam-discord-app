@@ -186,18 +186,13 @@ struct RemoteOtaManifestDTO: Codable, Equatable {
     let min_spam_delay_ms: Int?
     let check_route: String?
     let apply_route: String?
-    let github_resolve_route: String?
+    let ipa_link_route: String?
     let native_links: RemoteOtaNativeLinksDTO?
 }
 
-struct RemoteGitHubUpdateResolveResponseDTO: Codable, Equatable {
+struct RemoteDirectIpaLinkResponseDTO: Codable, Equatable {
     let valid: Bool?
-    let source_kind: String?
-    let source_label: String?
-    let artifact_name: String?
     let ipa_filename: String?
-    let archive_size_bytes: Int?
-    let direct_zip_url: String?
     let native_links: RemoteOtaNativeLinksDTO?
     let error: String?
     let session_expired: Bool?
