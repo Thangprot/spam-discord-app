@@ -12,19 +12,77 @@ import Vision
 final class SupportKeyboardObserver: ObservableObject {
     static let shared = SupportKeyboardObserver()
     @Published var isVisible: Bool = false
+    @Published var keyboardMinY: CGFloat = UIScreen.main.bounds.height
+    @Published var suppressFloatingDismissPill: Bool = false
 
     private init() {
         let nc = NotificationCenter.default
-        nc.addObserver(forName: UIResponder.keyboardWillShowNotification, object: nil, queue: .main) { [weak self] _ in
-            withAnimation(.easeOut(duration: 0.16)) { self?.isVisible = true }
+        nc.addObserver(forName: UIResponder.keyboardWillShowNotification, object: nil, queue: .main) { [weak self] note in
+            self?.handleNotification(note, forceHidden: false)
         }
-        nc.addObserver(forName: UIResponder.keyboardWillHideNotification, object: nil, queue: .main) { [weak self] _ in
-            withAnimation(.easeOut(duration: 0.16)) { self?.isVisible = false }
+        nc.addObserver(forName: UIResponder.keyboardDidShowNotification, object: nil, queue: .main) { [weak self] note in
+            self?.handleNotification(note, forceHidden: false)
+        }
+        nc.addObserver(forName: UIResponder.keyboardWillChangeFrameNotification, object: nil, queue: .main) { [weak self] note in
+            self?.handleNotification(note, forceHidden: false)
+        }
+        nc.addObserver(forName: UIResponder.keyboardWillHideNotification, object: nil, queue: .main) { [weak self] note in
+            self?.handleNotification(note, forceHidden: true)
+        }
+        nc.addObserver(forName: UIResponder.keyboardDidHideNotification, object: nil, queue: .main) { [weak self] note in
+            self?.handleNotification(note, forceHidden: true)
         }
     }
 
-    static func hide() {
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    private func handleNotification(_ note: Notification, forceHidden: Bool) {
+        let rawDur = (note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double) ?? 0.22
+        let animDur = min(0.32, max(0.12, rawDur.isFinite ? rawDur : 0.22))
+
+        if forceHidden {
+            let fullH = Self.activeWindowHeight()
+            guard isVisible || abs(keyboardMinY - fullH) > 0.5 else { return }
+            withAnimation(.easeOut(duration: animDur)) {
+                self.isVisible = false
+                self.keyboardMinY = fullH
+            }
+            return
+        }
+
+        guard let endRect = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return }
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let activeScene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
+        let keyWindow = activeScene?.windows.first(where: { $0.isKeyWindow }) ?? activeScene?.windows.first
+        let windowBounds = keyWindow?.bounds ?? UIScreen.main.bounds
+        let frameInWindow = keyWindow?.convert(endRect, from: nil) ?? endRect
+        let rawOverlap = max(0, windowBounds.maxY - frameInWindow.minY)
+        let vis = rawOverlap > 44 && frameInWindow.height > 44
+        let minY = vis ? max(0, frameInWindow.minY) : windowBounds.maxY
+        if self.isVisible != vis || abs(self.keyboardMinY - minY) > 0.5 {
+            withAnimation(.easeOut(duration: animDur)) {
+                self.isVisible = vis
+                self.keyboardMinY = minY
+            }
+        }
+    }
+
+    private static func activeWindowHeight() -> CGFloat {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let activeScene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
+        let keyWindow = activeScene?.windows.first(where: { $0.isKeyWindow }) ?? activeScene?.windows.first
+        return keyWindow?.bounds.maxY ?? UIScreen.main.bounds.height
+    }
+
+    func bottomOverlap(for viewMaxYInGlobal: CGFloat) -> CGFloat {
+        guard isVisible, viewMaxYInGlobal.isFinite, keyboardMinY.isFinite, viewMaxYInGlobal > 100 else {
+            return 0
+        }
+        return max(0, viewMaxYInGlobal - keyboardMinY)
+    }
+
+    static func hide(haptic: Bool = true) {
+        if haptic {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        }
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
     }
 }
@@ -34,7 +92,7 @@ struct SupportKeyboardDismissOverlay: ViewModifier {
 
     func body(content: Content) -> some View {
         content.overlay(alignment: .bottomTrailing) {
-            if kb.isVisible {
+            if kb.isVisible && !kb.suppressFloatingDismissPill {
                 Button {
                     SupportKeyboardObserver.hide()
                 } label: {
@@ -700,6 +758,7 @@ struct SupportTicketsQueueTab: View {
 
 struct SupportAgentChatRoomView: View {
     @EnvironmentObject private var store: SupportAgentStore
+    @ObservedObject private var kb = SupportKeyboardObserver.shared
     let ticket: AgentTicketSummaryDTO
 
     private enum RoomModal: Identifiable {
@@ -728,73 +787,95 @@ struct SupportAgentChatRoomView: View {
     @State private var closeReasonInput: String = ""
 
     var body: some View {
-        VStack(spacing: 0) {
-            roomTopBar
+        GeometryReader { geo in
+            let kbOverlap = kb.bottomOverlap(for: geo.frame(in: .global).maxY)
+            VStack(spacing: 0) {
+                roomTopBar
 
-            ScrollViewReader { proxy in
-                ScrollView(showsIndicators: false) {
-                    LazyVStack(spacing: 10) {
-                        ForEach(store.activeMessages) { msg in
-                            AgentChatBubbleView(
-                                msg: msg,
-                                isMe: msg.sender_role == "agent",
-                                quickReactions: store.quickReactions,
-                                showReactBar: reactingMsgId == msg.msg_id,
-                                onToggleReactBar: {
-                                    withAnimation(.easeInOut(duration: 0.15)) {
-                                        reactingMsgId = (reactingMsgId == msg.msg_id) ? nil : msg.msg_id
-                                    }
-                                },
-                                onSelectReaction: { em in
-                                    reactingMsgId = nil
-                                    Task { await store.toggleReaction(msgId: msg.msg_id, emoji: em) }
-                                },
-                                onReply: { replyingTo = msg },
-                                onTapImage: { u in modal = .viewImage(u) }
-                            )
-                            .id(msg.msg_id)
-                        }
+                ScrollViewReader { proxy in
+                    ScrollView(showsIndicators: false) {
+                        LazyVStack(spacing: 10) {
+                            ForEach(store.activeMessages) { msg in
+                                AgentChatBubbleView(
+                                    msg: msg,
+                                    isMe: msg.sender_role == "agent",
+                                    quickReactions: store.quickReactions,
+                                    showReactBar: reactingMsgId == msg.msg_id,
+                                    onToggleReactBar: {
+                                        withAnimation(.easeInOut(duration: 0.15)) {
+                                            reactingMsgId = (reactingMsgId == msg.msg_id) ? nil : msg.msg_id
+                                        }
+                                    },
+                                    onSelectReaction: { em in
+                                        reactingMsgId = nil
+                                        Task { await store.toggleReaction(msgId: msg.msg_id, emoji: em) }
+                                    },
+                                    onReply: { replyingTo = msg },
+                                    onTapImage: { u in modal = .viewImage(u) }
+                                )
+                                .id(msg.msg_id)
+                            }
 
-                        if store.peerTyping {
-                            AgentTypingWaveRow(name: store.peerTypingName)
-                                .id("agent_peer_typing")
+                            if store.peerTyping {
+                                AgentTypingWaveRow(name: store.peerTypingName)
+                                    .id("agent_peer_typing")
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                    }
+                    .scrollDismissesKeyboard(.interactively)
+                    .onChange(of: store.activeMessages.count) { _ in
+                        if let last = store.activeMessages.last?.msg_id {
+                            withAnimation(.easeOut(duration: 0.2)) {
+                                proxy.scrollTo(last, anchor: .bottom)
+                            }
                         }
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
+                    .onChange(of: store.peerTyping) { typing in
+                        if typing {
+                            withAnimation(.easeOut(duration: 0.2)) {
+                                proxy.scrollTo("agent_peer_typing", anchor: .bottom)
+                            }
+                        }
+                    }
+                    .onChange(of: kb.isVisible) { vis in
+                        if vis, let last = store.activeMessages.last?.msg_id {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                                withAnimation(.easeOut(duration: 0.2)) {
+                                    proxy.scrollTo(last, anchor: .bottom)
+                                }
+                            }
+                        }
+                    }
                 }
-                .scrollDismissesKeyboard(.interactively)
-                .onChange(of: store.activeMessages.count) { _ in
-                    if let last = store.activeMessages.last?.msg_id {
-                        withAnimation(.easeOut(duration: 0.2)) {
-                            proxy.scrollTo(last, anchor: .bottom)
-                        }
+
+                if (store.selectedTicket?.status ?? ticket.status) == "closed" {
+                    HStack(spacing: 8) {
+                        Image(systemName: "lock.fill").foregroundColor(.orange)
+                        Text("Đoạn chat đã được đóng bởi \(store.selectedTicket?.closed_by_name ?? "Support").")
+                            .font(.caption.bold())
+                            .foregroundStyle(.secondary)
                     }
-                }
-                .onChange(of: store.peerTyping) { typing in
-                    if typing {
-                        withAnimation(.easeOut(duration: 0.2)) {
-                            proxy.scrollTo("agent_peer_typing", anchor: .bottom)
-                        }
-                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(14)
+                    .background(Color(UIColor.secondarySystemGroupedBackground))
+                } else {
+                    agentComposerBar
+                        .padding(.bottom, kb.isVisible ? (kbOverlap + 4) : 0)
                 }
             }
-
-            if (store.selectedTicket?.status ?? ticket.status) == "closed" {
-                HStack(spacing: 8) {
-                    Image(systemName: "lock.fill").foregroundColor(.orange)
-                    Text("Đoạn chat đã được đóng bởi \(store.selectedTicket?.closed_by_name ?? "Support").")
-                        .font(.caption.bold())
-                        .foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(14)
-                .background(Color(UIColor.secondarySystemGroupedBackground))
-            } else {
-                agentComposerBar
-            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
         .background(Color(UIColor.systemGroupedBackground).ignoresSafeArea())
+        .ignoresSafeArea(.keyboard, edges: .bottom)
+        .onAppear { kb.suppressFloatingDismissPill = true }
+        .onDisappear { kb.suppressFloatingDismissPill = false }
+        .onChange(of: kb.isVisible) { vis in
+            if vis && showEmojiDrawer {
+                showEmojiDrawer = false
+            }
+        }
         .sheet(item: $modal) { item in
             switch item {
             case .pickPhoto:
@@ -912,6 +993,20 @@ struct SupportAgentChatRoomView: View {
 
             Spacer(minLength: 4)
 
+            if kb.isVisible {
+                Button {
+                    SupportKeyboardObserver.hide()
+                } label: {
+                    Image(systemName: "keyboard.chevron.compact.down")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 6)
+                        .background(LinearGradient(colors: [.teal, .indigo], startPoint: .leading, endPoint: .trailing), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+
             Button {
                 modal = .customerKeySheet
                 if let k = cur.user_key {
@@ -1016,6 +1111,9 @@ struct SupportAgentChatRoomView: View {
                 .buttonStyle(.plain)
 
                 Button {
+                    if !showEmojiDrawer && kb.isVisible {
+                        SupportKeyboardObserver.hide(haptic: false)
+                    }
                     withAnimation(.easeInOut(duration: 0.18)) { showEmojiDrawer.toggle() }
                 } label: {
                     Image(systemName: showEmojiDrawer ? "keyboard" : "face.smiling.fill")

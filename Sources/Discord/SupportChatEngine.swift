@@ -713,119 +713,128 @@ struct UserSupportTabView: View {
     private let accentColors: [Color] = [Color(red: 0.08, green: 0.68, blue: 0.92), Color(red: 0.36, green: 0.34, blue: 0.96)]
 
     var body: some View {
-        NavigationStack {
-            ZStack(alignment: .top) {
-                StudioAmbientBackdrop(
-                    topColor: Color(red: 0.08, green: 0.68, blue: 0.92),
-                    secondColor: Color(red: 0.36, green: 0.34, blue: 0.96)
-                )
+        GeometryReader { geo in
+            let kbOverlap = kb.bottomOverlap(for: geo.frame(in: .global).maxY)
+            let idleTabClearance: CGFloat = nowPlaying.currentSession != nil ? 114 : 60
+            let composerBottomPadding: CGFloat = kb.isKeyboardVisible ? (kbOverlap + 4) : idleTabClearance
 
-                VStack(spacing: 0) {
-                    StudioTopHeaderBar(
-                        icon: RemoteUIBundleVault.shared.tab(index: 5)?.icon ?? "headphones.circle.fill",
-                        title: RemoteUIBundleVault.shared.supportTitle.isEmpty ? "Hỗ Trợ" : RemoteUIBundleVault.shared.supportTitle,
-                        subtitle: headerSubtitleText,
-                        isLive: support.currentTicket?.status == "active",
-                        liveText: "ĐANG HỖ TRỢ • \(support.currentTicket?.assigned_agent_name ?? "SUPPORT")",
-                        colors: accentColors
-                    ) {
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                showKeyDetailCard.toggle()
-                            }
-                            Task { await support.checkMyKeyStatus() }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "key.viewfinder")
-                                Text("Check Key")
-                            }
-                            .font(.caption.bold())
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 7)
-                            .background(
-                                LinearGradient(colors: accentColors, startPoint: .leading, endPoint: .trailing),
-                                in: Capsule()
-                            )
+            VStack(spacing: 0) {
+                StudioTopHeaderBar(
+                    icon: RemoteUIBundleVault.shared.tab(index: 5)?.icon ?? "headphones.circle.fill",
+                    title: RemoteUIBundleVault.shared.supportTitle.isEmpty ? "Hỗ Trợ" : RemoteUIBundleVault.shared.supportTitle,
+                    subtitle: headerSubtitleText,
+                    isLive: support.currentTicket?.status == "active",
+                    liveText: "ĐANG HỖ TRỢ • \(support.currentTicket?.assigned_agent_name ?? "SUPPORT")",
+                    colors: accentColors
+                ) {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            showKeyDetailCard.toggle()
                         }
-                    }
-
-                    if support.isAiEnabled {
-                        supportModeSwitcher
-                            .padding(.horizontal, 16)
-                            .padding(.bottom, 8)
-                    }
-
-                    if let banner = support.joinBannerText {
-                        HStack(spacing: 8) {
-                            Text(banner)
-                                .font(.system(size: 12, weight: .bold, design: .rounded))
-                                .foregroundColor(.white)
-                                .lineLimit(2)
-                            Spacer(minLength: 0)
+                        Task { await support.checkMyKeyStatus() }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "key.viewfinder")
+                            Text("Check Key")
                         }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 9)
+                        .font(.caption.bold())
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 7)
                         .background(
-                            LinearGradient(colors: [.green, .teal], startPoint: .leading, endPoint: .trailing),
-                            in: RoundedRectangle(cornerRadius: 13, style: .continuous)
+                            LinearGradient(colors: accentColors, startPoint: .leading, endPoint: .trailing),
+                            in: Capsule()
                         )
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 6)
-                        .transition(.move(edge: .top).combined(with: .opacity))
                     }
+                }
 
-                    if supportMode == .ai && support.isAiEnabled {
-                        aiChatContainer
-                    } else if let tk = support.currentTicket, !support.startNewFormEvenIfClosedExists {
-                        activeChatContainer(ticket: tk)
-                    } else {
-                        ScrollView(showsIndicators: false) {
-                            VStack(spacing: 14) {
-                                keyDiagnosticCard
-                                createTicketFormCard
-                            }
-                            .padding(.horizontal, 16)
-                            .padding(.top, 4)
-                            .padding(.bottom, 98)
+                if support.isAiEnabled {
+                    supportModeSwitcher
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 8)
+                }
+
+                if let banner = support.joinBannerText {
+                    HStack(spacing: 8) {
+                        Text(banner)
+                            .font(.system(size: 12, weight: .bold, design: .rounded))
+                            .foregroundColor(.white)
+                            .lineLimit(2)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .background(
+                        LinearGradient(colors: [.green, .teal], startPoint: .leading, endPoint: .trailing),
+                        in: RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    )
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 6)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                }
+
+                if supportMode == .ai && support.isAiEnabled {
+                    aiChatContainer(bottomPadding: composerBottomPadding)
+                } else if let tk = support.currentTicket, !support.startNewFormEvenIfClosedExists {
+                    activeChatContainer(ticket: tk, bottomPadding: composerBottomPadding)
+                } else {
+                    ScrollView(showsIndicators: false) {
+                        VStack(spacing: 14) {
+                            keyDiagnosticCard
+                            createTicketFormCard
                         }
-                        .scrollDismissesKeyboard(.interactively)
+                        .padding(.horizontal, 16)
+                        .padding(.top, 4)
+                        .padding(.bottom, kb.isKeyboardVisible ? (kbOverlap + 28) : (nowPlaying.currentSession != nil ? 140 : 98))
                     }
+                    .scrollDismissesKeyboard(.interactively)
                 }
             }
-            .toolbar(.hidden, for: .navigationBar)
-            .onAppear {
-                support.onTabAppear()
-                if !didPickInitialMode {
-                    didPickInitialMode = true
-                    if !support.isAiEnabled || support.hasActiveOpenTicket {
-                        supportMode = .human
-                    }
-                }
-            }
-            .onChange(of: support.hasActiveOpenTicket) { hasOpen in
-                if hasOpen && support.currentTicket?.status == "active" && !support.isAiEnabled {
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        }
+        .background {
+            StudioAmbientBackdrop(
+                topColor: Color(red: 0.08, green: 0.68, blue: 0.92),
+                secondColor: Color(red: 0.36, green: 0.34, blue: 0.96)
+            )
+        }
+        .ignoresSafeArea(.keyboard, edges: .bottom)
+        .onAppear {
+            support.onTabAppear()
+            if !didPickInitialMode {
+                didPickInitialMode = true
+                if !support.isAiEnabled || support.hasActiveOpenTicket {
                     supportMode = .human
                 }
             }
-            .onDisappear { support.onTabDisappear() }
-            .sheet(item: $activeSheet) { item in
-                switch item {
-                case .pickNewTicketPhoto:
-                    PhotoLibraryPicker(filterMode: .imagesOnly) { url, _ in
-                        if let data = try? Data(contentsOf: url), let img = UIImage(data: data) {
-                            newTicketPhoto = img
-                        }
+        }
+        .onChange(of: support.hasActiveOpenTicket) { hasOpen in
+            if hasOpen && support.currentTicket?.status == "active" && !support.isAiEnabled {
+                supportMode = .human
+            }
+        }
+        .onChange(of: kb.isKeyboardVisible) { visible in
+            if visible && showEmojiDrawer {
+                showEmojiDrawer = false
+            }
+        }
+        .onDisappear { support.onTabDisappear() }
+        .sheet(item: $activeSheet) { item in
+            switch item {
+            case .pickNewTicketPhoto:
+                PhotoLibraryPicker(filterMode: .imagesOnly) { url, _ in
+                    if let data = try? Data(contentsOf: url), let img = UIImage(data: data) {
+                        newTicketPhoto = img
                     }
-                case .pickChatPhoto:
-                    PhotoLibraryPicker(filterMode: .imagesOnly) { url, _ in
-                        if let data = try? Data(contentsOf: url), let img = UIImage(data: data) {
-                            pendingChatPhoto = img
-                        }
-                    }
-                case .previewImage(let urlStr):
-                    SupportFullscreenImageSheet(imageURL: urlStr)
                 }
+            case .pickChatPhoto:
+                PhotoLibraryPicker(filterMode: .imagesOnly) { url, _ in
+                    if let data = try? Data(contentsOf: url), let img = UIImage(data: data) {
+                        pendingChatPhoto = img
+                    }
+                }
+            case .previewImage(let urlStr):
+                SupportFullscreenImageSheet(imageURL: urlStr)
             }
         }
     }
@@ -905,7 +914,7 @@ struct UserSupportTabView: View {
     }
 
     // MARK: - 0. PHÒNG CHAT TRỢ LÝ AI SUPPORT (CHỈ CHECK KEY & HƯỚNG DẪN APP)
-    private var aiChatContainer: some View {
+    private func aiChatContainer(bottomPadding: CGFloat) -> some View {
         VStack(spacing: 0) {
             if showKeyDetailCard {
                 keyDiagnosticCard
@@ -913,9 +922,11 @@ struct UserSupportTabView: View {
                     .padding(.bottom, 8)
             }
 
-            aiScopeNoticeBanner
-                .padding(.horizontal, 16)
-                .padding(.bottom, 6)
+            if !kb.isKeyboardVisible {
+                aiScopeNoticeBanner
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 6)
+            }
 
             ScrollViewReader { proxy in
                 ScrollView(showsIndicators: false) {
@@ -948,13 +959,24 @@ struct UserSupportTabView: View {
                         }
                     }
                 }
+                .onChange(of: kb.isKeyboardVisible) { visible in
+                    if visible, let lastId = support.aiMessages.last?.id {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                            withAnimation(.easeOut(duration: 0.22)) {
+                                proxy.scrollTo(lastId, anchor: .bottom)
+                            }
+                        }
+                    }
+                }
             }
 
-            aiQuickPromptsStrip
-                .padding(.bottom, 4)
+            if !kb.isKeyboardVisible {
+                aiQuickPromptsStrip
+                    .padding(.bottom, 4)
+            }
 
             aiComposerSection
-                .padding(.bottom, kb.isKeyboardVisible ? 0 : (nowPlaying.currentSession != nil ? 112 : 58))
+                .padding(.bottom, bottomPadding)
         }
     }
 
@@ -1332,7 +1354,7 @@ struct UserSupportTabView: View {
     }
 
     // MARK: - 3. PHÒNG CHAT HỖ TRỢ TRỰC TIẾP (GỬI ẢNH, THẢ CẢM XÚC, REPLY, TYPING, EMOJI)
-    private func activeChatContainer(ticket: SupportTicketDTO) -> some View {
+    private func activeChatContainer(ticket: SupportTicketDTO, bottomPadding: CGFloat) -> some View {
         VStack(spacing: 0) {
             if showKeyDetailCard {
                 keyDiagnosticCard
@@ -1397,15 +1419,24 @@ struct UserSupportTabView: View {
                         }
                     }
                 }
+                .onChange(of: kb.isKeyboardVisible) { visible in
+                    if visible, let lastId = support.messages.last?.msg_id {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                            withAnimation(.easeOut(duration: 0.22)) {
+                                proxy.scrollTo(lastId, anchor: .bottom)
+                            }
+                        }
+                    }
+                }
             }
 
             if ticket.status == "closed" {
                 closedTicketFooter(ticket: ticket)
                     .padding(.horizontal, 14)
-                    .padding(.bottom, kb.isKeyboardVisible ? 8 : (nowPlaying.currentSession != nil ? 116 : 64))
+                    .padding(.bottom, bottomPadding + 4)
             } else {
                 chatComposerSection
-                    .padding(.bottom, kb.isKeyboardVisible ? 0 : (nowPlaying.currentSession != nil ? 112 : 58))
+                    .padding(.bottom, bottomPadding)
             }
         }
     }
@@ -1544,6 +1575,9 @@ struct UserSupportTabView: View {
                 .buttonStyle(.plain)
 
                 Button {
+                    if !showEmojiDrawer && kb.isKeyboardVisible {
+                        KeyboardVisibilityMonitor.dismiss(haptic: false)
+                    }
                     withAnimation(.easeInOut(duration: 0.18)) {
                         showEmojiDrawer.toggle()
                     }

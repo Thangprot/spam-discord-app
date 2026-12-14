@@ -403,7 +403,112 @@ struct FeatureLockedOverlayView: View {
     }
 }
 
-/// Thanh trượt 64-bit Double mượt mà (KHÔNG dùng tham số step: của SwiftUI Slider để tránh lỗi văng Float/tick-marks trên iOS 16–26)
+/// Thanh trượt Native UIKit UISlider bọc UIViewRepresentable (chống 100% lỗi văng SwiftUI Slider / AttributeGraph / Liquid Glass trên iOS 16–26)
+struct StudioNativeUISlider: UIViewRepresentable {
+    var value: Double
+    let minValue: Double
+    let maxValue: Double
+    var step: Double = 0
+    var tint: Color = .accentColor
+    var onValueChanged: (Double) -> Void
+    var onEditingChanged: ((Bool) -> Void)? = nil
+
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    func makeUIView(context: Context) -> UISlider {
+        let slider = UISlider(frame: .zero)
+        slider.isContinuous = true
+        slider.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        slider.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let bounds = safeBounds()
+        slider.minimumValue = Float(bounds.lo)
+        slider.maximumValue = Float(bounds.hi)
+        slider.value = clampedFloat(value, lo: bounds.lo, hi: bounds.hi)
+        slider.minimumTrackTintColor = UIColor(tint)
+        slider.isEnabled = isEnabled
+        slider.addTarget(context.coordinator, action: #selector(Coordinator.valueChanged(_:)), for: .valueChanged)
+        slider.addTarget(context.coordinator, action: #selector(Coordinator.touchDown(_:)), for: .touchDown)
+        slider.addTarget(
+            context.coordinator,
+            action: #selector(Coordinator.touchUp(_:)),
+            for: [.touchUpInside, .touchUpOutside, .touchCancel]
+        )
+        return slider
+    }
+
+    func updateUIView(_ uiView: UISlider, context: Context) {
+        context.coordinator.parent = self
+        let bounds = safeBounds()
+        let safeMin = Float(bounds.lo)
+        let safeMax = Float(bounds.hi)
+        if abs(uiView.minimumValue - safeMin) > 1e-5 { uiView.minimumValue = safeMin }
+        if abs(uiView.maximumValue - safeMax) > 1e-5 { uiView.maximumValue = safeMax }
+        uiView.minimumTrackTintColor = UIColor(tint)
+        if uiView.isEnabled != isEnabled { uiView.isEnabled = isEnabled }
+        if !context.coordinator.isDragging {
+            let target = clampedFloat(value, lo: bounds.lo, hi: bounds.hi)
+            if abs(uiView.value - target) > 1e-4 {
+                uiView.setValue(target, animated: false)
+            }
+        }
+    }
+
+    private func safeBounds() -> (lo: Double, hi: Double) {
+        let lo = minValue.isFinite ? minValue : 0.0
+        let rawHi = maxValue.isFinite ? maxValue : (lo + 1.0)
+        let hi = rawHi > lo ? rawHi : (lo + 0.0001)
+        return (lo, hi)
+    }
+
+    private func clampedFloat(_ raw: Double, lo: Double, hi: Double) -> Float {
+        let safe = raw.isFinite ? raw : lo
+        return Float(min(hi, max(lo, safe)))
+    }
+
+    final class Coordinator: NSObject {
+        var parent: StudioNativeUISlider
+        var isDragging = false
+
+        init(_ parent: StudioNativeUISlider) {
+            self.parent = parent
+        }
+
+        @objc func touchDown(_ sender: UISlider) {
+            isDragging = true
+            parent.onEditingChanged?(true)
+        }
+
+        @objc func touchUp(_ sender: UISlider) {
+            isDragging = false
+            emitQuantized(sender)
+            parent.onEditingChanged?(false)
+        }
+
+        @objc func valueChanged(_ sender: UISlider) {
+            emitQuantized(sender)
+        }
+
+        private func emitQuantized(_ sender: UISlider) {
+            let bounds = parent.safeBounds()
+            let raw = Double(sender.value)
+            guard raw.isFinite else { return }
+            let quantized: Double
+            if parent.step > 0 && parent.step.isFinite {
+                quantized = ((raw - bounds.lo) / parent.step).rounded() * parent.step + bounds.lo
+            } else {
+                quantized = raw
+            }
+            let clamped = min(bounds.hi, max(bounds.lo, quantized))
+            parent.onValueChanged(clamped)
+        }
+    }
+}
+
+/// Thanh trượt 64-bit Double mượt mà dùng native UIKit UISlider (không văng trên mọi bản iOS 16–26)
 struct StudioSmoothSlider: View {
     @Binding var value: Float
     let range: ClosedRange<Double>
@@ -412,29 +517,21 @@ struct StudioSmoothSlider: View {
     var onChanged: ((Float) -> Void)? = nil
 
     var body: some View {
-        Slider(
-            value: Binding<Double>(
-                get: {
-                    let raw = Double(value)
-                    guard raw.isFinite else { return range.lowerBound }
-                    return min(range.upperBound, max(range.lowerBound, raw))
-                },
-                set: { newVal in
-                    guard newVal.isFinite else { return }
-                    let quantized: Double
-                    if step > 0 {
-                        quantized = ((newVal - range.lowerBound) / step).rounded() * step + range.lowerBound
-                    } else {
-                        quantized = newVal
-                    }
-                    let clamped = Float(min(range.upperBound, max(range.lowerBound, quantized)))
+        StudioNativeUISlider(
+            value: value.isFinite ? Double(value) : range.lowerBound,
+            minValue: range.lowerBound,
+            maxValue: range.upperBound,
+            step: step,
+            tint: tint,
+            onValueChanged: { newVal in
+                let clamped = Float(min(range.upperBound, max(range.lowerBound, newVal)))
+                if clamped != value {
                     value = clamped
-                    onChanged?(clamped)
                 }
-            ),
-            in: range
+                onChanged?(clamped)
+            }
         )
-        .tint(tint)
+        .frame(height: 32)
     }
 }
 
@@ -445,26 +542,20 @@ struct StudioSmoothDoubleSlider: View {
     var tint: Color = .accentColor
 
     var body: some View {
-        Slider(
-            value: Binding<Double>(
-                get: {
-                    guard value.isFinite else { return range.lowerBound }
-                    return min(range.upperBound, max(range.lowerBound, value))
-                },
-                set: { newVal in
-                    guard newVal.isFinite else { return }
-                    let quantized: Double
-                    if step > 0 {
-                        quantized = ((newVal - range.lowerBound) / step).rounded() * step + range.lowerBound
-                    } else {
-                        quantized = newVal
-                    }
-                    value = min(range.upperBound, max(range.lowerBound, quantized))
+        StudioNativeUISlider(
+            value: value.isFinite ? value : range.lowerBound,
+            minValue: range.lowerBound,
+            maxValue: range.upperBound,
+            step: step,
+            tint: tint,
+            onValueChanged: { newVal in
+                let clamped = min(range.upperBound, max(range.lowerBound, newVal))
+                if abs(clamped - value) > 1e-6 {
+                    value = clamped
                 }
-            ),
-            in: range
+            }
         )
-        .tint(tint)
+        .frame(height: 32)
     }
 }
 
@@ -518,44 +609,105 @@ final class KeyboardVisibilityMonitor: ObservableObject {
     static let shared = KeyboardVisibilityMonitor()
 
     @Published var isKeyboardVisible: Bool = false
+    /// Phần chiều cao bàn phím nhô lên PHÍA TRÊN vùng safeAreaInsets.bottom của màn hình hiện tại
+    @Published var keyboardHeight: CGFloat = 0
+    /// Tọa độ Y mép trên cùng của bàn phím trong hệ tọa độ cửa sổ (.global) — dùng để tự căn chỉnh chính xác tuyệt đối 0px lệch / 0px đè!
+    @Published var keyboardMinY: CGFloat = UIScreen.main.bounds.height
+    /// Tạm ẩn nút nổi "Ẩn phím" ở góc dưới phải khi đang ở phòng chat (vì header đã có nút "Ẩn phím" gọn gàng, tránh đè nút Gửi)
+    @Published var suppressFloatingDismissPill: Bool = false
 
     private init() {
         let nc = NotificationCenter.default
-        nc.addObserver(forName: UIResponder.keyboardWillShowNotification, object: nil, queue: .main) { [weak self] _ in
-            guard let self = self, !self.isKeyboardVisible else { return }
-            withAnimation(.easeOut(duration: 0.18)) {
-                self.isKeyboardVisible = true
-            }
+        nc.addObserver(forName: UIResponder.keyboardWillShowNotification, object: nil, queue: .main) { [weak self] note in
+            self?.handleKeyboardNotification(note, forceHidden: false)
         }
-        nc.addObserver(forName: UIResponder.keyboardDidShowNotification, object: nil, queue: .main) { [weak self] _ in
-            guard let self = self, !self.isKeyboardVisible else { return }
-            self.isKeyboardVisible = true
-        }
-        nc.addObserver(forName: UIResponder.keyboardWillHideNotification, object: nil, queue: .main) { [weak self] _ in
-            guard let self = self, self.isKeyboardVisible else { return }
-            withAnimation(.easeOut(duration: 0.16)) {
-                self.isKeyboardVisible = false
-            }
-        }
-        nc.addObserver(forName: UIResponder.keyboardDidHideNotification, object: nil, queue: .main) { [weak self] _ in
-            guard let self = self, self.isKeyboardVisible else { return }
-            self.isKeyboardVisible = false
+        nc.addObserver(forName: UIResponder.keyboardDidShowNotification, object: nil, queue: .main) { [weak self] note in
+            self?.handleKeyboardNotification(note, forceHidden: false)
         }
         nc.addObserver(forName: UIResponder.keyboardWillChangeFrameNotification, object: nil, queue: .main) { [weak self] note in
-            guard let self = self,
-                  let endRect = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return }
-            let screenHeight = UIScreen.main.bounds.height
-            let visible = endRect.height > 44 && endRect.minY < (screenHeight - 36)
-            if self.isKeyboardVisible != visible {
-                withAnimation(.easeOut(duration: 0.16)) {
-                    self.isKeyboardVisible = visible
-                }
+            self?.handleKeyboardNotification(note, forceHidden: false)
+        }
+        nc.addObserver(forName: UIResponder.keyboardWillHideNotification, object: nil, queue: .main) { [weak self] note in
+            self?.handleKeyboardNotification(note, forceHidden: true)
+        }
+        nc.addObserver(forName: UIResponder.keyboardDidHideNotification, object: nil, queue: .main) { [weak self] note in
+            self?.handleKeyboardNotification(note, forceHidden: true)
+        }
+    }
+
+    private func handleKeyboardNotification(_ note: Notification, forceHidden: Bool) {
+        let rawDur = (note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double) ?? 0.22
+        let animDur = min(0.32, max(0.12, rawDur.isFinite ? rawDur : 0.22))
+
+        if forceHidden {
+            let fullH = Self.activeWindowHeight()
+            guard isKeyboardVisible || keyboardHeight > 0 || abs(keyboardMinY - fullH) > 0.5 else { return }
+            withAnimation(.easeOut(duration: animDur)) {
+                self.isKeyboardVisible = false
+                self.keyboardHeight = 0
+                self.keyboardMinY = fullH
+            }
+            return
+        }
+
+        guard let endRect = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else {
+            return
+        }
+        let metrics = Self.computeKeyboardMetrics(from: endRect)
+        if self.isKeyboardVisible != metrics.visible
+            || abs(self.keyboardHeight - metrics.inset) > 0.5
+            || abs(self.keyboardMinY - metrics.minY) > 0.5 {
+            withAnimation(.easeOut(duration: animDur)) {
+                self.isKeyboardVisible = metrics.visible
+                self.keyboardHeight = metrics.inset
+                self.keyboardMinY = metrics.minY
             }
         }
     }
 
-    static func dismiss() {
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    private static func activeWindowHeight() -> CGFloat {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let activeScene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
+        let keyWindow = activeScene?.windows.first(where: { $0.isKeyWindow }) ?? activeScene?.windows.first
+        return keyWindow?.bounds.maxY ?? UIScreen.main.bounds.height
+    }
+
+    private static func computeKeyboardMetrics(from endFrameScreen: CGRect) -> (visible: Bool, inset: CGFloat, minY: CGFloat) {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let activeScene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
+        let keyWindow = activeScene?.windows.first(where: { $0.isKeyWindow }) ?? activeScene?.windows.first
+
+        let windowBounds: CGRect
+        let frameInWindow: CGRect
+        let bottomSafe: CGFloat
+        if let win = keyWindow {
+            windowBounds = win.bounds
+            frameInWindow = win.convert(endFrameScreen, from: nil)
+            bottomSafe = win.safeAreaInsets.bottom
+        } else {
+            windowBounds = UIScreen.main.bounds
+            frameInWindow = endFrameScreen
+            bottomSafe = 0
+        }
+
+        let rawOverlap = max(0, windowBounds.maxY - frameInWindow.minY)
+        let visible = rawOverlap > 44 && frameInWindow.height > 44
+        let effectiveInset = visible ? max(0, rawOverlap - bottomSafe) : 0
+        let safeMinY = visible ? max(0, frameInWindow.minY) : windowBounds.maxY
+        return (visible, effectiveInset, safeMinY)
+    }
+
+    func bottomOverlap(for viewMaxYInGlobal: CGFloat) -> CGFloat {
+        guard isKeyboardVisible, viewMaxYInGlobal.isFinite, keyboardMinY.isFinite, viewMaxYInGlobal > 100 else {
+            return 0
+        }
+        return max(0, viewMaxYInGlobal - keyboardMinY)
+    }
+
+    static func dismiss(haptic: Bool = true) {
+        if haptic {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        }
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
     }
 }
@@ -599,7 +751,7 @@ struct UniversalKeyboardDismissModifier: ViewModifier {
     func body(content: Content) -> some View {
         content
             .overlay(alignment: .bottomTrailing) {
-                if kb.isKeyboardVisible {
+                if kb.isKeyboardVisible && !kb.suppressFloatingDismissPill {
                     Button {
                         KeyboardVisibilityMonitor.dismiss()
                     } label: {

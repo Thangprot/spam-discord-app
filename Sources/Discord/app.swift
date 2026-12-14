@@ -8472,8 +8472,401 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
 }
 
 // ==============================================================================
-// MARK: - VOICE ROOM & XẢ MIC TAB VIEW (MODERN STUDIO CONTROL DECK)
+// MARK: - VOICE ROOM & XẢ MIC TAB VIEW (MODULAR STUDIO CONTROL DECK — ZERO-CRASH)
 // ==============================================================================
+
+enum VoiceRoomActiveSheet: String, Identifiable {
+    case guildPicker
+    case musicDocument
+    case musicPhoto
+    case streamMedia
+    case camMedia
+    case streamPhoto
+    case camPhoto
+    var id: String { rawValue }
+}
+
+private struct VoiceLivePulseDot: View {
+    let color: Color
+    var ringSize: CGFloat = 18
+    var dotSize: CGFloat = 9
+    var duration: Double = 0.95
+    @State private var pulsing = false
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .fill(color.opacity(0.28))
+                .frame(width: ringSize, height: ringSize)
+                .scaleEffect(pulsing ? 1.25 : 0.82)
+            Circle()
+                .fill(color)
+                .frame(width: dotSize, height: dotSize)
+        }
+        .onAppear {
+            DispatchQueue.main.async {
+                withAnimation(.easeInOut(duration: duration).repeatForever(autoreverses: true)) {
+                    pulsing = true
+                }
+            }
+        }
+    }
+}
+
+private enum VoiceStudioUI {
+    static func safeInt(_ value: Float) -> Int {
+        guard value.isFinite else { return 0 }
+        return Int(min(Float(Int.max / 2), max(Float(Int.min / 2), value)))
+    }
+
+    static func safeInt(_ value: Double) -> Int {
+        guard value.isFinite else { return 0 }
+        return Int(min(1_000_000_000.0, max(-1_000_000_000.0, value)))
+    }
+
+    static func activeTokens(in app: AppState) -> [TokenInfo] {
+        if !app.selectedTokenIds.isEmpty {
+            return app.tokens.filter { app.selectedTokenIds.contains($0.id) }
+        }
+        if let at = app.activeToken { return [at] }
+        return app.tokens
+    }
+
+    static func singleTokenList(in app: AppState) -> [TokenInfo] {
+        if let at = app.activeToken { return [at] }
+        if let f = app.tokens.first { return [f] }
+        return []
+    }
+
+    static func formatTime(_ d: Date) -> String {
+        let df = DateFormatter()
+        df.dateFormat = "HH:mm:ss"
+        return df.string(from: d)
+    }
+
+    static func formatSeconds(_ sec: Double) -> String {
+        let s = max(0, safeInt(sec))
+        let m = s / 60
+        let r = s % 60
+        return String(format: "%02d:%02d", m, r)
+    }
+
+    static func shortQualityTitle(_ q: TreoVideoQualityMode) -> String {
+        switch q {
+        case .autoNitro: return "Tự động Nitro"
+        case .hd720p30: return "720p • 30fps"
+        case .fhd1080p60: return "1080p • 60fps"
+        }
+    }
+
+    static func fxSymbol(for fx: SpamAudioFX) -> String {
+        let lower = fx.rawValue.lowercased()
+        if lower.contains("bass") { return "speaker.wave.3.fill" }
+        if lower.contains("night") { return "bolt.fill" }
+        if lower.contains("slow") { return "moon.stars.fill" }
+        if lower.contains("ear") { return "flame.fill" }
+        return "waveform"
+    }
+
+    static func logLineColor(for message: String) -> Color {
+        if message.contains("❌") || message.contains("Lỗi") || message.contains("lỗi") {
+            return Color(red: 1.0, green: 0.45, blue: 0.45)
+        }
+        if message.contains("✅") || message.contains("🎬") || message.contains("sẵn sàng") {
+            return Color(red: 0.36, green: 0.92, blue: 0.56)
+        }
+        if message.contains("⚠️") {
+            return Color(red: 1.0, green: 0.78, blue: 0.32)
+        }
+        if message.contains("🌙") || message.contains("⚡") || message.contains("🔐") || message.contains("🌐") || message.contains("📺") {
+            return Color(red: 0.46, green: 0.84, blue: 1.0)
+        }
+        return Color(white: 0.84)
+    }
+
+    static func card<Content: View>(
+        borderColor: Color = Color.primary.opacity(0.07),
+        borderWidth: CGFloat = 1,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            content()
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(UIColor.secondarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .stroke(borderColor, lineWidth: borderWidth)
+        )
+        .shadow(color: Color.black.opacity(0.05), radius: 10, y: 4)
+    }
+
+    static func iconSquircle(systemName: String, colors: [Color], size: CGFloat = 34) -> some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: size * 0.30, style: .continuous)
+                .fill(LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing))
+                .frame(width: size, height: size)
+            Image(systemName: systemName)
+                .font(.system(size: size * 0.45, weight: .bold))
+                .foregroundColor(.white)
+        }
+    }
+
+    static func microBadge(_ text: String, bg: Color, fg: Color = .white) -> some View {
+        Text(text)
+            .font(.system(size: 9, weight: .black, design: .rounded))
+            .tracking(0.3)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(bg)
+            .foregroundColor(fg)
+            .clipShape(Capsule())
+    }
+
+    static func tactileOptionPill(
+        title: String,
+        icon: String,
+        isSelected: Bool,
+        accent: Color,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.system(size: 12, weight: .bold))
+                Text(title)
+                    .font(.system(size: 12, weight: .bold, design: .rounded))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.82)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 10)
+            .background(isSelected ? accent.opacity(0.16) : Color(UIColor.tertiarySystemGroupedBackground))
+            .foregroundColor(isSelected ? accent : .secondary)
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(isSelected ? accent.opacity(0.45) : Color.clear, lineWidth: 1.2)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    static func tactileFeatureTile(
+        title: String,
+        subtitle: String,
+        icon: String,
+        isOn: Bool,
+        activeColor: Color,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Image(systemName: icon)
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundColor(isOn ? .white : activeColor)
+                        .frame(width: 30, height: 30)
+                        .background(isOn ? activeColor : activeColor.opacity(0.14))
+                        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    Spacer()
+                    Text(isOn ? "BẬT" : "TẮT")
+                        .font(.system(size: 10, weight: .black, design: .rounded))
+                        .foregroundColor(isOn ? activeColor : .secondary)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.system(size: 13, weight: .bold, design: .rounded))
+                        .foregroundColor(.primary)
+                        .lineLimit(1)
+                    Text(subtitle)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(isOn ? activeColor.opacity(0.11) : Color(UIColor.tertiarySystemGroupedBackground))
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(isOn ? activeColor.opacity(0.45) : Color.clear, lineWidth: 1.2)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    static func presetChip(label: String, isSelected: Bool, color: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(label)
+                .font(.system(size: 11, weight: .bold, design: .rounded))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 6)
+                .background(isSelected ? color : Color(UIColor.secondarySystemGroupedBackground))
+                .foregroundColor(isSelected ? .white : .primary)
+                .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    static func cacheReadinessView(status: H264CacheStatus, accent: Color) -> some View {
+        switch status {
+        case .none:
+            EmptyView()
+        case .directPassthrough:
+            HStack(spacing: 5) {
+                Image(systemName: "checkmark.seal.fill").font(.system(size: 11))
+                Text("Sẵn sàng chạy nền Full Video (Direct 0% GPU)")
+                    .font(.system(size: 10, weight: .bold))
+                    .lineLimit(1)
+            }
+            .foregroundColor(.green)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(Color.green.opacity(0.12))
+            .clipShape(Capsule())
+        case .ready(let totalSec):
+            HStack(spacing: 5) {
+                Image(systemName: "checkmark.seal.fill").font(.system(size: 11))
+                Text("Sẵn sàng chạy nền Full Video (\(formatSeconds(totalSec)) • 0% GPU)")
+                    .font(.system(size: 10, weight: .bold))
+                    .lineLimit(1)
+            }
+            .foregroundColor(.green)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(Color.green.opacity(0.12))
+            .clipShape(Capsule())
+        case .preparing(let pct, let cachedSec):
+            let clampedPct = pct.isFinite ? min(1.0, max(0.0, pct)) : 0.0
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 5) {
+                    ProgressView()
+                        .scaleEffect(0.65)
+                        .frame(width: 12, height: 12)
+                    Text("Đang tối ưu chạy nền Full Video: \(safeInt(clampedPct * 100))% (\(formatSeconds(cachedSec)))")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(accent)
+                        .lineLimit(1)
+                }
+                ProgressView(value: clampedPct)
+                    .tint(accent)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .background(accent.opacity(0.09))
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        case .pausedForBackground(let pct, let cachedSec):
+            let clampedPct = pct.isFinite ? min(1.0, max(0.0, pct)) : 0.0
+            HStack(spacing: 5) {
+                Image(systemName: "moon.stars.fill").font(.system(size: 11))
+                Text("Đã tối ưu \(safeInt(clampedPct * 100))% (\(formatSeconds(cachedSec))) • Mở app để tối ưu nốt")
+                    .font(.system(size: 10, weight: .bold))
+                    .lineLimit(1)
+            }
+            .foregroundColor(.orange)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(Color.orange.opacity(0.14))
+            .clipShape(Capsule())
+        case .failed(let msg):
+            HStack(spacing: 5) {
+                Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 11))
+                Text(msg)
+                    .font(.system(size: 10, weight: .bold))
+                    .lineLimit(1)
+            }
+            .foregroundColor(.red)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(Color.red.opacity(0.12))
+            .clipShape(Capsule())
+        }
+    }
+}
+
+private struct VoiceTerminalLogCard: View {
+    let title: String
+    let accent: Color
+    let logs: [VoiceLogEntry]
+    let onClear: () -> Void
+    @State private var copied = false
+
+    var body: some View {
+        VoiceStudioUI.card {
+            HStack(spacing: 10) {
+                VoiceStudioUI.iconSquircle(systemName: "terminal.fill", colors: [accent, accent.opacity(0.7)], size: 30)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title)
+                        .font(.system(size: 15, weight: .bold, design: .rounded))
+                    Text("\(logs.count) dòng gần nhất")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+
+                Button {
+                    let dump = logs.map { "[\(VoiceStudioUI.formatTime($0.timestamp))] \($0.message)" }.joined(separator: "\n")
+                    UIPasteboard.general.string = dump
+                    copied = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                        copied = false
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                        Text(copied ? "Đã copy" : "Copy")
+                    }
+                    .font(.caption2.bold())
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(copied ? Color.green.opacity(0.16) : Color(UIColor.tertiarySystemGroupedBackground))
+                    .foregroundColor(copied ? .green : .primary)
+                    .clipShape(Capsule())
+                }
+
+                Button(action: onClear) {
+                    Image(systemName: "trash")
+                        .font(.caption.bold())
+                        .padding(6)
+                        .background(Color.red.opacity(0.12))
+                        .foregroundColor(.red)
+                        .clipShape(Circle())
+                }
+            }
+
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 5) {
+                    ForEach(logs) { log in
+                        HStack(alignment: .top, spacing: 6) {
+                            Text(VoiceStudioUI.formatTime(log.timestamp))
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .foregroundColor(Color(white: 0.52))
+                            Text(log.message)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundColor(VoiceStudioUI.logLineColor(for: log.message))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+                .padding(10)
+            }
+            .frame(height: 145)
+            .background(Color(red: 0.08, green: 0.09, blue: 0.13))
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(Color.white.opacity(0.08), lineWidth: 1)
+            )
+        }
+    }
+}
+
 struct VoiceRoomTabView: View {
     @EnvironmentObject var app: AppState
     @EnvironmentObject var voiceRoom: VoiceRoomManager
@@ -8487,23 +8880,7 @@ struct VoiceRoomTabView: View {
         var id: String { rawValue }
     }
 
-    enum ActiveSheet: String, Identifiable {
-        case guildPicker
-        case musicDocument
-        case musicPhoto
-        case streamMedia
-        case camMedia
-        case streamPhoto
-        case camPhoto
-        var id: String { rawValue }
-    }
-
-    @State private var activeSheet: ActiveSheet? = nil
-    @State private var copiedMusicLog = false
-    @State private var copiedRoomLog = false
-    @State private var pulseLive = false
-    @State private var isDraggingTimeline = false
-    @State private var dragTimelineSeconds: Double = 0
+    @State private var activeSheet: VoiceRoomActiveSheet? = nil
 
     private var accentStart: Color {
         mode == .xaMic ? Color(red: 0.95, green: 0.24, blue: 0.28) : Color(red: 0.36, green: 0.34, blue: 0.96)
@@ -8522,11 +8899,96 @@ struct VoiceRoomTabView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        VStack(spacing: 0) {
+            studioTopBar
+            floatingModeSwitcher
+                .padding(.horizontal, 16)
+                .padding(.top, 6)
+                .padding(.bottom, 10)
+
+            ScrollView(showsIndicators: false) {
+                LazyVStack(spacing: 16) {
+                    if mode == .xaMic {
+                        if !license.isFeatureUnlocked(.music) && !license.isFeatureUnlocked(.liveMic) {
+                            FeatureLockedOverlayView(
+                                featureTitle: "Xả Nhạc & Live Mic 1000dB",
+                                icon: "music.mic",
+                                color: .purple
+                            )
+                        } else {
+                            if !license.isFeatureUnlocked(.music) || !license.isFeatureUnlocked(.liveMic) {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "lock.fill").foregroundColor(.orange)
+                                    Text(!license.isFeatureUnlocked(.music)
+                                         ? "Key hiện chỉ mở khóa Live Mic (chưa mở Xả Nhạc)."
+                                         : "Key hiện chỉ mở khóa Xả Nhạc (chưa mở Live Mic).")
+                                        .font(.caption.bold())
+                                        .foregroundColor(.orange)
+                                    Spacer()
+                                }
+                                .padding(10)
+                                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            }
+                            VoiceNowPlayingCard()
+                            VoiceTokenAndChannelCard(activeSheet: $activeSheet)
+                            VoicePlaylistQueueCard(activeSheet: $activeSheet)
+                            VoiceCombatEffectsCard()
+                            ParallelFakeGameDeckCard(isForMusic: true)
+                            VoiceMusicMainActionCard()
+                            if !musicStream.logs.isEmpty {
+                                VoiceTerminalLogCard(
+                                    title: "Nhật Ký Xả Nhạc",
+                                    accent: .red,
+                                    logs: musicStream.logs,
+                                    onClear: { musicStream.logs.removeAll() }
+                                )
+                            }
+                        }
+                    } else {
+                        if !license.isFeatureUnlocked(.voice) {
+                            FeatureLockedOverlayView(
+                                featureTitle: "Treo Phòng Voice 24/7",
+                                icon: "waveform.circle.fill",
+                                color: .indigo
+                            )
+                        } else {
+                            VoiceTreoHeroCard()
+                            VoiceTreoChannelCard(activeSheet: $activeSheet)
+                            VoiceTreoConfigCard()
+                            VoiceTreoGoLiveCard(activeSheet: $activeSheet)
+                            VoiceTreoFakeCamCard(activeSheet: $activeSheet)
+                            Group {
+                                ParallelLiveMicDeckCard()
+                                ParallelFakeGameDeckCard(isForMusic: false)
+                            }
+                            VoiceTreoActionCard()
+                            Group {
+                                if !voiceRoom.sessions.isEmpty {
+                                    VoiceTreoSessionsCard()
+                                }
+                                if !voiceRoom.logs.isEmpty {
+                                    VoiceTerminalLogCard(
+                                        title: "Nhật Ký Kết Nối",
+                                        accent: .indigo,
+                                        logs: voiceRoom.logs,
+                                        onClear: { voiceRoom.logs.removeAll() }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 4)
+                .padding(.bottom, 96)
+            }
+            .scrollDismissesKeyboard(.interactively)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background {
             ZStack(alignment: .top) {
                 Color(UIColor.systemGroupedBackground)
                     .ignoresSafeArea()
-
                 LinearGradient(
                     colors: [accentStart.opacity(0.14), accentEnd.opacity(0.04), Color.clear],
                     startPoint: .top,
@@ -8535,100 +8997,50 @@ struct VoiceRoomTabView: View {
                 .frame(height: 240)
                 .ignoresSafeArea(edges: .top)
                 .animation(.easeInOut(duration: 0.35), value: mode)
-
-                VStack(spacing: 0) {
-                    studioTopBar
-                    floatingModeSwitcher
-                        .padding(.horizontal, 16)
-                        .padding(.top, 6)
-                        .padding(.bottom, 10)
-
-                    ScrollView(showsIndicators: false) {
-                        VStack(spacing: 16) {
-                            if mode == .xaMic {
-                                if !license.isFeatureUnlocked(.music) && !license.isFeatureUnlocked(.liveMic) {
-                                    FeatureLockedOverlayView(
-                                        featureTitle: "Xả Nhạc & Live Mic 1000dB",
-                                        icon: "music.mic",
-                                        color: .purple
-                                    )
-                                } else {
-                                    if !license.isFeatureUnlocked(.music) || !license.isFeatureUnlocked(.liveMic) {
-                                        HStack(spacing: 8) {
-                                            Image(systemName: "lock.fill").foregroundColor(.orange)
-                                            Text(!license.isFeatureUnlocked(.music)
-                                                 ? "Key hiện chỉ mở khóa Live Mic (chưa mở Xả Nhạc)."
-                                                 : "Key hiện chỉ mở khóa Xả Nhạc (chưa mở Live Mic).")
-                                                .font(.caption.bold())
-                                                .foregroundColor(.orange)
-                                            Spacer()
-                                        }
-                                        .padding(10)
-                                        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                    }
-                                    makeSuperVipSection
-                                }
-                            } else {
-                                if !license.isFeatureUnlocked(.voice) {
-                                    FeatureLockedOverlayView(
-                                        featureTitle: "Treo Phòng Voice 24/7",
-                                        icon: "waveform.circle.fill",
-                                        color: .indigo
-                                    )
-                                } else {
-                                    treoRoomSection
-                                }
-                            }
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.top, 4)
-                        .padding(.bottom, 96)
-                    }
-                    .scrollDismissesKeyboard(.interactively)
+            }
+        }
+        .onAppear {
+            DispatchQueue.main.async {
+                syncAllowedVoiceModes()
+            }
+        }
+        .onChange(of: license.allowedFeatures) { _ in
+            DispatchQueue.main.async {
+                syncAllowedVoiceModes()
+            }
+        }
+        .sheet(item: $activeSheet) { sheet in
+            switch sheet {
+            case .guildPicker:
+                VoiceGuildPickerSheet(isForSpam: mode == .xaMic)
+            case .musicDocument:
+                DocumentPicker(contentTypes: [.audio, .movie, .video, .mpeg4Movie, .quickTimeMovie], allowsMultipleSelection: true) { _ in } onPickMultiple: { urls in
+                    musicStream.addFiles(urls: urls)
                 }
-            }
-            .toolbar(.hidden, for: .navigationBar)
-            .onAppear {
-                pulseLive = true
-                syncAllowedVoiceModes()
-            }
-            .onChange(of: license.allowedFeatures) { _ in
-                syncAllowedVoiceModes()
-            }
-            .sheet(item: $activeSheet) { sheet in
-                switch sheet {
-                case .guildPicker:
-                    VoiceGuildPickerSheet(isForSpam: mode == .xaMic)
-                case .musicDocument:
-                    DocumentPicker(contentTypes: [.audio, .movie, .video, .mpeg4Movie, .quickTimeMovie], allowsMultipleSelection: true) { _ in } onPickMultiple: { urls in
-                        musicStream.addFiles(urls: urls)
-                    }
-                case .musicPhoto:
-                    PhotoLibraryPicker(filterMode: .videosOnly) { url, _ in
-                        musicStream.addFiles(urls: [url])
-                    }
-                case .streamMedia:
-                    DocumentPicker(contentTypes: [.movie, .video, .mpeg4Movie, .quickTimeMovie, .image, .audio], allowsMultipleSelection: false) { url in
-                        voiceRoom.pickMediaFile(url: url, forStream: true)
-                    }
-                case .camMedia:
-                    DocumentPicker(contentTypes: [.movie, .video, .mpeg4Movie, .quickTimeMovie, .image, .audio], allowsMultipleSelection: false) { url in
-                        voiceRoom.pickMediaFile(url: url, forStream: false)
-                    }
-                case .streamPhoto:
-                    PhotoLibraryPicker(filterMode: .imagesAndVideos) { url, _ in
-                        voiceRoom.pickMediaFile(url: url, forStream: true)
-                    }
-                case .camPhoto:
-                    PhotoLibraryPicker(filterMode: .imagesAndVideos) { url, _ in
-                        voiceRoom.pickMediaFile(url: url, forStream: false)
-                    }
+            case .musicPhoto:
+                PhotoLibraryPicker(filterMode: .videosOnly) { url, _ in
+                    musicStream.addFiles(urls: [url])
+                }
+            case .streamMedia:
+                DocumentPicker(contentTypes: [.movie, .video, .mpeg4Movie, .quickTimeMovie, .image, .audio], allowsMultipleSelection: false) { url in
+                    voiceRoom.pickMediaFile(url: url, forStream: true)
+                }
+            case .camMedia:
+                DocumentPicker(contentTypes: [.movie, .video, .mpeg4Movie, .quickTimeMovie, .image, .audio], allowsMultipleSelection: false) { url in
+                    voiceRoom.pickMediaFile(url: url, forStream: false)
+                }
+            case .streamPhoto:
+                PhotoLibraryPicker(filterMode: .imagesAndVideos) { url, _ in
+                    voiceRoom.pickMediaFile(url: url, forStream: true)
+                }
+            case .camPhoto:
+                PhotoLibraryPicker(filterMode: .imagesAndVideos) { url, _ in
+                    voiceRoom.pickMediaFile(url: url, forStream: false)
                 }
             }
         }
     }
 
-    // MARK: - MODERN STUDIO HEADER & FLOATING CAPSULE SWITCHER
     private var studioTopBar: some View {
         HStack(spacing: 12) {
             ZStack {
@@ -8651,11 +9063,7 @@ struct VoiceRoomTabView: View {
                 HStack(spacing: 6) {
                     if isAnyBackgroundEngineActive {
                         HStack(spacing: 4) {
-                            Circle()
-                                .fill(Color.green)
-                                .frame(width: 6, height: 6)
-                                .scaleEffect(pulseLive ? 1.25 : 0.85)
-                                .animation(.easeInOut(duration: 1.0).repeatForever(autoreverses: true), value: pulseLive)
+                            VoiceLivePulseDot(color: .green, ringSize: 12, dotSize: 6, duration: 1.0)
                             Text("24/7 CHẠY NỀN")
                                 .font(.system(size: 10, weight: .heavy, design: .rounded))
                                 .foregroundColor(.green)
@@ -8740,14 +9148,6 @@ struct VoiceRoomTabView: View {
         }
     }
 
-    private func isSourceModeLocked(_ sm: AudioSourceMode) -> Bool {
-        switch sm {
-        case .musicOnly: return !license.isFeatureUnlocked(.music)
-        case .liveMicOnly: return !license.isFeatureUnlocked(.liveMic)
-        case .musicAndMic: return !license.isFeatureUnlocked(.music) || !license.isFeatureUnlocked(.liveMic)
-        }
-    }
-
     private func modePillButton(
         target: TabMode,
         title: String,
@@ -8759,6 +9159,7 @@ struct VoiceRoomTabView: View {
         let selected = (mode == target)
         let locked = (target == .xaMic && !license.isFeatureUnlocked(.music) && !license.isFeatureUnlocked(.liveMic))
             || (target == .treoRoom && !license.isFeatureUnlocked(.voice))
+        let shadowBase = colors.first ?? .red
         return Button {
             guard !locked else { return }
             withAnimation(.spring(response: 0.32, dampingFraction: 0.78)) {
@@ -8792,538 +9193,424 @@ struct VoiceRoomTabView: View {
                 }
             )
             .clipShape(Capsule())
-            .shadow(color: (selected && !locked) ? colors[0].opacity(0.32) : .clear, radius: 6, y: 3)
+            .shadow(color: (selected && !locked) ? shadowBase.opacity(0.32) : .clear, radius: 6, y: 3)
             .opacity(locked ? 0.55 : 1.0)
         }
         .buttonStyle(.plain)
         .disabled(locked)
         .allowsHitTesting(!locked)
     }
+}
 
-    // MARK: - REUSABLE STUDIO UI PRIMITIVES
-    private func studioCard<Content: View>(
-        borderColor: Color = Color.primary.opacity(0.07),
-        borderWidth: CGFloat = 1,
-        @ViewBuilder content: () -> Content
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            content()
-        }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(UIColor.secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .stroke(borderColor, lineWidth: borderWidth)
-        )
-        .shadow(color: Color.black.opacity(0.05), radius: 10, y: 4)
-    }
+// ==============================================================================
+// MARK: - MODULAR CARDS FOR TAB 1: XẢ NHẠC VIP & LIVE MIC
+// ==============================================================================
 
-    private func iconSquircle(systemName: String, colors: [Color], size: CGFloat = 34) -> some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: size * 0.30, style: .continuous)
-                .fill(LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing))
-                .frame(width: size, height: size)
-            Image(systemName: systemName)
-                .font(.system(size: size * 0.45, weight: .bold))
-                .foregroundColor(.white)
+private struct VoiceNowPlayingCard: View {
+    @EnvironmentObject var musicStream: MusicStreamManager
+    @ObservedObject private var license = LicenseManager.shared
+    @State private var isDraggingTimeline = false
+    @State private var dragTimelineSeconds: Double = 0
+
+    private func isSourceModeLocked(_ sm: AudioSourceMode) -> Bool {
+        switch sm {
+        case .musicOnly: return !license.isFeatureUnlocked(.music)
+        case .liveMicOnly: return !license.isFeatureUnlocked(.liveMic)
+        case .musicAndMic: return !license.isFeatureUnlocked(.music) || !license.isFeatureUnlocked(.liveMic)
         }
     }
 
-    private func microBadge(_ text: String, bg: Color, fg: Color = .white) -> some View {
-        Text(text)
-            .font(.system(size: 9, weight: .black, design: .rounded))
-            .tracking(0.3)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 3)
-            .background(bg)
-            .foregroundColor(fg)
-            .clipShape(Capsule())
-    }
-
-    private func logLineColor(for message: String) -> Color {
-        if message.contains("❌") || message.contains("Lỗi") || message.contains("lỗi") {
-            return Color(red: 1.0, green: 0.45, blue: 0.45)
-        }
-        if message.contains("✅") || message.contains("🎬") || message.contains("sẵn sàng") {
-            return Color(red: 0.36, green: 0.92, blue: 0.56)
-        }
-        if message.contains("⚠️") {
-            return Color(red: 1.0, green: 0.78, blue: 0.32)
-        }
-        if message.contains("🌙") || message.contains("⚡") || message.contains("🔐") || message.contains("🌐") || message.contains("📺") {
-            return Color(red: 0.46, green: 0.84, blue: 1.0)
-        }
-        return Color(white: 0.84)
-    }
-
-    private func studioTerminalCard(
-        title: String,
-        accent: Color,
-        logs: [VoiceLogEntry],
-        copied: Binding<Bool>,
-        onClear: @escaping () -> Void
-    ) -> some View {
-        studioCard {
-            HStack(spacing: 10) {
-                iconSquircle(systemName: "terminal.fill", colors: [accent, accent.opacity(0.7)], size: 30)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(title)
-                        .font(.system(size: 15, weight: .bold, design: .rounded))
-                    Text("\(logs.count) dòng gần nhất")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-
-                Button {
-                    let dump = logs.map { "[\(formatTime($0.timestamp))] \($0.message)" }.joined(separator: "\n")
-                    UIPasteboard.general.string = dump
-                    copied.wrappedValue = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                        copied.wrappedValue = false
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: copied.wrappedValue ? "checkmark" : "doc.on.doc")
-                        Text(copied.wrappedValue ? "Đã copy" : "Copy")
-                    }
-                    .font(.caption2.bold())
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .background(copied.wrappedValue ? Color.green.opacity(0.16) : Color(UIColor.tertiarySystemGroupedBackground))
-                    .foregroundColor(copied.wrappedValue ? .green : .primary)
-                    .clipShape(Capsule())
-                }
-
-                Button {
-                    onClear()
-                } label: {
-                    Image(systemName: "trash")
-                        .font(.caption.bold())
-                        .padding(6)
-                        .background(Color.red.opacity(0.12))
-                        .foregroundColor(.red)
-                        .clipShape(Circle())
-                }
-            }
-
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 5) {
-                    ForEach(logs) { log in
-                        HStack(alignment: .top, spacing: 6) {
-                            Text(formatTime(log.timestamp))
-                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                                .foregroundColor(Color(white: 0.52))
-                            Text(log.message)
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundColor(logLineColor(for: log.message))
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                }
-                .padding(10)
-            }
-            .frame(height: 145)
-            .background(Color(red: 0.08, green: 0.09, blue: 0.13))
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .stroke(Color.white.opacity(0.08), lineWidth: 1)
-            )
-        }
-    }
-
-    // ==========================================================================
-    // MARK: - TAB 1: XẢ NHẠC VIP (MODERN AUDIO DECK)
-    // ==========================================================================
-    private var makeSuperVipSection: some View {
-        VStack(spacing: 16) {
-            nowPlayingCard
-            tokenAndChannelCard
-            playlistQueueCard
-            combatEffectsCard
-            ParallelFakeGameDeckCard(isForMusic: true)
-            mainActionCard
-            battleLogsCard
-        }
-    }
-
-    // Card 1: Hero Now Playing + Chế Độ Nói Qua Mic + Thanh Tua Thời Gian Siêu Mượt
-    private var nowPlayingCard: some View {
+    var body: some View {
         let isLive = musicStream.isPlaying
         let readyCount = musicStream.activeSessions.filter { $0.isVoiceUDPReady }.count
 
-        return studioCard(
+        VoiceStudioUI.card(
             borderColor: isLive ? Color.red.opacity(0.35) : Color.primary.opacity(0.07),
             borderWidth: isLive ? 1.5 : 1
         ) {
-            // 1. Chuyển nhanh Nguồn Phát: Xả Nhạc / Nói Qua Mic / Nhạc + Mic (đổi trực tiếp ngay cả khi đang chạy!)
-            HStack(spacing: 6) {
-                ForEach(AudioSourceMode.allCases) { sm in
-                    let sel = (musicStream.sourceMode == sm)
-                    let smLocked = isSourceModeLocked(sm)
-                    Button {
-                        guard !smLocked else { return }
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            musicStream.sourceMode = sm
-                        }
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: smLocked ? "lock.fill" : sm.icon)
-                                .font(.system(size: 11, weight: .bold))
-                                .foregroundColor(smLocked ? .orange : (sel ? .white : .primary))
-                            Text(sm.rawValue)
-                                .font(.system(size: 12, weight: .bold, design: .rounded))
-                                .lineLimit(1)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 9)
-                        .background(
-                            Group {
-                                if sel && !smLocked {
-                                    LinearGradient(colors: [.red, .orange], startPoint: .leading, endPoint: .trailing)
-                                } else {
-                                    Color(UIColor.tertiarySystemGroupedBackground)
-                                }
-                            }
-                        )
-                        .foregroundColor(smLocked ? .secondary.opacity(0.45) : (sel ? .white : .primary))
-                        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-                        .opacity(smLocked ? 0.55 : 1.0)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(smLocked)
-                    .allowsHitTesting(!smLocked)
-                }
-            }
-
-            // 2. Dòng trạng thái trực tiếp
-            HStack(spacing: 8) {
-                ZStack {
-                    if isLive && !musicStream.isPaused {
-                        Circle()
-                            .fill(Color.red.opacity(0.28))
-                            .frame(width: 18, height: 18)
-                            .scaleEffect(pulseLive ? 1.25 : 0.8)
-                            .animation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true), value: pulseLive)
-                    }
-                    Circle()
-                        .fill(isLive ? (musicStream.isPaused ? Color.orange : Color.red) : Color.secondary.opacity(0.5))
-                        .frame(width: 9, height: 9)
-                }
-
-                Text(musicStream.statusText)
-                    .font(.system(size: 13, weight: .bold, design: .rounded))
-                    .foregroundStyle(isLive ? (musicStream.isPaused ? .orange : .red) : .secondary)
-                    .lineLimit(1)
-
-                Spacer()
-
-                if isLive {
-                    microBadge("⚡ \(readyCount) TOKEN", bg: Color.red.opacity(0.16), fg: .red)
-                } else {
-                    microBadge("SẴN SÀNG", bg: Color(UIColor.tertiarySystemGroupedBackground), fg: .secondary)
-                }
-            }
-
-            // 3. Thông tin Bài Hát / Mic & Visualizer
-            HStack(spacing: 14) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(
-                            LinearGradient(
-                                colors: isLive
-                                    ? [Color(red: 0.95, green: 0.22, blue: 0.28), Color(red: 1.0, green: 0.50, blue: 0.14)]
-                                    : [Color.red.opacity(0.18), Color.orange.opacity(0.12)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
-                        .frame(width: 54, height: 54)
-
-                    if isLive && !musicStream.isPaused {
-                        HStack(alignment: .bottom, spacing: 3) {
-                            ForEach(0..<4, id: \.self) { i in
-                                let lvl = i < musicStream.visualizerLevels.count ? musicStream.visualizerLevels[i] : 0.4
-                                Capsule()
-                                    .fill(Color.white)
-                                    .frame(width: 4, height: max(8, lvl * 28))
-                            }
-                        }
-                        .frame(height: 30)
-                    } else {
-                        Image(systemName: musicStream.sourceMode == .liveMicOnly ? "mic.fill" : "music.note")
-                            .font(.system(size: 22, weight: .bold))
-                            .foregroundColor(isLive ? .white : .red)
-                    }
-                }
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(musicStream.sourceMode == .liveMicOnly ? "🎙️ Nói Qua Mic Trực Tiếp" : musicStream.currentSongTitle)
-                        .font(.system(size: 16, weight: .bold, design: .rounded))
-                        .foregroundColor(.primary)
-                        .lineLimit(1)
-
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 5) {
-                            microBadge(musicStream.voicePreset.rawValue, bg: Color.purple.opacity(0.15), fg: .purple)
-                            microBadge(musicStream.earMode.rawValue, bg: Color.indigo.opacity(0.15), fg: .indigo)
-                            microBadge(musicStream.audioFX.rawValue, bg: Color.red.opacity(0.12), fg: .red)
-                            if musicStream.isMaxMode {
-                                microBadge("V9 MAX", bg: Color.orange.opacity(0.18), fg: .orange)
-                            }
-                        }
-                    }
-                }
-
-                Spacer(minLength: 0)
-            }
-
-            // 4. Bảng điều khiển nhanh Thu Mic Trực Tiếp (hiện rõ trạng thái TẮT khi chưa chạy!)
+            sourceModeStrip
+            liveStatusRow(isLive: isLive, readyCount: readyCount)
+            trackVisualHeader(isLive: isLive)
             if musicStream.sourceMode.usesMicrophone {
-                let micActuallyOpen = isLive && !musicStream.isPaused && !musicStream.isMicMuted
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 8) {
-                        Image(systemName: micActuallyOpen ? "mic.and.signal.meter.fill" : "mic.slash.fill")
-                            .font(.system(size: 13, weight: .bold))
-                            .foregroundColor(micActuallyOpen ? .green : .secondary)
-                        Text(micActuallyOpen
-                             ? "Mic đang thu • Pre-Amp: \(AudioDecibels.formatGainDb(musicStream.micGainDb)) (\(String(format: "%.1f dBFS", musicStream.outputDbFS)))"
-                             : (isLive ? "Mic đang tạm tắt" : "Mic đang TẮT • Cài sẵn: \(AudioDecibels.formatGainDbWithPercent(musicStream.micGainDb))"))
-                            .font(.system(size: 12, weight: .bold, design: .rounded))
-                            .foregroundColor(micActuallyOpen ? .primary : .secondary)
-                            .lineLimit(1)
-                        Spacer()
-                        if isLive {
-                            Button {
-                                musicStream.isMicMuted.toggle()
-                            } label: {
-                                Text(musicStream.isMicMuted ? "Mở Mic" : "Tắt Tiếng Mic")
-                                    .font(.system(size: 11, weight: .bold))
-                                    .foregroundColor(musicStream.isMicMuted ? .green : .orange)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .background((musicStream.isMicMuted ? Color.green : Color.orange).opacity(0.16), in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                        } else {
-                            microBadge("ĐÃ TẮT MIC", bg: Color.secondary.opacity(0.14), fg: .secondary)
-                        }
-                    }
-
-                    // Thanh đo cường độ giọng nói Mic trực tiếp theo dB
-                    GeometryReader { geo in
-                        ZStack(alignment: .leading) {
-                            Capsule().fill(Color.primary.opacity(0.08))
-                            Capsule()
-                                .fill(LinearGradient(colors: [.green, .orange, .red], startPoint: .leading, endPoint: .trailing))
-                                .frame(width: max(6, geo.size.width * CGFloat(min(1.0, musicStream.micInputLevel))))
-                        }
-                    }
-                    .frame(height: 8)
-
-                    StudioSmoothSlider(value: $musicStream.micGainDb, range: -6.0...1000.0, step: 1.0, tint: .green)
-
-                    HStack(spacing: 6) {
-                        ForEach([Float(0), Float(50), Float(200), Float(500), Float(1000)], id: \.self) { g in
-                            presetChip(
-                                label: g == 0 ? "0 dB" : (g == 1000 ? "+1000 dB MAX" : "+\(Int(g)) dB"),
-                                isSelected: abs(musicStream.micGainDb - g) < 1.5,
-                                color: .green
-                            ) { musicStream.micGainDb = g }
-                        }
-                    }
-
-                    if musicStream.sourceMode == .musicAndMic {
-                        Toggle(isOn: $musicStream.autoDuckMusic) {
-                            Text("Tự giảm nhỏ nhạc nền khi bạn nói (Auto-Duck MC)")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(.secondary)
-                        }
-                        .tint(.green)
-                    }
-                }
-                .padding(11)
-                .background(Color(UIColor.tertiarySystemGroupedBackground))
-                .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                liveMicQuickControl(isLive: isLive)
             }
-
-            // 5. Thanh Thời Gian & Kéo Tua Nhạc Mượt Mà (Seek Scrubbing + Tua Nhanh -10s / +10s)
             if musicStream.sourceMode != .liveMicOnly {
-                let totalDur = (musicStream.duration.isFinite && musicStream.duration > 0.1) ? musicStream.duration : 0.1
-                let safeCur = musicStream.currentTime.isFinite ? max(0, musicStream.currentTime) : 0
-                let shownTime = isDraggingTimeline ? min(max(0, dragTimelineSeconds), totalDur) : min(safeCur, totalDur)
-                let remainTime = max(0, totalDur - shownTime)
-
-                VStack(spacing: 6) {
-                    if musicStream.duration.isFinite && musicStream.duration > 0.1 {
-                        Slider(
-                            value: Binding(
-                                get: { min(totalDur, max(0, shownTime)) },
-                                set: { newVal in
-                                    guard newVal.isFinite else { return }
-                                    let clamped = min(totalDur, max(0, newVal))
-                                    dragTimelineSeconds = clamped
-                                    if !isDraggingTimeline {
-                                        musicStream.seek(to: clamped)
-                                    }
-                                }
-                            ),
-                            in: 0...totalDur,
-                            onEditingChanged: { editing in
-                                if editing {
-                                    dragTimelineSeconds = min(totalDur, max(0, safeCur))
-                                    isDraggingTimeline = true
-                                    musicStream.isUserScrubbing = true
-                                } else {
-                                    let target = min(totalDur, max(0, dragTimelineSeconds))
-                                    isDraggingTimeline = false
-                                    musicStream.isUserScrubbing = false
-                                    musicStream.seek(to: target)
-                                }
-                            }
-                        )
-                        .tint(.red)
-
-                        HStack(spacing: 8) {
-                            Text(formatSeconds(shownTime))
-                                .font(.system(size: 12, weight: .bold, design: .monospaced))
-                                .foregroundColor(isDraggingTimeline ? .red : .primary)
-
-                            Button {
-                                musicStream.skip(by: -10)
-                            } label: {
-                                Label("10s", systemImage: "gobackward.10")
-                                    .font(.system(size: 11, weight: .bold, design: .rounded))
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 4)
-                                    .background(Color.red.opacity(0.12), in: Capsule())
-                                    .foregroundColor(.red)
-                            }
-                            .buttonStyle(.plain)
-
-                            Button {
-                                musicStream.skip(by: 10)
-                            } label: {
-                                Label("10s", systemImage: "goforward.10")
-                                    .font(.system(size: 11, weight: .bold, design: .rounded))
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 4)
-                                    .background(Color.red.opacity(0.12), in: Capsule())
-                                    .foregroundColor(.red)
-                            }
-                            .buttonStyle(.plain)
-
-                            Spacer()
-
-                            Text("-\(formatSeconds(remainTime)) / \(formatSeconds(musicStream.duration))")
-                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                        }
-                    } else {
-                        HStack {
-                            Image(systemName: "clock")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                            Text("Chọn bài nhạc bên dưới để hiện thanh thời gian & tua nhạc")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                        }
-                    }
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .background(Color(UIColor.tertiarySystemGroupedBackground))
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                timelineSeekBlock
             }
+            transportControlsRow(isLive: isLive)
+        }
+    }
 
-            // 6. Các nút chuyển bài / Tạm dừng / Vòng lặp
-            HStack(spacing: 10) {
+    private var sourceModeStrip: some View {
+        HStack(spacing: 6) {
+            ForEach(AudioSourceMode.allCases) { sm in
+                let sel = (musicStream.sourceMode == sm)
+                let smLocked = isSourceModeLocked(sm)
                 Button {
-                    musicStream.playPrevious()
-                } label: {
-                    Image(systemName: "backward.fill")
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundColor(.primary)
-                        .frame(width: 38, height: 38)
-                        .background(Color(UIColor.tertiarySystemGroupedBackground))
-                        .clipShape(Circle())
-                }
-                .disabled(musicStream.playlist.isEmpty)
-                .opacity(musicStream.playlist.isEmpty ? 0.45 : 1)
-
-                if isLive {
-                    Button {
-                        if musicStream.isPaused {
-                            musicStream.resumeSpam()
-                        } else {
-                            musicStream.pauseSpam()
-                        }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: musicStream.isPaused ? "speaker.wave.3.fill" : "speaker.slash.fill")
-                            Text(musicStream.isPaused ? "Phát Tiếp" : "Tạm Ngắt")
-                        }
-                        .font(.system(size: 13, weight: .bold, design: .rounded))
-                        .padding(.horizontal, 14)
-                        .frame(height: 38)
-                        .background(musicStream.isPaused ? Color.green.opacity(0.18) : Color.orange.opacity(0.18))
-                        .foregroundColor(musicStream.isPaused ? .green : .orange)
-                        .clipShape(Capsule())
-                    }
-                }
-
-                Button {
-                    musicStream.playNext()
-                } label: {
-                    Image(systemName: "forward.fill")
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundColor(.primary)
-                        .frame(width: 38, height: 38)
-                        .background(Color(UIColor.tertiarySystemGroupedBackground))
-                        .clipShape(Circle())
-                }
-                .disabled(musicStream.playlist.isEmpty)
-                .opacity(musicStream.playlist.isEmpty ? 0.45 : 1)
-
-                Spacer()
-
-                Button {
-                    switch musicStream.loopMode {
-                    case .loopAll: musicStream.loopMode = .loopOne
-                    case .loopOne: musicStream.loopMode = .shuffle
-                    case .shuffle: musicStream.loopMode = .loopAll
+                    guard !smLocked else { return }
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        musicStream.sourceMode = sm
                     }
                 } label: {
                     HStack(spacing: 5) {
-                        Image(systemName: musicStream.loopMode.icon)
-                            .font(.system(size: 12, weight: .bold))
-                        Text(musicStream.loopMode.rawValue)
-                            .font(.system(size: 11, weight: .bold, design: .rounded))
+                        Image(systemName: smLocked ? "lock.fill" : sm.icon)
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundColor(smLocked ? .orange : (sel ? .white : .primary))
+                        Text(sm.rawValue)
+                            .font(.system(size: 12, weight: .bold, design: .rounded))
                             .lineLimit(1)
                     }
-                    .padding(.horizontal, 11)
-                    .frame(height: 34)
-                    .background(Color.red.opacity(0.14))
-                    .foregroundColor(.red)
-                    .clipShape(Capsule())
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 9)
+                    .background(
+                        Group {
+                            if sel && !smLocked {
+                                LinearGradient(colors: [.red, .orange], startPoint: .leading, endPoint: .trailing)
+                            } else {
+                                Color(UIColor.tertiarySystemGroupedBackground)
+                            }
+                        }
+                    )
+                    .foregroundColor(smLocked ? .secondary.opacity(0.45) : (sel ? .white : .primary))
+                    .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    .opacity(smLocked ? 0.55 : 1.0)
                 }
+                .buttonStyle(.plain)
+                .disabled(smLocked)
+                .allowsHitTesting(!smLocked)
             }
         }
     }
 
-    // Card 2: Trận Pháp Đạo Hữu & Kênh Xả
-    private var tokenAndChannelCard: some View {
-        studioCard {
+    private func liveStatusRow(isLive: Bool, readyCount: Int) -> some View {
+        HStack(spacing: 8) {
+            if isLive && !musicStream.isPaused {
+                VoiceLivePulseDot(color: .red, ringSize: 18, dotSize: 9, duration: 0.9)
+            } else {
+                Circle()
+                    .fill(isLive ? Color.orange : Color.secondary.opacity(0.5))
+                    .frame(width: 9, height: 9)
+            }
+
+            Text(musicStream.statusText)
+                .font(.system(size: 13, weight: .bold, design: .rounded))
+                .foregroundStyle(isLive ? (musicStream.isPaused ? .orange : .red) : .secondary)
+                .lineLimit(1)
+
+            Spacer()
+
+            if isLive {
+                VoiceStudioUI.microBadge("⚡ \(readyCount) TOKEN", bg: Color.red.opacity(0.16), fg: .red)
+            } else {
+                VoiceStudioUI.microBadge("SẴN SÀNG", bg: Color(UIColor.tertiarySystemGroupedBackground), fg: .secondary)
+            }
+        }
+    }
+
+    private func trackVisualHeader(isLive: Bool) -> some View {
+        HStack(spacing: 14) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: isLive
+                                ? [Color(red: 0.95, green: 0.22, blue: 0.28), Color(red: 1.0, green: 0.50, blue: 0.14)]
+                                : [Color.red.opacity(0.18), Color.orange.opacity(0.12)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    .frame(width: 54, height: 54)
+
+                if isLive && !musicStream.isPaused {
+                    HStack(alignment: .bottom, spacing: 3) {
+                        ForEach(0..<4, id: \.self) { i in
+                            let rawLvl = i < musicStream.visualizerLevels.count ? musicStream.visualizerLevels[i] : 0.4
+                            let safeLvl = rawLvl.isFinite ? min(1.0, max(0.0, rawLvl)) : 0.4
+                            Capsule()
+                                .fill(Color.white)
+                                .frame(width: 4, height: max(8, safeLvl * 28))
+                        }
+                    }
+                    .frame(height: 30)
+                } else {
+                    Image(systemName: musicStream.sourceMode == .liveMicOnly ? "mic.fill" : "music.note")
+                        .font(.system(size: 22, weight: .bold))
+                        .foregroundColor(isLive ? .white : .red)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(musicStream.sourceMode == .liveMicOnly ? "🎙️ Nói Qua Mic Trực Tiếp" : musicStream.currentSongTitle)
+                    .font(.system(size: 16, weight: .bold, design: .rounded))
+                    .foregroundColor(.primary)
+                    .lineLimit(1)
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 5) {
+                        VoiceStudioUI.microBadge(musicStream.voicePreset.rawValue, bg: Color.purple.opacity(0.15), fg: .purple)
+                        VoiceStudioUI.microBadge(musicStream.earMode.rawValue, bg: Color.indigo.opacity(0.15), fg: .indigo)
+                        VoiceStudioUI.microBadge(musicStream.audioFX.rawValue, bg: Color.red.opacity(0.12), fg: .red)
+                        if musicStream.isMaxMode {
+                            VoiceStudioUI.microBadge("V9 MAX", bg: Color.orange.opacity(0.18), fg: .orange)
+                        }
+                    }
+                }
+            }
+
+            Spacer(minLength: 0)
+        }
+    }
+
+    private func liveMicQuickControl(isLive: Bool) -> some View {
+        let micActuallyOpen = isLive && !musicStream.isPaused && !musicStream.isMicMuted
+        let safeOutDb = musicStream.outputDbFS.isFinite ? musicStream.outputDbFS : -60.0
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: micActuallyOpen ? "mic.and.signal.meter.fill" : "mic.slash.fill")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundColor(micActuallyOpen ? .green : .secondary)
+                Text(micActuallyOpen
+                     ? "Mic đang thu • Pre-Amp: \(AudioDecibels.formatGainDb(musicStream.micGainDb)) (\(String(format: "%.1f dBFS", safeOutDb)))"
+                     : (isLive ? "Mic đang tạm tắt" : "Mic đang TẮT • Cài sẵn: \(AudioDecibels.formatGainDbWithPercent(musicStream.micGainDb))"))
+                    .font(.system(size: 12, weight: .bold, design: .rounded))
+                    .foregroundColor(micActuallyOpen ? .primary : .secondary)
+                    .lineLimit(1)
+                Spacer()
+                if isLive {
+                    Button {
+                        musicStream.isMicMuted.toggle()
+                    } label: {
+                        Text(musicStream.isMicMuted ? "Mở Mic" : "Tắt Tiếng Mic")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundColor(musicStream.isMicMuted ? .green : .orange)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background((musicStream.isMicMuted ? Color.green : Color.orange).opacity(0.16), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    VoiceStudioUI.microBadge("ĐÃ TẮT MIC", bg: Color.secondary.opacity(0.14), fg: .secondary)
+                }
+            }
+
+            GeometryReader { geo in
+                let safeW = geo.size.width.isFinite ? max(0, geo.size.width) : 0
+                let safeLvl = musicStream.micInputLevel.isFinite ? min(1.0, max(0.0, CGFloat(musicStream.micInputLevel))) : 0
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.primary.opacity(0.08))
+                    Capsule()
+                        .fill(LinearGradient(colors: [.green, .orange, .red], startPoint: .leading, endPoint: .trailing))
+                        .frame(width: min(safeW, max(min(6, safeW), safeW * safeLvl)))
+                }
+            }
+            .frame(height: 8)
+
+            StudioSmoothSlider(value: $musicStream.micGainDb, range: -6.0...1000.0, step: 1.0, tint: .green)
+
+            HStack(spacing: 6) {
+                ForEach([Float(0), Float(50), Float(200), Float(500), Float(1000)], id: \.self) { g in
+                    VoiceStudioUI.presetChip(
+                        label: g == 0 ? "0 dB" : (g == 1000 ? "+1000 dB MAX" : "+\(Int(g)) dB"),
+                        isSelected: abs(musicStream.micGainDb - g) < 1.5,
+                        color: .green
+                    ) { musicStream.micGainDb = g }
+                }
+            }
+
+            if musicStream.sourceMode == .musicAndMic {
+                Toggle(isOn: $musicStream.autoDuckMusic) {
+                    Text("Tự giảm nhỏ nhạc nền khi bạn nói (Auto-Duck MC)")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .tint(.green)
+            }
+        }
+        .padding(11)
+        .background(Color(UIColor.tertiarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+    }
+
+    private var timelineSeekBlock: some View {
+        let totalDur = (musicStream.duration.isFinite && musicStream.duration > 0.1) ? musicStream.duration : 0.1
+        let safeCur = musicStream.currentTime.isFinite ? max(0, musicStream.currentTime) : 0
+        let shownTime = isDraggingTimeline ? min(max(0, dragTimelineSeconds), totalDur) : min(safeCur, totalDur)
+        let remainTime = max(0, totalDur - shownTime)
+
+        return VStack(spacing: 6) {
+            if musicStream.duration.isFinite && musicStream.duration > 0.1 {
+                StudioNativeUISlider(
+                    value: min(totalDur, max(0, shownTime)),
+                    minValue: 0,
+                    maxValue: totalDur,
+                    step: 0,
+                    tint: .red,
+                    onValueChanged: { newVal in
+                        guard newVal.isFinite else { return }
+                        let clamped = min(totalDur, max(0, newVal))
+                        dragTimelineSeconds = clamped
+                        if !isDraggingTimeline {
+                            musicStream.seek(to: clamped)
+                        }
+                    },
+                    onEditingChanged: { editing in
+                        if editing {
+                            dragTimelineSeconds = min(totalDur, max(0, safeCur))
+                            isDraggingTimeline = true
+                            musicStream.isUserScrubbing = true
+                        } else {
+                            let target = min(totalDur, max(0, dragTimelineSeconds))
+                            isDraggingTimeline = false
+                            musicStream.isUserScrubbing = false
+                            musicStream.seek(to: target)
+                        }
+                    }
+                )
+                .frame(height: 32)
+
+                HStack(spacing: 8) {
+                    Text(VoiceStudioUI.formatSeconds(shownTime))
+                        .font(.system(size: 12, weight: .bold, design: .monospaced))
+                        .foregroundColor(isDraggingTimeline ? .red : .primary)
+
+                    Button {
+                        musicStream.skip(by: -10)
+                    } label: {
+                        Label("10s", systemImage: "gobackward.10")
+                            .font(.system(size: 11, weight: .bold, design: .rounded))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Color.red.opacity(0.12), in: Capsule())
+                            .foregroundColor(.red)
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        musicStream.skip(by: 10)
+                    } label: {
+                        Label("10s", systemImage: "goforward.10")
+                            .font(.system(size: 11, weight: .bold, design: .rounded))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Color.red.opacity(0.12), in: Capsule())
+                            .foregroundColor(.red)
+                    }
+                    .buttonStyle(.plain)
+
+                    Spacer()
+
+                    Text("-\(VoiceStudioUI.formatSeconds(remainTime)) / \(VoiceStudioUI.formatSeconds(musicStream.duration))")
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                HStack {
+                    Image(systemName: "clock")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Text("Chọn bài nhạc bên dưới để hiện thanh thời gian & tua nhạc")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(Color(UIColor.tertiarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private func transportControlsRow(isLive: Bool) -> some View {
+        HStack(spacing: 10) {
+            Button {
+                musicStream.playPrevious()
+            } label: {
+                Image(systemName: "backward.fill")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundColor(.primary)
+                    .frame(width: 38, height: 38)
+                    .background(Color(UIColor.tertiarySystemGroupedBackground))
+                    .clipShape(Circle())
+            }
+            .disabled(musicStream.playlist.isEmpty)
+            .opacity(musicStream.playlist.isEmpty ? 0.45 : 1)
+
+            if isLive {
+                Button {
+                    if musicStream.isPaused {
+                        musicStream.resumeSpam()
+                    } else {
+                        musicStream.pauseSpam()
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: musicStream.isPaused ? "speaker.wave.3.fill" : "speaker.slash.fill")
+                        Text(musicStream.isPaused ? "Phát Tiếp" : "Tạm Ngắt")
+                    }
+                    .font(.system(size: 13, weight: .bold, design: .rounded))
+                    .padding(.horizontal, 14)
+                    .frame(height: 38)
+                    .background(musicStream.isPaused ? Color.green.opacity(0.18) : Color.orange.opacity(0.18))
+                    .foregroundColor(musicStream.isPaused ? .green : .orange)
+                    .clipShape(Capsule())
+                }
+            }
+
+            Button {
+                musicStream.playNext()
+            } label: {
+                Image(systemName: "forward.fill")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundColor(.primary)
+                    .frame(width: 38, height: 38)
+                    .background(Color(UIColor.tertiarySystemGroupedBackground))
+                    .clipShape(Circle())
+            }
+            .disabled(musicStream.playlist.isEmpty)
+            .opacity(musicStream.playlist.isEmpty ? 0.45 : 1)
+
+            Spacer()
+
+            Button {
+                switch musicStream.loopMode {
+                case .loopAll: musicStream.loopMode = .loopOne
+                case .loopOne: musicStream.loopMode = .shuffle
+                case .shuffle: musicStream.loopMode = .loopAll
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: musicStream.loopMode.icon)
+                        .font(.system(size: 12, weight: .bold))
+                    Text(musicStream.loopMode.rawValue)
+                        .font(.system(size: 11, weight: .bold, design: .rounded))
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 11)
+                .frame(height: 34)
+                .background(Color.red.opacity(0.14))
+                .foregroundColor(.red)
+                .clipShape(Capsule())
+            }
+        }
+    }
+}
+
+private struct VoiceTokenAndChannelCard: View {
+    @EnvironmentObject var app: AppState
+    @EnvironmentObject var musicStream: MusicStreamManager
+    @Binding var activeSheet: VoiceRoomActiveSheet?
+
+    var body: some View {
+        let activeCount = VoiceStudioUI.activeTokens(in: app).count
+        VoiceStudioUI.card {
             HStack(spacing: 10) {
-                iconSquircle(systemName: "person.3.fill", colors: [Color.red, Color.orange])
+                VoiceStudioUI.iconSquircle(systemName: "person.3.fill", colors: [Color.red, Color.orange])
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Trận Pháp & Kênh Xả")
                         .font(.system(size: 16, weight: .bold, design: .rounded))
-                    Text(musicStream.multiTokenMode ? "Chạy đồng loạt \(activeTokens.count) token" : "Chạy đơn 1 token chỉ định")
+                    Text(musicStream.multiTokenMode ? "Chạy đồng loạt \(activeCount) token" : "Chạy đơn 1 token chỉ định")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -9331,8 +9618,8 @@ struct VoiceRoomTabView: View {
             }
 
             HStack(spacing: 8) {
-                tactileOptionPill(
-                    title: "Cả Dàn (\(activeTokens.count))",
+                VoiceStudioUI.tactileOptionPill(
+                    title: "Cả Dàn (\(activeCount))",
                     icon: "person.3.fill",
                     isSelected: musicStream.multiTokenMode,
                     accent: .red
@@ -9340,7 +9627,7 @@ struct VoiceRoomTabView: View {
                     withAnimation(.easeInOut(duration: 0.2)) { musicStream.multiTokenMode = true }
                 }
 
-                tactileOptionPill(
+                VoiceStudioUI.tactileOptionPill(
                     title: "1 Token",
                     icon: "person.fill",
                     isSelected: !musicStream.multiTokenMode,
@@ -9460,12 +9747,16 @@ struct VoiceRoomTabView: View {
             }
         }
     }
+}
 
-    // Card 3: Hàng Đợi Nhạc (Playlist Queue)
-    private var playlistQueueCard: some View {
-        studioCard {
+private struct VoicePlaylistQueueCard: View {
+    @EnvironmentObject var musicStream: MusicStreamManager
+    @Binding var activeSheet: VoiceRoomActiveSheet?
+
+    var body: some View {
+        VoiceStudioUI.card {
             HStack(spacing: 10) {
-                iconSquircle(systemName: "music.note.list", colors: [Color.pink, Color.red])
+                VoiceStudioUI.iconSquircle(systemName: "music.note.list", colors: [Color.pink, Color.red])
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Danh Sách Nhạc")
                         .font(.system(size: 16, weight: .bold, design: .rounded))
@@ -9586,7 +9877,7 @@ struct VoiceRoomTabView: View {
                                             .lineLimit(1)
                                         HStack(spacing: 6) {
                                             if item.isPreset {
-                                                microBadge("VIP", bg: Color.orange.opacity(0.18), fg: .orange)
+                                                VoiceStudioUI.microBadge("VIP", bg: Color.orange.opacity(0.18), fg: .orange)
                                             }
                                             Text(item.durationFormatted)
                                                 .font(.system(size: 11, design: .monospaced))
@@ -9623,12 +9914,15 @@ struct VoiceRoomTabView: View {
             }
         }
     }
+}
 
-    // Card 4: Bộ Đổi Giọng + Định Vị Tai Trái/Phải/8D + Khuếch Đại Xả Mic Tới 2000%
-    private var combatEffectsCard: some View {
-        studioCard {
+private struct VoiceCombatEffectsCard: View {
+    @EnvironmentObject var musicStream: MusicStreamManager
+
+    var body: some View {
+        VoiceStudioUI.card {
             HStack(spacing: 10) {
-                iconSquircle(systemName: "slider.horizontal.3", colors: [Color.orange, Color.red])
+                VoiceStudioUI.iconSquircle(systemName: "slider.horizontal.3", colors: [Color.orange, Color.red])
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Đổi Giọng, Tai Trái/Phải & Khuếch Đại")
                         .font(.system(size: 16, weight: .bold, design: .rounded))
@@ -9640,7 +9934,7 @@ struct VoiceRoomTabView: View {
             }
 
             HStack(spacing: 10) {
-                tactileFeatureTile(
+                VoiceStudioUI.tactileFeatureTile(
                     title: "MAX GAIN V9",
                     subtitle: "Presence + Xả Cực Căng",
                     icon: "bolt.fill",
@@ -9652,7 +9946,7 @@ struct VoiceRoomTabView: View {
                     }
                 }
 
-                tactileFeatureTile(
+                VoiceStudioUI.tactileFeatureTile(
                     title: "LỌC ỒN DSP",
                     subtitle: "Khử tạp âm 150Hz–10kHz",
                     icon: "sparkles",
@@ -9665,464 +9959,470 @@ struct VoiceRoomTabView: View {
                 }
             }
 
-            // 1. BỘ ĐỔI GIỌNG NÓI THỜI GIAN THỰC (TRẦM, ROBOT, NỮ, ÁC QUỶ, LOA PHƯỜNG...)
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Label("Chỉnh Giọng (Voice Changer)", systemImage: "person.wave.2.fill")
-                        .font(.subheadline.weight(.semibold))
-                    Spacer()
-                    if musicStream.voicePreset != .normal || musicStream.pitchSemitones != 0 || musicStream.echoAmount > 0 || musicStream.reverbStyle != .studioHall {
-                        Button("Về Gốc") {
-                            musicStream.voicePreset = .normal
-                            musicStream.pitchSemitones = 0
-                            musicStream.echoAmount = 0
-                            musicStream.reverbStyle = .studioHall
-                        }
-                        .font(.caption2.bold())
-                        .foregroundColor(.purple)
-                    }
-                }
+            VoiceChangerEffectSubCard()
+            VoiceStereoPanSubCard()
+            VoiceAudioFXSubCard()
+            VoiceMasterSlidersSubCard()
+            VoiceLocalMonitorSubRow()
+        }
+    }
+}
 
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 7) {
-                        ForEach(VoiceChangerPreset.allCases) { vp in
-                            let selected = (musicStream.voicePreset == vp)
-                            Button {
-                                withAnimation(.easeInOut(duration: 0.18)) {
-                                    musicStream.voicePreset = vp
-                                    if vp == .cavernRoar {
-                                        musicStream.reverbStyle = .cavernRoar
-                                        if musicStream.echoAmount < 1.5 { musicStream.echoAmount = 1.75 }
-                                    } else if vp == .echoKaraoke {
-                                        musicStream.reverbStyle = .studioHall
+private struct VoiceChangerEffectSubCard: View {
+    @EnvironmentObject var musicStream: MusicStreamManager
+
+    var body: some View {
+        let safePitch = musicStream.pitchSemitones.isFinite ? musicStream.pitchSemitones : 0
+        let safeEchoPct = VoiceStudioUI.safeInt((musicStream.echoAmount.isFinite ? musicStream.echoAmount : 0) * 100)
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Chỉnh Giọng (Voice Changer)", systemImage: "person.wave.2.fill")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                if musicStream.voicePreset != .normal || musicStream.pitchSemitones != 0 || musicStream.echoAmount > 0 || musicStream.reverbStyle != .studioHall {
+                    Button("Về Gốc") {
+                        musicStream.voicePreset = .normal
+                        musicStream.pitchSemitones = 0
+                        musicStream.echoAmount = 0
+                        musicStream.reverbStyle = .studioHall
+                    }
+                    .font(.caption2.bold())
+                    .foregroundColor(.purple)
+                }
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 7) {
+                    ForEach(VoiceChangerPreset.allCases) { vp in
+                        let selected = (musicStream.voicePreset == vp)
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                musicStream.voicePreset = vp
+                                if vp == .cavernRoar {
+                                    musicStream.reverbStyle = .cavernRoar
+                                    if musicStream.echoAmount < 1.5 { musicStream.echoAmount = 1.75 }
+                                } else if vp == .echoKaraoke {
+                                    musicStream.reverbStyle = .studioHall
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: vp.icon)
+                                    .font(.system(size: 11, weight: .bold))
+                                Text(vp.rawValue)
+                                    .font(.system(size: 12, weight: .bold, design: .rounded))
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(
+                                Group {
+                                    if selected {
+                                        LinearGradient(colors: [.purple, .indigo], startPoint: .leading, endPoint: .trailing)
+                                    } else {
+                                        Color(UIColor.secondarySystemGroupedBackground)
                                     }
                                 }
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Image(systemName: vp.icon)
-                                        .font(.system(size: 11, weight: .bold))
-                                    Text(vp.rawValue)
-                                        .font(.system(size: 12, weight: .bold, design: .rounded))
-                                }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 8)
-                                .background(
-                                    Group {
-                                        if selected {
-                                            LinearGradient(colors: [.purple, .indigo], startPoint: .leading, endPoint: .trailing)
-                                        } else {
-                                            Color(UIColor.secondarySystemGroupedBackground)
-                                        }
-                                    }
-                                )
-                                .foregroundColor(selected ? .white : .primary)
-                                .clipShape(Capsule())
-                            }
-                            .buttonStyle(.plain)
+                            )
+                            .foregroundColor(selected ? .white : .primary)
+                            .clipShape(Capsule())
                         }
-                    }
-                }
-
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("Tông giọng Trầm / Thanh (Pitch)")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Text(musicStream.pitchSemitones == 0 ? "0 (Mặc định)" : String(format: "%+.1f bán cung", musicStream.pitchSemitones))
-                            .font(.system(size: 12, weight: .bold, design: .monospaced))
-                            .foregroundColor(.purple)
-                    }
-                    StudioSmoothSlider(value: $musicStream.pitchSemitones, range: -12.0...12.0, step: 0.5, tint: .purple)
-                    HStack(spacing: 5) {
-                        ForEach([Float(-6.0), Float(-3.0), Float(0.0), Float(4.0), Float(8.0)], id: \.self) { pv in
-                            presetChip(
-                                label: pv == 0 ? "0 Gốc" : (pv < 0 ? "\(Int(pv)) Trầm" : "+\(Int(pv)) Thanh"),
-                                isSelected: abs(musicStream.pitchSemitones - pv) < 0.25,
-                                color: .purple
-                            ) { musicStream.pitchSemitones = pv }
-                        }
-                    }
-                }
-
-                VStack(alignment: .leading, spacing: 7) {
-                    HStack {
-                        Text("Kiểu Vang & Độ Vang")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Text("\(Int(musicStream.echoAmount * 100))%")
-                            .font(.system(size: 12, weight: .bold, design: .monospaced))
-                            .foregroundColor(musicStream.reverbStyle == .cavernRoar ? .orange : .indigo)
-                    }
-
-                    HStack(spacing: 6) {
-                        ForEach(ReverbStyle.allCases) { rs in
-                            let sel = (musicStream.reverbStyle == rs)
-                            Button {
-                                musicStream.reverbStyle = rs
-                                if rs == .cavernRoar && musicStream.echoAmount < 1.2 {
-                                    musicStream.echoAmount = 1.75
-                                }
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: rs.icon).font(.system(size: 10.5, weight: .bold))
-                                    Text(rs.rawValue).font(.system(size: 11, weight: .heavy, design: .rounded))
-                                }
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 6)
-                                .background(sel ? (rs == .cavernRoar ? Color.orange : Color.indigo) : Color(UIColor.secondarySystemGroupedBackground), in: Capsule())
-                                .foregroundColor(sel ? .white : .primary)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-
-                    StudioSmoothSlider(value: $musicStream.echoAmount, range: 0.0...2.5, step: 0.05, tint: musicStream.reverbStyle == .cavernRoar ? .orange : .indigo)
-                    HStack(spacing: 5) {
-                        ForEach([Float(0.0), Float(0.6), Float(1.2), Float(1.8), Float(2.5)], id: \.self) { ev in
-                            presetChip(
-                                label: ev == 0 ? "0% Khô" : (ev == 2.5 ? "250% Siêu Hút" : "\(Int(ev * 100))%"),
-                                isSelected: abs(musicStream.echoAmount - ev) < 0.05,
-                                color: musicStream.reverbStyle == .cavernRoar ? .orange : .indigo
-                            ) { musicStream.echoAmount = ev }
-                        }
+                        .buttonStyle(.plain)
                     }
                 }
             }
-            .padding(12)
-            .background(Color(UIColor.tertiarySystemGroupedBackground))
-            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
 
-            // 2. CHỈNH NGHE TAI TRÁI / Ở GIỮA / TAI PHẢI / ĐẢO 8D STEREO
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Label("Vị Trí Nghe (Tai Trái / Phải / Giữa)", systemImage: "headphones")
-                        .font(.subheadline.weight(.semibold))
+                    Text("Tông giọng Trầm / Thanh (Pitch)")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
                     Spacer()
-                    Text(musicStream.earMode == .custom
-                         ? (musicStream.manualPan < 0 ? "Trái \(Int(abs(musicStream.manualPan) * 100))%" : (musicStream.manualPan > 0 ? "Phải \(Int(musicStream.manualPan * 100))%" : "Giữa"))
-                         : musicStream.earMode.rawValue)
-                        .font(.system(size: 12, weight: .heavy, design: .rounded))
-                        .foregroundColor(.indigo)
+                    Text(safePitch == 0 ? "0 (Mặc định)" : String(format: "%+.1f bán cung", safePitch))
+                        .font(.system(size: 12, weight: .bold, design: .monospaced))
+                        .foregroundColor(.purple)
+                }
+                StudioSmoothSlider(value: $musicStream.pitchSemitones, range: -12.0...12.0, step: 0.5, tint: .purple)
+                HStack(spacing: 5) {
+                    ForEach([Float(-6.0), Float(-3.0), Float(0.0), Float(4.0), Float(8.0)], id: \.self) { pv in
+                        VoiceStudioUI.presetChip(
+                            label: pv == 0 ? "0 Gốc" : (pv < 0 ? "\(Int(pv)) Trầm" : "+\(Int(pv)) Thanh"),
+                            isSelected: abs(musicStream.pitchSemitones - pv) < 0.25,
+                            color: .purple
+                        ) { musicStream.pitchSemitones = pv }
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 7) {
+                HStack {
+                    Text("Kiểu Vang & Độ Vang")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text("\(safeEchoPct)%")
+                        .font(.system(size: 12, weight: .bold, design: .monospaced))
+                        .foregroundColor(musicStream.reverbStyle == .cavernRoar ? .orange : .indigo)
                 }
 
                 HStack(spacing: 6) {
-                    ForEach([StereoEarMode.left, .center, .right, .auto8D]) { em in
-                        let sel = (musicStream.earMode == em)
+                    ForEach(ReverbStyle.allCases) { rs in
+                        let sel = (musicStream.reverbStyle == rs)
                         Button {
-                            withAnimation(.easeInOut(duration: 0.18)) {
-                                musicStream.earMode = em
-                                if em == .left { musicStream.manualPan = -1.0 }
-                                else if em == .center { musicStream.manualPan = 0.0 }
-                                else if em == .right { musicStream.manualPan = 1.0 }
+                            musicStream.reverbStyle = rs
+                            if rs == .cavernRoar && musicStream.echoAmount < 1.2 {
+                                musicStream.echoAmount = 1.75
                             }
                         } label: {
-                            Text(em == .left ? "◀ Tai Trái" : (em == .right ? "Tai Phải ▶" : (em == .center ? "● Ở Giữa" : "🎧 Đảo 8D")))
-                                .font(.system(size: 11, weight: .bold, design: .rounded))
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 8)
-                                .background(sel ? Color.indigo : Color(UIColor.secondarySystemGroupedBackground), in: Capsule())
-                                .foregroundColor(sel ? .white : .primary)
+                            HStack(spacing: 4) {
+                                Image(systemName: rs.icon).font(.system(size: 10.5, weight: .bold))
+                                Text(rs.rawValue).font(.system(size: 11, weight: .heavy, design: .rounded))
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                            .background(sel ? (rs == .cavernRoar ? Color.orange : Color.indigo) : Color(UIColor.secondarySystemGroupedBackground), in: Capsule())
+                            .foregroundColor(sel ? .white : .primary)
                         }
                         .buttonStyle(.plain)
                     }
                 }
 
-                StudioSmoothSlider(
-                    value: $musicStream.manualPan,
-                    range: -1.0...1.0,
-                    step: 0.05,
-                    tint: .indigo
-                ) { val in
-                    if abs(val) < 0.04 { musicStream.earMode = .center }
-                    else if val <= -0.96 { musicStream.earMode = .left }
-                    else if val >= 0.96 { musicStream.earMode = .right }
-                    else { musicStream.earMode = .custom }
-                }
-
-                HStack {
-                    Text("100% Tai Trái")
-                    Spacer()
-                    Text("Cân Bằng Giữa")
-                    Spacer()
-                    Text("100% Tai Phải")
-                }
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(.secondary)
-            }
-            .padding(12)
-            .background(Color(UIColor.tertiarySystemGroupedBackground))
-            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-
-            // 3. Hiệu ứng nhạc nhanh
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Chế độ hiệu ứng âm thanh")
-                    .font(.caption.bold())
-                    .foregroundStyle(.secondary)
-
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(SpamAudioFX.allCases) { fx in
-                            let selected = (musicStream.audioFX == fx)
-                            Button {
-                                withAnimation(.easeInOut(duration: 0.2)) {
-                                    musicStream.audioFX = fx
-                                }
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Image(systemName: fxSymbol(for: fx))
-                                        .font(.system(size: 11, weight: .bold))
-                                    Text(fx.rawValue)
-                                        .font(.system(size: 12, weight: .bold, design: .rounded))
-                                }
-                                .padding(.horizontal, 13)
-                                .padding(.vertical, 8)
-                                .background(
-                                    Group {
-                                        if selected {
-                                            LinearGradient(colors: [.red, .orange], startPoint: .leading, endPoint: .trailing)
-                                        } else {
-                                            Color(UIColor.tertiarySystemGroupedBackground)
-                                        }
-                                    }
-                                )
-                                .foregroundColor(selected ? .white : .primary)
-                                .clipShape(Capsule())
-                            }
-                            .buttonStyle(.plain)
-                        }
+                StudioSmoothSlider(value: $musicStream.echoAmount, range: 0.0...2.5, step: 0.05, tint: musicStream.reverbStyle == .cavernRoar ? .orange : .indigo)
+                HStack(spacing: 5) {
+                    ForEach([Float(0.0), Float(0.6), Float(1.2), Float(1.8), Float(2.5)], id: \.self) { ev in
+                        VoiceStudioUI.presetChip(
+                            label: ev == 0 ? "0% Khô" : (ev == 2.5 ? "250% Siêu Hút" : "\(Int(ev * 100))%"),
+                            isSelected: abs(musicStream.echoAmount - ev) < 0.05,
+                            color: musicStream.reverbStyle == .cavernRoar ? .orange : .indigo
+                        ) { musicStream.echoAmount = ev }
                     }
                 }
             }
+        }
+        .padding(12)
+        .background(Color(UIColor.tertiarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+}
 
-            // 4. Studio Mastering Volume (tới 500%) & Siêu Khuếch Đại Xả Mic Chống Rè (1000% – 3000%!) + Tách Rõ Lời
-            VStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Label("Âm lượng gốc (Volume)", systemImage: "speaker.wave.2.fill")
-                            .font(.subheadline.weight(.semibold))
-                        Spacer()
-                        Text("\(Int(musicStream.volume * 100))%")
-                            .font(.system(size: 14, weight: .heavy, design: .monospaced))
-                            .foregroundColor(.red)
-                    }
-                    StudioSmoothSlider(value: $musicStream.volume, range: 0.0...5.0, step: 0.1, tint: .red)
-                    HStack(spacing: 6) {
-                        ForEach([1.0, 2.0, 3.0, 5.0], id: \.self) { v in
-                            presetChip(
-                                label: v == 5.0 ? "500% TO" : "\(Int(v * 100))%",
-                                isSelected: musicStream.volume == Float(v),
-                                color: .red
-                            ) { musicStream.volume = Float(v) }
-                        }
-                    }
-                }
+private struct VoiceStereoPanSubCard: View {
+    @EnvironmentObject var musicStream: MusicStreamManager
 
-                Divider()
-
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Label("Công Suất Xả Mic / Nhạc (dB)", systemImage: "bolt.circle.fill")
-                            .font(.subheadline.weight(.semibold))
-                        Spacer()
-                        Text(AudioDecibels.formatGainDbWithPercent(musicStream.boostDb))
-                            .font(.system(size: 13, weight: .heavy, design: .monospaced))
-                            .foregroundColor(.orange)
-                    }
-                    StudioSmoothSlider(value: $musicStream.boostDb, range: 0.0...1000.0, step: 1.0, tint: .orange)
-                    HStack(spacing: 5) {
-                        ForEach([Float(0), Float(60), Float(250), Float(500), Float(1000)], id: \.self) { b in
-                            presetChip(
-                                label: b == 0 ? "0 dB" : (b == 1000 ? "+1000 dB MAX" : "+\(Int(b)) dB"),
-                                isSelected: abs(musicStream.boostDb - b) < 2.6,
-                                color: .orange
-                            ) { musicStream.boostDb = b }
-                        }
-                    }
-                }
-
-                Divider()
-
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Label("Độ rõ lời & giọng hát (Vocal Clarity)", systemImage: "waveform.and.mic")
-                            .font(.subheadline.weight(.semibold))
-                        Spacer()
-                        Text("\(Int(musicStream.vocalClarity * 100))%")
-                            .font(.system(size: 14, weight: .heavy, design: .monospaced))
-                            .foregroundColor(.cyan)
-                    }
-                    StudioSmoothSlider(value: $musicStream.vocalClarity, range: 0.5...2.4, step: 0.05, tint: .cyan)
-                    HStack(spacing: 6) {
-                        ForEach([1.0, 1.45, 1.9, 2.4], id: \.self) { c in
-                            presetChip(
-                                label: c == 1.0 ? "100% Gốc" : (c == 2.4 ? "240% Siêu Rõ" : "\(Int(c * 100))% Rõ"),
-                                isSelected: abs(musicStream.vocalClarity - Float(c)) < 0.03,
-                                color: .cyan
-                            ) { musicStream.vocalClarity = Float(c) }
-                        }
-                    }
-                }
-
-                Divider()
-
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Label("Độ Trầm Giọng & Nhạc (Bass / Warmth)", systemImage: "waveform")
-                            .font(.subheadline.weight(.semibold))
-                        Spacer()
-                        Text("+\(Int(musicStream.bassAmount))")
-                            .font(.system(size: 14, weight: .heavy, design: .monospaced))
-                            .foregroundColor(.purple)
-                    }
-                    StudioSmoothSlider(value: $musicStream.bassAmount, range: 0.0...200.0, step: 5.0, tint: .purple)
-                    HStack(spacing: 5) {
-                        ForEach([0, 50, 100, 150, 200], id: \.self) { b in
-                            presetChip(
-                                label: b == 0 ? "Gốc" : (b == 200 ? "+200 Siêu Trầm" : "+\(b)"),
-                                isSelected: abs(musicStream.bassAmount - Float(b)) < 4.0,
-                                color: .purple
-                            ) { musicStream.bassAmount = Float(b) }
-                        }
-                    }
-                }
-            }
-            .padding(12)
-            .background(Color(UIColor.tertiarySystemGroupedBackground))
-            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-
-            // 5. Local Monitor Row
-            HStack(spacing: 12) {
-                Image(systemName: "headphones")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundColor(.red)
-                    .frame(width: 32, height: 32)
-                    .background(Color.red.opacity(0.12))
-                    .clipShape(Circle())
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Nghe loa ngoài (Monitor)")
-                        .font(.subheadline.weight(.semibold))
-                    Text("Mặc định TẮT để phát thẳng vào Discord Voice không bị vọng mic.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
+    var body: some View {
+        let safePan = musicStream.manualPan.isFinite ? musicStream.manualPan : 0
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label("Vị Trí Nghe (Tai Trái / Phải / Giữa)", systemImage: "headphones")
+                    .font(.subheadline.weight(.semibold))
                 Spacer()
-                Toggle("", isOn: $musicStream.playLocalSpeaker)
-                    .labelsHidden()
-                    .tint(.red)
+                Text(musicStream.earMode == .custom
+                     ? (safePan < 0 ? "Trái \(VoiceStudioUI.safeInt(abs(safePan) * 100))%" : (safePan > 0 ? "Phải \(VoiceStudioUI.safeInt(safePan * 100))%" : "Giữa"))
+                     : musicStream.earMode.rawValue)
+                    .font(.system(size: 12, weight: .heavy, design: .rounded))
+                    .foregroundColor(.indigo)
             }
-            .padding(12)
-            .background(Color(UIColor.tertiarySystemGroupedBackground))
-            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+            HStack(spacing: 6) {
+                ForEach([StereoEarMode.left, .center, .right, .auto8D]) { em in
+                    let sel = (musicStream.earMode == em)
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            musicStream.earMode = em
+                            if em == .left { musicStream.manualPan = -1.0 }
+                            else if em == .center { musicStream.manualPan = 0.0 }
+                            else if em == .right { musicStream.manualPan = 1.0 }
+                        }
+                    } label: {
+                        Text(em == .left ? "◀ Tai Trái" : (em == .right ? "Tai Phải ▶" : (em == .center ? "● Ở Giữa" : "🎧 Đảo 8D")))
+                            .font(.system(size: 11, weight: .bold, design: .rounded))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                            .background(sel ? Color.indigo : Color(UIColor.secondarySystemGroupedBackground), in: Capsule())
+                            .foregroundColor(sel ? .white : .primary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            StudioSmoothSlider(
+                value: $musicStream.manualPan,
+                range: -1.0...1.0,
+                step: 0.05,
+                tint: .indigo
+            ) { val in
+                if abs(val) < 0.04 { musicStream.earMode = .center }
+                else if val <= -0.96 { musicStream.earMode = .left }
+                else if val >= 0.96 { musicStream.earMode = .right }
+                else { musicStream.earMode = .custom }
+            }
+
+            HStack {
+                Text("100% Tai Trái")
+                Spacer()
+                Text("Cân Bằng Giữa")
+                Spacer()
+                Text("100% Tai Phải")
+            }
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(.secondary)
+        }
+        .padding(12)
+        .background(Color(UIColor.tertiarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+}
+
+private struct VoiceAudioFXSubCard: View {
+    @EnvironmentObject var musicStream: MusicStreamManager
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Chế độ hiệu ứng âm thanh")
+                .font(.caption.bold())
+                .foregroundStyle(.secondary)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(SpamAudioFX.allCases) { fx in
+                        let selected = (musicStream.audioFX == fx)
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                musicStream.audioFX = fx
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: VoiceStudioUI.fxSymbol(for: fx))
+                                    .font(.system(size: 11, weight: .bold))
+                                Text(fx.rawValue)
+                                    .font(.system(size: 12, weight: .bold, design: .rounded))
+                            }
+                            .padding(.horizontal, 13)
+                            .padding(.vertical, 8)
+                            .background(
+                                Group {
+                                    if selected {
+                                        LinearGradient(colors: [.red, .orange], startPoint: .leading, endPoint: .trailing)
+                                    } else {
+                                        Color(UIColor.tertiarySystemGroupedBackground)
+                                    }
+                                }
+                            )
+                            .foregroundColor(selected ? .white : .primary)
+                            .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
         }
     }
+}
 
-    // Card 5: Primary CTA Button (Xả Mic Trực Tiếp / Xả Nhạc)
-    private var mainActionCard: some View {
-        Group {
-            if musicStream.isPlaying {
-                Button {
-                    musicStream.stopSpam()
-                } label: {
-                    HStack(spacing: 10) {
-                        Image(systemName: "stop.circle.fill")
-                            .font(.system(size: 20, weight: .bold))
-                        Text("DỪNG PHÁT & RỜI PHÒNG VOICE")
-                            .font(.system(size: 15, weight: .heavy, design: .rounded))
-                    }
-                    .foregroundColor(.white)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 16)
-                    .background(LinearGradient(colors: [Color(red: 0.90, green: 0.16, blue: 0.22), Color(red: 0.72, green: 0.10, blue: 0.16)], startPoint: .leading, endPoint: .trailing))
-                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    .shadow(color: Color.red.opacity(0.35), radius: 10, y: 5)
+private struct VoiceMasterSlidersSubCard: View {
+    @EnvironmentObject var musicStream: MusicStreamManager
+
+    var body: some View {
+        VStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Label("Âm lượng gốc (Volume)", systemImage: "speaker.wave.2.fill")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Text("\(VoiceStudioUI.safeInt(musicStream.volume * 100))%")
+                        .font(.system(size: 14, weight: .heavy, design: .monospaced))
+                        .foregroundColor(.red)
                 }
-            } else {
-                let canStart = (musicStream.sourceMode == .liveMicOnly || musicStream.currentDecoder != nil)
-                Button {
-                    musicStream.startSpam(app: app)
-                } label: {
-                    HStack(spacing: 10) {
-                        Image(systemName: musicStream.sourceMode == .liveMicOnly ? "mic.fill" : "flame.fill")
-                            .font(.system(size: 18, weight: .bold))
-                        Text(musicStream.sourceMode == .liveMicOnly
-                             ? "BẮT ĐẦU NÓI QUA MIC VÀO PHÒNG"
-                             : (musicStream.sourceMode == .musicAndMic ? "BẮT ĐẦU XẢ NHẠC + NÓI QUA MIC" : "BẮT ĐẦU XẢ NHẠC SIÊU MƯỢT"))
-                            .font(.system(size: 15, weight: .heavy, design: .rounded))
+                StudioSmoothSlider(value: $musicStream.volume, range: 0.0...5.0, step: 0.1, tint: .red)
+                HStack(spacing: 6) {
+                    ForEach([1.0, 2.0, 3.0, 5.0], id: \.self) { v in
+                        VoiceStudioUI.presetChip(
+                            label: v == 5.0 ? "500% TO" : "\(Int(v * 100))%",
+                            isSelected: abs(musicStream.volume - Float(v)) < 0.05,
+                            color: .red
+                        ) { musicStream.volume = Float(v) }
                     }
-                    .foregroundColor(.white)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 16)
-                    .background(
-                        canStart
-                        ? LinearGradient(colors: [Color(red: 0.95, green: 0.22, blue: 0.26), Color(red: 1.0, green: 0.48, blue: 0.14)], startPoint: .leading, endPoint: .trailing)
-                        : LinearGradient(colors: [Color.gray.opacity(0.6), Color.gray.opacity(0.5)], startPoint: .leading, endPoint: .trailing)
-                    )
-                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    .shadow(color: canStart ? Color.red.opacity(0.38) : .clear, radius: 12, y: 6)
                 }
-                .disabled(!canStart)
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Label("Công Suất Xả Mic / Nhạc (dB)", systemImage: "bolt.circle.fill")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Text(AudioDecibels.formatGainDbWithPercent(musicStream.boostDb))
+                        .font(.system(size: 13, weight: .heavy, design: .monospaced))
+                        .foregroundColor(.orange)
+                }
+                StudioSmoothSlider(value: $musicStream.boostDb, range: 0.0...1000.0, step: 1.0, tint: .orange)
+                HStack(spacing: 5) {
+                    ForEach([Float(0), Float(60), Float(250), Float(500), Float(1000)], id: \.self) { b in
+                        VoiceStudioUI.presetChip(
+                            label: b == 0 ? "0 dB" : (b == 1000 ? "+1000 dB MAX" : "+\(Int(b)) dB"),
+                            isSelected: abs(musicStream.boostDb - b) < 2.6,
+                            color: .orange
+                        ) { musicStream.boostDb = b }
+                    }
+                }
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Label("Độ rõ lời & giọng hát (Vocal Clarity)", systemImage: "waveform.and.mic")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Text("\(VoiceStudioUI.safeInt(musicStream.vocalClarity * 100))%")
+                        .font(.system(size: 14, weight: .heavy, design: .monospaced))
+                        .foregroundColor(.cyan)
+                }
+                StudioSmoothSlider(value: $musicStream.vocalClarity, range: 0.5...2.4, step: 0.05, tint: .cyan)
+                HStack(spacing: 6) {
+                    ForEach([1.0, 1.45, 1.9, 2.4], id: \.self) { c in
+                        VoiceStudioUI.presetChip(
+                            label: c == 1.0 ? "100% Gốc" : (c == 2.4 ? "240% Siêu Rõ" : "\(Int(c * 100))% Rõ"),
+                            isSelected: abs(musicStream.vocalClarity - Float(c)) < 0.03,
+                            color: .cyan
+                        ) { musicStream.vocalClarity = Float(c) }
+                    }
+                }
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Label("Độ Trầm Giọng & Nhạc (Bass / Warmth)", systemImage: "waveform")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Text("+\(VoiceStudioUI.safeInt(musicStream.bassAmount))")
+                        .font(.system(size: 14, weight: .heavy, design: .monospaced))
+                        .foregroundColor(.purple)
+                }
+                StudioSmoothSlider(value: $musicStream.bassAmount, range: 0.0...200.0, step: 5.0, tint: .purple)
+                HStack(spacing: 5) {
+                    ForEach([0, 50, 100, 150, 200], id: \.self) { b in
+                        VoiceStudioUI.presetChip(
+                            label: b == 0 ? "Gốc" : (b == 200 ? "+200 Siêu Trầm" : "+\(b)"),
+                            isSelected: abs(musicStream.bassAmount - Float(b)) < 4.0,
+                            color: .purple
+                        ) { musicStream.bassAmount = Float(b) }
+                    }
+                }
             }
         }
+        .padding(12)
+        .background(Color(UIColor.tertiarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
+}
 
-    // Card 6: Nhật Ký Xuất Thủ
-    private var battleLogsCard: some View {
-        Group {
-            if !musicStream.logs.isEmpty {
-                studioTerminalCard(
-                    title: "Nhật Ký Xả Nhạc",
-                    accent: .red,
-                    logs: musicStream.logs,
-                    copied: $copiedMusicLog,
-                    onClear: { musicStream.logs.removeAll() }
+private struct VoiceLocalMonitorSubRow: View {
+    @EnvironmentObject var musicStream: MusicStreamManager
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "headphones")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundColor(.red)
+                .frame(width: 32, height: 32)
+                .background(Color.red.opacity(0.12))
+                .clipShape(Circle())
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Nghe loa ngoài (Monitor)")
+                    .font(.subheadline.weight(.semibold))
+                Text("Mặc định TẮT để phát thẳng vào Discord Voice không bị vọng mic.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Toggle("", isOn: $musicStream.playLocalSpeaker)
+                .labelsHidden()
+                .tint(.red)
+        }
+        .padding(12)
+        .background(Color(UIColor.tertiarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+}
+
+private struct VoiceMusicMainActionCard: View {
+    @EnvironmentObject var app: AppState
+    @EnvironmentObject var musicStream: MusicStreamManager
+
+    var body: some View {
+        if musicStream.isPlaying {
+            Button {
+                musicStream.stopSpam()
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "stop.circle.fill")
+                        .font(.system(size: 20, weight: .bold))
+                    Text("DỪNG PHÁT & RỜI PHÒNG VOICE")
+                        .font(.system(size: 15, weight: .heavy, design: .rounded))
+                }
+                .foregroundColor(.white)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 16)
+                .background(LinearGradient(colors: [Color(red: 0.90, green: 0.16, blue: 0.22), Color(red: 0.72, green: 0.10, blue: 0.16)], startPoint: .leading, endPoint: .trailing))
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .shadow(color: Color.red.opacity(0.35), radius: 10, y: 5)
+            }
+        } else {
+            let canStart = (musicStream.sourceMode == .liveMicOnly || musicStream.currentDecoder != nil)
+            Button {
+                musicStream.startSpam(app: app)
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: musicStream.sourceMode == .liveMicOnly ? "mic.fill" : "flame.fill")
+                        .font(.system(size: 18, weight: .bold))
+                    Text(musicStream.sourceMode == .liveMicOnly
+                         ? "BẮT ĐẦU NÓI QUA MIC VÀO PHÒNG"
+                         : (musicStream.sourceMode == .musicAndMic ? "BẮT ĐẦU XẢ NHẠC + NÓI QUA MIC" : "BẮT ĐẦU XẢ NHẠC SIÊU MƯỢT"))
+                        .font(.system(size: 15, weight: .heavy, design: .rounded))
+                }
+                .foregroundColor(.white)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 16)
+                .background(
+                    canStart
+                    ? LinearGradient(colors: [Color(red: 0.95, green: 0.22, blue: 0.26), Color(red: 1.0, green: 0.48, blue: 0.14)], startPoint: .leading, endPoint: .trailing)
+                    : LinearGradient(colors: [Color.gray.opacity(0.6), Color.gray.opacity(0.5)], startPoint: .leading, endPoint: .trailing)
                 )
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .shadow(color: canStart ? Color.red.opacity(0.38) : .clear, radius: 12, y: 6)
             }
+            .disabled(!canStart)
         }
     }
+}
 
-    // ==========================================================================
-    // MARK: - TAB 2: TREO ROOM 24/7 (MODERN STUDIO CONTROL DECK)
-    // ==========================================================================
-    private var treoRoomSection: some View {
-        VStack(spacing: 16) {
-            treoHeroCard
-            treoChannelCard
-            treoConfigCard
-            treoGoLiveCard
-            treoFakeCamCard
-            Group {
-                ParallelLiveMicDeckCard()
-                ParallelFakeGameDeckCard(isForMusic: false)
-            }
-            treoActionButton
-            treoSessionsCard
-            treoLogsCard
-        }
-    }
+// ==============================================================================
+// MARK: - MODULAR CARDS FOR TAB 2: TREO ROOM 24/7
+// ==============================================================================
 
-    // Card 1: Hero Live Telemetry Dashboard
-    private var treoHeroCard: some View {
+private struct VoiceTreoHeroCard: View {
+    @EnvironmentObject var app: AppState
+    @EnvironmentObject var voiceRoom: VoiceRoomManager
+
+    var body: some View {
         let joinedCount = voiceRoom.sessions.filter { $0.isJoined }.count
         let totalCount = voiceRoom.sessions.count
+        let activeCount = VoiceStudioUI.activeTokens(in: app).count
 
-        return studioCard(
+        VoiceStudioUI.card(
             borderColor: voiceRoom.isRunning ? Color.green.opacity(0.38) : Color.indigo.opacity(0.18),
             borderWidth: voiceRoom.isRunning ? 1.5 : 1
         ) {
             HStack(spacing: 10) {
-                ZStack {
-                    if voiceRoom.isRunning {
-                        Circle()
-                            .fill(Color.green.opacity(0.28))
-                            .frame(width: 22, height: 22)
-                            .scaleEffect(pulseLive ? 1.3 : 0.8)
-                            .animation(.easeInOut(duration: 1.0).repeatForever(autoreverses: true), value: pulseLive)
-                    }
+                if voiceRoom.isRunning {
+                    VoiceLivePulseDot(color: .green, ringSize: 22, dotSize: 10, duration: 1.0)
+                } else {
                     Circle()
-                        .fill(voiceRoom.isRunning ? Color.green : Color.indigo.opacity(0.6))
+                        .fill(Color.indigo.opacity(0.6))
                         .frame(width: 10, height: 10)
                 }
 
@@ -10143,10 +10443,10 @@ struct VoiceRoomTabView: View {
                 if voiceRoom.isRunning {
                     HStack(spacing: 4) {
                         if voiceRoom.isStreamEnabled {
-                            microBadge("LIVE", bg: .red)
+                            VoiceStudioUI.microBadge("LIVE", bg: .red)
                         }
                         if voiceRoom.isCamEnabled {
-                            microBadge("CAM", bg: .purple)
+                            VoiceStudioUI.microBadge("CAM", bg: .purple)
                         }
                     }
                 }
@@ -10184,26 +10484,28 @@ struct VoiceRoomTabView: View {
                 }
             } else {
                 HStack(spacing: 8) {
-                    microBadge("\(activeTokens.count) TOKEN", bg: Color.indigo.opacity(0.14), fg: .indigo)
-                    microBadge(voiceRoom.activeProfile.label, bg: Color.purple.opacity(0.14), fg: .purple)
+                    VoiceStudioUI.microBadge("\(activeCount) TOKEN", bg: Color.indigo.opacity(0.14), fg: .indigo)
+                    VoiceStudioUI.microBadge(voiceRoom.activeProfile.label, bg: Color.purple.opacity(0.14), fg: .purple)
                     Spacer()
                     HStack(spacing: 4) {
-                        Image(systemName: "moon.stars.fill")
-                            .font(.caption2)
-                        Text("Chạy nền 24/7")
-                            .font(.caption2.bold())
+                        Image(systemName: "moon.stars.fill").font(.caption2)
+                        Text("Chạy nền 24/7").font(.caption2.bold())
                     }
                     .foregroundColor(.teal)
                 }
             }
         }
     }
+}
 
-    // Card 2: Máy Chủ & Kênh Thoại
-    private var treoChannelCard: some View {
-        studioCard {
+private struct VoiceTreoChannelCard: View {
+    @EnvironmentObject var voiceRoom: VoiceRoomManager
+    @Binding var activeSheet: VoiceRoomActiveSheet?
+
+    var body: some View {
+        VoiceStudioUI.card {
             HStack(spacing: 10) {
-                iconSquircle(systemName: "antenna.radiowaves.left.and.right", colors: [Color.indigo, Color.blue])
+                VoiceStudioUI.iconSquircle(systemName: "antenna.radiowaves.left.and.right", colors: [Color.indigo, Color.blue])
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Máy Chủ & Kênh Thoại")
                         .font(.system(size: 16, weight: .bold, design: .rounded))
@@ -10266,12 +10568,19 @@ struct VoiceRoomTabView: View {
             }
         }
     }
+}
 
-    // Card 3: Cấu Hình Phòng & Chất Lượng Video
-    private var treoConfigCard: some View {
-        studioCard {
+private struct VoiceTreoConfigCard: View {
+    @EnvironmentObject var app: AppState
+    @EnvironmentObject var voiceRoom: VoiceRoomManager
+
+    var body: some View {
+        let activeCount = VoiceStudioUI.activeTokens(in: app).count
+        let singleList = VoiceStudioUI.singleTokenList(in: app)
+
+        VoiceStudioUI.card {
             HStack(spacing: 10) {
-                iconSquircle(systemName: "slider.horizontal.3", colors: [Color.indigo, Color.purple])
+                VoiceStudioUI.iconSquircle(systemName: "slider.horizontal.3", colors: [Color.indigo, Color.purple])
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Cấu Hình Phòng & Chất Lượng")
                         .font(.system(size: 16, weight: .bold, design: .rounded))
@@ -10283,8 +10592,8 @@ struct VoiceRoomTabView: View {
             }
 
             HStack(spacing: 8) {
-                tactileOptionPill(
-                    title: "Treo Cả Dàn (\(activeTokens.count))",
+                VoiceStudioUI.tactileOptionPill(
+                    title: "Treo Cả Dàn (\(activeCount))",
                     icon: "person.3.fill",
                     isSelected: voiceRoom.multiTokenMode,
                     accent: .indigo
@@ -10292,7 +10601,7 @@ struct VoiceRoomTabView: View {
                     withAnimation(.easeInOut(duration: 0.2)) { voiceRoom.multiTokenMode = true }
                 }
 
-                tactileOptionPill(
+                VoiceStudioUI.tactileOptionPill(
                     title: "1 Token Chính",
                     icon: "person.fill",
                     isSelected: !voiceRoom.multiTokenMode,
@@ -10302,7 +10611,7 @@ struct VoiceRoomTabView: View {
                 }
             }
 
-            if !voiceRoom.multiTokenMode, let mainTok = singleTokenList.first {
+            if !voiceRoom.multiTokenMode, let mainTok = singleList.first {
                 HStack(spacing: 6) {
                     Image(systemName: "person.crop.circle.fill")
                         .foregroundColor(.indigo)
@@ -10319,7 +10628,7 @@ struct VoiceRoomTabView: View {
             }
 
             HStack(spacing: 10) {
-                tactileFeatureTile(
+                VoiceStudioUI.tactileFeatureTile(
                     title: "Tắt Mic",
                     subtitle: voiceRoom.selfMute ? "Đang tắt tiếng" : "Mic đang mở",
                     icon: voiceRoom.selfMute ? "mic.slash.fill" : "mic.fill",
@@ -10329,7 +10638,7 @@ struct VoiceRoomTabView: View {
                     voiceRoom.updateToggles(mute: !voiceRoom.selfMute, deaf: voiceRoom.selfDeaf, video: voiceRoom.selfVideo)
                 }
 
-                tactileFeatureTile(
+                VoiceStudioUI.tactileFeatureTile(
                     title: "Điếc Tai",
                     subtitle: voiceRoom.selfDeaf ? "Đang tắt nghe" : "Đang nghe phòng",
                     icon: voiceRoom.selfDeaf ? "speaker.slash.fill" : "headphones",
@@ -10359,7 +10668,7 @@ struct VoiceRoomTabView: View {
                                 voiceRoom.updateQualityMode(q)
                             }
                         } label: {
-                            Text(shortQualityTitle(q))
+                            Text(VoiceStudioUI.shortQualityTitle(q))
                                 .font(.system(size: 12, weight: .bold, design: .rounded))
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.85)
@@ -10383,21 +10692,25 @@ struct VoiceRoomTabView: View {
             }
         }
     }
+}
 
-    // Card 4: Go Live Stream Studio Deck
-    private var treoGoLiveCard: some View {
+private struct VoiceTreoGoLiveCard: View {
+    @EnvironmentObject var voiceRoom: VoiceRoomManager
+    @Binding var activeSheet: VoiceRoomActiveSheet?
+
+    var body: some View {
         let isLiveActive = voiceRoom.isRunning && voiceRoom.isStreamEnabled
-        return studioCard(
+        VoiceStudioUI.card(
             borderColor: isLiveActive ? Color.red.opacity(0.45) : (voiceRoom.isStreamEnabled ? Color.red.opacity(0.22) : Color.primary.opacity(0.07)),
             borderWidth: isLiveActive ? 1.5 : 1
         ) {
             HStack(spacing: 11) {
-                iconSquircle(systemName: "play.tv.fill", colors: [Color(red: 0.95, green: 0.20, blue: 0.30), Color.orange], size: 38)
+                VoiceStudioUI.iconSquircle(systemName: "play.tv.fill", colors: [Color(red: 0.95, green: 0.20, blue: 0.30), Color.orange], size: 38)
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Text("Go Live Stream")
                             .font(.system(size: 16, weight: .bold, design: .rounded))
-                        microBadge(isLiveActive ? "● ĐANG LIVE" : "LOOP ∞", bg: isLiveActive ? .red : Color.red.opacity(0.14), fg: isLiveActive ? .white : .red)
+                        VoiceStudioUI.microBadge(isLiveActive ? "● ĐANG LIVE" : "LOOP ∞", bg: isLiveActive ? .red : Color.red.opacity(0.14), fg: isLiveActive ? .white : .red)
                     }
                     Text("Video / Ảnh từ App Ảnh (0% GPU nền) hoặc .mp3")
                         .font(.caption2)
@@ -10443,7 +10756,7 @@ struct VoiceRoomTabView: View {
                         }
                     }
 
-                    cacheReadinessView(status: voiceRoom.streamCacheStatus, accent: .red)
+                    VoiceStudioUI.cacheReadinessView(status: voiceRoom.streamCacheStatus, accent: .red)
                 }
                 .padding(10)
                 .background(Color(UIColor.tertiarySystemGroupedBackground))
@@ -10512,21 +10825,25 @@ struct VoiceRoomTabView: View {
             }
         }
     }
+}
 
-    // Card 5: Fake Cam Studio Deck
-    private var treoFakeCamCard: some View {
+private struct VoiceTreoFakeCamCard: View {
+    @EnvironmentObject var voiceRoom: VoiceRoomManager
+    @Binding var activeSheet: VoiceRoomActiveSheet?
+
+    var body: some View {
         let isCamActive = voiceRoom.isRunning && voiceRoom.isCamEnabled
-        return studioCard(
+        VoiceStudioUI.card(
             borderColor: isCamActive ? Color.purple.opacity(0.45) : (voiceRoom.isCamEnabled ? Color.purple.opacity(0.22) : Color.primary.opacity(0.07)),
             borderWidth: isCamActive ? 1.5 : 1
         ) {
             HStack(spacing: 11) {
-                iconSquircle(systemName: "video.fill", colors: [Color.purple, Color.pink], size: 38)
+                VoiceStudioUI.iconSquircle(systemName: "video.fill", colors: [Color.purple, Color.pink], size: 38)
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Text("Fake Cam")
                             .font(.system(size: 16, weight: .bold, design: .rounded))
-                        microBadge(isCamActive ? "● CAM ON" : "SONG SONG", bg: isCamActive ? .purple : Color.purple.opacity(0.14), fg: isCamActive ? .white : .purple)
+                        VoiceStudioUI.microBadge(isCamActive ? "● CAM ON" : "SONG SONG", bg: isCamActive ? .purple : Color.purple.opacity(0.14), fg: isCamActive ? .white : .purple)
                     }
                     Text("Camera ảo phát hình song song với Go Live")
                         .font(.caption2)
@@ -10572,7 +10889,7 @@ struct VoiceRoomTabView: View {
                         }
                     }
 
-                    cacheReadinessView(status: voiceRoom.camCacheStatus, accent: .purple)
+                    VoiceStudioUI.cacheReadinessView(status: voiceRoom.camCacheStatus, accent: .purple)
                 }
                 .padding(10)
                 .background(Color(UIColor.tertiarySystemGroupedBackground))
@@ -10641,371 +10958,148 @@ struct VoiceRoomTabView: View {
             }
         }
     }
+}
 
-    // Card 6: Primary Action CTA Button (Treo Room)
-    private var treoActionButton: some View {
-        Group {
-            if voiceRoom.isRunning {
-                Button {
-                    voiceRoom.stopTreo()
-                } label: {
-                    HStack(spacing: 10) {
-                        Image(systemName: "stop.circle.fill")
-                            .font(.system(size: 20, weight: .bold))
-                        Text("RỜI PHÒNG / DỪNG TREO")
-                            .font(.system(size: 15, weight: .heavy, design: .rounded))
-                    }
-                    .foregroundColor(.white)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 16)
-                    .background(LinearGradient(colors: [Color(red: 0.90, green: 0.16, blue: 0.22), Color(red: 0.72, green: 0.10, blue: 0.16)], startPoint: .leading, endPoint: .trailing))
-                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    .shadow(color: Color.red.opacity(0.35), radius: 10, y: 5)
+private struct VoiceTreoActionCard: View {
+    @EnvironmentObject var app: AppState
+    @EnvironmentObject var voiceRoom: VoiceRoomManager
+
+    var body: some View {
+        let activeList = VoiceStudioUI.activeTokens(in: app)
+        let singleList = VoiceStudioUI.singleTokenList(in: app)
+
+        if voiceRoom.isRunning {
+            Button {
+                voiceRoom.stopTreo()
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "stop.circle.fill")
+                        .font(.system(size: 20, weight: .bold))
+                    Text("RỜI PHÒNG / DỪNG TREO")
+                        .font(.system(size: 15, weight: .heavy, design: .rounded))
                 }
-            } else {
-                let canStart = (!voiceRoom.targetChannelId.isEmpty || voiceRoom.selectedChannel != nil) && !activeTokens.isEmpty
-                Button {
-                    let channelId = !voiceRoom.targetChannelId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        ? voiceRoom.targetChannelId.trimmingCharacters(in: .whitespacesAndNewlines)
-                        : (voiceRoom.selectedChannel?.id ?? "")
-                    guard !channelId.isEmpty else { return }
-
-                    let tokensToUse = voiceRoom.multiTokenMode ? activeTokens : singleTokenList
-                    guard !tokensToUse.isEmpty else { return }
-
-                    Task {
-                        guard await LicenseManager.shared.authorizeFeature(.voice) else { return }
-                        var gid = voiceRoom.selectedGuild?.id
-                        if gid == nil, let tok = tokensToUse.first?.token {
-                            gid = await fetchGuildIdForChannel(token: tok, channelId: channelId, scope: .voice)
-                        }
-                        guard let finalGid = gid else { return }
-                        let cName = voiceRoom.selectedChannel?.displayName ?? channelId
-                        voiceRoom.startTreo(guildId: finalGid, channelId: channelId, channelName: cName, tokens: tokensToUse)
-                    }
-                } label: {
-                    HStack(spacing: 10) {
-                        Image(systemName: "play.fill")
-                            .font(.system(size: 17, weight: .bold))
-                        Text("BẮT ĐẦU TREO ROOM 24/7")
-                            .font(.system(size: 15, weight: .heavy, design: .rounded))
-                    }
-                    .foregroundColor(.white)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 16)
-                    .background(
-                        canStart
-                        ? LinearGradient(colors: [Color(red: 0.36, green: 0.34, blue: 0.96), Color(red: 0.62, green: 0.28, blue: 0.95)], startPoint: .leading, endPoint: .trailing)
-                        : LinearGradient(colors: [Color.gray.opacity(0.6), Color.gray.opacity(0.5)], startPoint: .leading, endPoint: .trailing)
-                    )
-                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    .shadow(color: canStart ? Color.indigo.opacity(0.38) : .clear, radius: 12, y: 6)
-                }
-                .disabled(!canStart)
-            }
-        }
-    }
-
-    // Card 7: Tài Khoản Trong Voice
-    private var treoSessionsCard: some View {
-        Group {
-            if !voiceRoom.sessions.isEmpty {
-                studioCard {
-                    HStack(spacing: 10) {
-                        iconSquircle(systemName: "person.2.fill", colors: [Color.indigo, Color.cyan], size: 30)
-                        Text("Tài Khoản Trong Voice")
-                            .font(.system(size: 15, weight: .bold, design: .rounded))
-                        Spacer()
-                        microBadge("\(voiceRoom.sessions.filter { $0.isJoined }.count)/\(voiceRoom.sessions.count) ONLINE", bg: Color.green.opacity(0.14), fg: .green)
-                    }
-
-                    VStack(spacing: 8) {
-                        ForEach(voiceRoom.sessions) { s in
-                            let dotColor: Color = s.isVoiceUDPReady ? .green : (s.isJoined ? .green.opacity(0.7) : (s.isConnected ? .orange : .red))
-                            HStack(spacing: 10) {
-                                ZStack(alignment: .bottomTrailing) {
-                                    if let url = s.avatarURL {
-                                        AsyncImage(url: url) { img in img.resizable().scaledToFill() }
-                                        placeholder: { Circle().fill(.gray.opacity(0.3)) }
-                                        .frame(width: 36, height: 36)
-                                        .clipShape(Circle())
-                                    } else {
-                                        Circle()
-                                            .fill(Color.indigo.opacity(0.2))
-                                            .frame(width: 36, height: 36)
-                                            .overlay(
-                                                Text(String(s.username.prefix(1)).uppercased())
-                                                    .font(.caption.bold())
-                                                    .foregroundColor(.indigo)
-                                            )
-                                    }
-                                    Circle()
-                                        .fill(dotColor)
-                                        .frame(width: 11, height: 11)
-                                        .overlay(Circle().stroke(Color(UIColor.secondarySystemGroupedBackground), lineWidth: 2))
-                                }
-
-                                VStack(alignment: .leading, spacing: 3) {
-                                    HStack(spacing: 5) {
-                                        Text(s.username)
-                                            .font(.subheadline.bold())
-                                            .lineLimit(1)
-                                        if s.premiumType == 1 || s.premiumType == 2 {
-                                            microBadge("NITRO", bg: Color.pink.opacity(0.18), fg: .pink)
-                                        }
-                                        if s.isGoLiveActive {
-                                            microBadge("LIVE", bg: .red)
-                                        }
-                                        if s.isFakeCamActive {
-                                            microBadge("CAM", bg: .purple)
-                                        }
-                                        if s.isFakeGameActive {
-                                            microBadge("GAME", bg: .green)
-                                        }
-                                    }
-                                    Text(s.lastLog.isEmpty ? (s.isJoined ? "Đang trong phòng" : "Đang kết nối...") : s.lastLog)
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                }
-
-                                Spacer()
-                            }
-                            .padding(10)
-                            .background(Color(UIColor.tertiarySystemGroupedBackground))
-                            .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Card 8: Nhật Ký Treo Room
-    private var treoLogsCard: some View {
-        Group {
-            if !voiceRoom.logs.isEmpty {
-                studioTerminalCard(
-                    title: "Nhật Ký Kết Nối",
-                    accent: .indigo,
-                    logs: voiceRoom.logs,
-                    copied: $copiedRoomLog,
-                    onClear: { voiceRoom.logs.removeAll() }
-                )
-            }
-        }
-    }
-
-    // MARK: - TACTILE STUDIO CONTROLS
-    private func tactileOptionPill(
-        title: String,
-        icon: String,
-        isSelected: Bool,
-        accent: Color,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: 6) {
-                Image(systemName: icon)
-                    .font(.system(size: 12, weight: .bold))
-                Text(title)
-                    .font(.system(size: 12, weight: .bold, design: .rounded))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.82)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 10)
-            .background(isSelected ? accent.opacity(0.16) : Color(UIColor.tertiarySystemGroupedBackground))
-            .foregroundColor(isSelected ? accent : .secondary)
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .stroke(isSelected ? accent.opacity(0.45) : Color.clear, lineWidth: 1.2)
-            )
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func tactileFeatureTile(
-        title: String,
-        subtitle: String,
-        icon: String,
-        isOn: Bool,
-        activeColor: Color,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Image(systemName: icon)
-                        .font(.system(size: 15, weight: .bold))
-                        .foregroundColor(isOn ? .white : activeColor)
-                        .frame(width: 30, height: 30)
-                        .background(isOn ? activeColor : activeColor.opacity(0.14))
-                        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-                    Spacer()
-                    Text(isOn ? "BẬT" : "TẮT")
-                        .font(.system(size: 10, weight: .black, design: .rounded))
-                        .foregroundColor(isOn ? activeColor : .secondary)
-                }
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title)
-                        .font(.system(size: 13, weight: .bold, design: .rounded))
-                        .foregroundColor(.primary)
-                        .lineLimit(1)
-                    Text(subtitle)
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-            }
-            .padding(12)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(isOn ? activeColor.opacity(0.11) : Color(UIColor.tertiarySystemGroupedBackground))
-            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .stroke(isOn ? activeColor.opacity(0.45) : Color.clear, lineWidth: 1.2)
-            )
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func presetChip(label: String, isSelected: Bool, color: Color, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(label)
-                .font(.system(size: 11, weight: .bold, design: .rounded))
+                .foregroundColor(.white)
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 6)
-                .background(isSelected ? color : Color(UIColor.secondarySystemGroupedBackground))
-                .foregroundColor(isSelected ? .white : .primary)
-                .clipShape(Capsule())
-        }
-        .buttonStyle(.plain)
-    }
+                .padding(.vertical, 16)
+                .background(LinearGradient(colors: [Color(red: 0.90, green: 0.16, blue: 0.22), Color(red: 0.72, green: 0.10, blue: 0.16)], startPoint: .leading, endPoint: .trailing))
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .shadow(color: Color.red.opacity(0.35), radius: 10, y: 5)
+            }
+        } else {
+            let canStart = (!voiceRoom.targetChannelId.isEmpty || voiceRoom.selectedChannel != nil) && !activeList.isEmpty
+            Button {
+                let channelId = !voiceRoom.targetChannelId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? voiceRoom.targetChannelId.trimmingCharacters(in: .whitespacesAndNewlines)
+                    : (voiceRoom.selectedChannel?.id ?? "")
+                guard !channelId.isEmpty else { return }
 
-    @ViewBuilder
-    private func cacheReadinessView(status: H264CacheStatus, accent: Color) -> some View {
-        switch status {
-        case .none:
-            EmptyView()
-        case .directPassthrough:
-            HStack(spacing: 5) {
-                Image(systemName: "checkmark.seal.fill")
-                    .font(.system(size: 11))
-                Text("Sẵn sàng chạy nền Full Video (Direct 0% GPU)")
-                    .font(.system(size: 10, weight: .bold))
-                    .lineLimit(1)
-            }
-            .foregroundColor(.green)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(Color.green.opacity(0.12))
-            .clipShape(Capsule())
-        case .ready(let totalSec):
-            HStack(spacing: 5) {
-                Image(systemName: "checkmark.seal.fill")
-                    .font(.system(size: 11))
-                Text("Sẵn sàng chạy nền Full Video (\(formatSeconds(totalSec)) • 0% GPU)")
-                    .font(.system(size: 10, weight: .bold))
-                    .lineLimit(1)
-            }
-            .foregroundColor(.green)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(Color.green.opacity(0.12))
-            .clipShape(Capsule())
-        case .preparing(let pct, let cachedSec):
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 5) {
-                    ProgressView()
-                        .scaleEffect(0.65)
-                        .frame(width: 12, height: 12)
-                    Text("Đang tối ưu chạy nền Full Video: \(Int(pct * 100))% (\(formatSeconds(cachedSec)))")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundColor(accent)
-                        .lineLimit(1)
+                let tokensToUse = voiceRoom.multiTokenMode ? activeList : singleList
+                guard !tokensToUse.isEmpty else { return }
+
+                Task {
+                    guard await LicenseManager.shared.authorizeFeature(.voice) else { return }
+                    var gid = voiceRoom.selectedGuild?.id
+                    if gid == nil, let tok = tokensToUse.first?.token {
+                        gid = await fetchGuildIdForChannel(token: tok, channelId: channelId, scope: .voice)
+                    }
+                    guard let finalGid = gid else { return }
+                    let cName = voiceRoom.selectedChannel?.displayName ?? channelId
+                    voiceRoom.startTreo(guildId: finalGid, channelId: channelId, channelName: cName, tokens: tokensToUse)
                 }
-                ProgressView(value: min(1.0, max(0.0, pct)))
-                    .tint(accent)
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "play.fill")
+                        .font(.system(size: 17, weight: .bold))
+                    Text("BẮT ĐẦU TREO ROOM 24/7")
+                        .font(.system(size: 15, weight: .heavy, design: .rounded))
+                }
+                .foregroundColor(.white)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 16)
+                .background(
+                    canStart
+                    ? LinearGradient(colors: [Color(red: 0.36, green: 0.34, blue: 0.96), Color(red: 0.62, green: 0.28, blue: 0.95)], startPoint: .leading, endPoint: .trailing)
+                    : LinearGradient(colors: [Color.gray.opacity(0.6), Color.gray.opacity(0.5)], startPoint: .leading, endPoint: .trailing)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .shadow(color: canStart ? Color.indigo.opacity(0.38) : .clear, radius: 12, y: 6)
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .background(accent.opacity(0.09))
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-        case .pausedForBackground(let pct, let cachedSec):
-            HStack(spacing: 5) {
-                Image(systemName: "moon.stars.fill")
-                    .font(.system(size: 11))
-                Text("Đã tối ưu \(Int(pct * 100))% (\(formatSeconds(cachedSec))) • Mở app để tối ưu nốt")
-                    .font(.system(size: 10, weight: .bold))
-                    .lineLimit(1)
-            }
-            .foregroundColor(.orange)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(Color.orange.opacity(0.14))
-            .clipShape(Capsule())
-        case .failed(let msg):
-            HStack(spacing: 5) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.system(size: 11))
-                Text(msg)
-                    .font(.system(size: 10, weight: .bold))
-                    .lineLimit(1)
-            }
-            .foregroundColor(.red)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(Color.red.opacity(0.12))
-            .clipShape(Capsule())
+            .disabled(!canStart)
         }
     }
+}
 
-    private func shortQualityTitle(_ q: TreoVideoQualityMode) -> String {
-        switch q {
-        case .autoNitro: return "Tự động Nitro"
-        case .hd720p30: return "720p • 30fps"
-        case .fhd1080p60: return "1080p • 60fps"
+private struct VoiceTreoSessionsCard: View {
+    @EnvironmentObject var voiceRoom: VoiceRoomManager
+
+    var body: some View {
+        VoiceStudioUI.card {
+            HStack(spacing: 10) {
+                VoiceStudioUI.iconSquircle(systemName: "person.2.fill", colors: [Color.indigo, Color.cyan], size: 30)
+                Text("Tài Khoản Trong Voice")
+                    .font(.system(size: 15, weight: .bold, design: .rounded))
+                Spacer()
+                VoiceStudioUI.microBadge("\(voiceRoom.sessions.filter { $0.isJoined }.count)/\(voiceRoom.sessions.count) ONLINE", bg: Color.green.opacity(0.14), fg: .green)
+            }
+
+            VStack(spacing: 8) {
+                ForEach(voiceRoom.sessions) { s in
+                    let dotColor: Color = s.isVoiceUDPReady ? .green : (s.isJoined ? .green.opacity(0.7) : (s.isConnected ? .orange : .red))
+                    HStack(spacing: 10) {
+                        ZStack(alignment: .bottomTrailing) {
+                            if let url = s.avatarURL {
+                                AsyncImage(url: url) { img in img.resizable().scaledToFill() }
+                                placeholder: { Circle().fill(.gray.opacity(0.3)) }
+                                .frame(width: 36, height: 36)
+                                .clipShape(Circle())
+                            } else {
+                                Circle()
+                                    .fill(Color.indigo.opacity(0.2))
+                                    .frame(width: 36, height: 36)
+                                    .overlay(
+                                        Text(String(s.username.prefix(1)).uppercased())
+                                            .font(.caption.bold())
+                                            .foregroundColor(.indigo)
+                                    )
+                            }
+                            Circle()
+                                .fill(dotColor)
+                                .frame(width: 11, height: 11)
+                                .overlay(Circle().stroke(Color(UIColor.secondarySystemGroupedBackground), lineWidth: 2))
+                        }
+
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 5) {
+                                Text(s.username)
+                                    .font(.subheadline.bold())
+                                    .lineLimit(1)
+                                if s.premiumType == 1 || s.premiumType == 2 {
+                                    VoiceStudioUI.microBadge("NITRO", bg: Color.pink.opacity(0.18), fg: .pink)
+                                }
+                                if s.isGoLiveActive {
+                                    VoiceStudioUI.microBadge("LIVE", bg: .red)
+                                }
+                                if s.isFakeCamActive {
+                                    VoiceStudioUI.microBadge("CAM", bg: .purple)
+                                }
+                                if s.isFakeGameActive {
+                                    VoiceStudioUI.microBadge("GAME", bg: .green)
+                                }
+                            }
+                            Text(s.lastLog.isEmpty ? (s.isJoined ? "Đang trong phòng" : "Đang kết nối...") : s.lastLog)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+
+                        Spacer()
+                    }
+                    .padding(10)
+                    .background(Color(UIColor.tertiarySystemGroupedBackground))
+                    .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                }
+            }
         }
-    }
-
-    private func fxSymbol(for fx: SpamAudioFX) -> String {
-        let lower = fx.rawValue.lowercased()
-        if lower.contains("bass") { return "speaker.wave.3.fill" }
-        if lower.contains("night") { return "bolt.fill" }
-        if lower.contains("slow") { return "moon.stars.fill" }
-        if lower.contains("ear") { return "flame.fill" }
-        return "waveform"
-    }
-
-    // MARK: - HELPERS
-    private var activeTokens: [TokenInfo] {
-        if !app.selectedTokenIds.isEmpty {
-            return app.tokens.filter { app.selectedTokenIds.contains($0.id) }
-        }
-        if let at = app.activeToken { return [at] }
-        return app.tokens
-    }
-
-    private var singleTokenList: [TokenInfo] {
-        if let at = app.activeToken { return [at] }
-        if let f = app.tokens.first { return [f] }
-        return []
-    }
-
-    private func formatTime(_ d: Date) -> String {
-        let df = DateFormatter()
-        df.dateFormat = "HH:mm:ss"
-        return df.string(from: d)
-    }
-
-    private func formatSeconds(_ sec: Double) -> String {
-        let s = Int(sec)
-        let m = s / 60
-        let r = s % 60
-        return String(format: "%02d:%02d", m, r)
     }
 }
 

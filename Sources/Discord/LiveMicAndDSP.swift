@@ -1853,16 +1853,18 @@ struct ParallelLiveMicDeckCard: View {
 
             HStack(spacing: 8) {
                 GeometryReader { geo in
+                    let safeW = geo.size.width.isFinite ? max(0, geo.size.width) : 0
+                    let safeLvl = liveMic.inputLevel.isFinite ? min(1.0, max(0.0, CGFloat(liveMic.inputLevel))) : 0
                     ZStack(alignment: .leading) {
                         Capsule().fill(Color(UIColor.tertiarySystemGroupedBackground))
                         Capsule()
                             .fill(LinearGradient(colors: [.green, .orange, .red], startPoint: .leading, endPoint: .trailing))
-                            .frame(width: max(6, geo.size.width * CGFloat(min(1.0, liveMic.inputLevel))))
+                            .frame(width: min(safeW, max(min(6, safeW), safeW * safeLvl)))
                     }
                 }
                 .frame(height: 10)
 
-                Text(micOpen && liveMic.outputDbFS > -58.0
+                Text(micOpen && liveMic.outputDbFS.isFinite && liveMic.outputDbFS > -58.0
                      ? String(format: "%.1f dBFS", liveMic.outputDbFS)
                      : AudioDecibels.formatGainDb(liveMic.micGainDb + liveMic.boostDb))
                     .font(.system(size: 10, weight: .black, design: .monospaced))
@@ -2007,7 +2009,7 @@ struct ParallelLiveMicDeckCard: View {
                         }
 
                         HStack {
-                            Text("Độ rõ lời & sáng giọng: \(Int(liveMic.vocalClarity * 100))%")
+                            Text("Độ rõ lời & sáng giọng: \(Int((liveMic.vocalClarity.isFinite ? liveMic.vocalClarity : 1.0) * 100))%")
                                 .font(.caption2.bold())
                                 .foregroundColor(.cyan)
                             Spacer()
@@ -2031,7 +2033,7 @@ struct ParallelLiveMicDeckCard: View {
     private var voiceToneBassReverbSection: some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack {
-                Text("Kiểu Vang & Độ Vang: \(Int(liveMic.echoAmount * 100))%")
+                Text("Kiểu Vang & Độ Vang: \(Int((liveMic.echoAmount.isFinite ? liveMic.echoAmount : 0) * 100))%")
                     .font(.caption.bold())
                     .foregroundColor(liveMic.reverbStyle == .cavernRoar ? .orange : .indigo)
                 Spacer()
@@ -2089,7 +2091,7 @@ struct ParallelLiveMicDeckCard: View {
 
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Text("Độ Trầm Ấm Giọng (Bass): +\(Int(liveMic.bassAmount))")
+                    Text("Độ Trầm Ấm Giọng (Bass): +\(Int(liveMic.bassAmount.isFinite ? liveMic.bassAmount : 0))")
                         .font(.caption.bold())
                         .foregroundColor(.purple)
                     Spacer()
@@ -2115,7 +2117,8 @@ struct ParallelLiveMicDeckCard: View {
 
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Text("Tông Giọng Trầm / Thanh (Pitch): \(liveMic.pitchSemitones == 0 ? "0 Gốc" : String(format: "%+.1f", liveMic.pitchSemitones))")
+                    let safePitch = liveMic.pitchSemitones.isFinite ? liveMic.pitchSemitones : 0
+                    Text("Tông Giọng Trầm / Thanh (Pitch): \(safePitch == 0 ? "0 Gốc" : String(format: "%+.1f", safePitch))")
                         .font(.caption.bold())
                         .foregroundColor(.pink)
                     Spacer()

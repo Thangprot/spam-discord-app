@@ -18,6 +18,7 @@ struct MainTabView: View {
     @ObservedObject private var license = LicenseManager.shared
     @ObservedObject private var updater = LiveUpdateManager.shared
     @ObservedObject private var uiVault = RemoteUIBundleVault.shared
+    @ObservedObject private var kb = KeyboardVisibilityMonitor.shared
     @State private var selectedTab: Int = 0
     @State private var loadedTabs: Set<Int> = [0]
 
@@ -41,6 +42,10 @@ struct MainTabView: View {
 
     private func selectTabSynchronously(_ target: Int) {
         guard !isTabLocked(target) else { return }
+        if selectedTab != target && kb.isKeyboardVisible {
+            KeyboardVisibilityMonitor.dismiss(haptic: false)
+        }
+        kb.suppressFloatingDismissPill = (target == 5)
         var tx = Transaction()
         tx.disablesAnimations = true
         withTransaction(tx) {
@@ -114,6 +119,7 @@ struct MainTabView: View {
 
                 if loadedTabs.contains(5) {
                     UserSupportTabView()
+                        .ignoresSafeArea(.keyboard, edges: .bottom)
                         .opacity(selectedTab == 5 ? 1 : 0)
                         .allowsHitTesting(selectedTab == 5)
                 }
@@ -126,112 +132,114 @@ struct MainTabView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            VStack(spacing: 0) {
-                if let toastMsg = updater.transientToast {
-                    HStack(spacing: 8) {
-                        Image(systemName: "sparkles")
-                            .font(.system(size: 12, weight: .bold))
-                            .foregroundColor(.white)
-                        Text(toastMsg)
-                            .font(.system(size: 12, weight: .bold, design: .rounded))
-                            .foregroundColor(.white)
-                            .lineLimit(2)
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.horizontal, 13)
-                    .padding(.vertical, 9)
-                    .background(
-                        LinearGradient(colors: [Color(red: 0.38, green: 0.30, blue: 0.96), Color(red: 0.08, green: 0.65, blue: 0.90)], startPoint: .leading, endPoint: .trailing),
-                        in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    )
-                    .shadow(color: Color.black.opacity(0.22), radius: 8, y: 3)
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 6)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
-
-                if let ann = updater.activeAnnouncementBanner, !updater.hasAnyUpdate {
-                    HStack(spacing: 8) {
-                        Image(systemName: "megaphone.fill")
-                            .font(.system(size: 12, weight: .bold))
-                            .foregroundColor(.yellow)
-                        Text(ann)
-                            .font(.system(size: 11.5, weight: .semibold, design: .rounded))
-                            .foregroundColor(.white)
-                            .lineLimit(2)
-                        Spacer(minLength: 4)
-                        Button {
-                            withAnimation(.easeOut(duration: 0.2)) {
-                                updater.dismissAnnouncement(ann)
-                            }
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 15))
-                                .foregroundColor(.white.opacity(0.75))
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(Color(red: 0.12, green: 0.15, blue: 0.26).opacity(0.95), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).stroke(Color.indigo.opacity(0.4), lineWidth: 1))
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 6)
-                }
-
-                if updater.hasAnyUpdate && selectedTab != 6 {
-                    HStack(spacing: 9) {
-                        Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
-                            .font(.system(size: 18, weight: .bold))
-                            .foregroundColor(.white)
-
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text("Bản cập nhật mới \(updater.targetVersionDisplay)")
-                                .font(.system(size: 12.5, weight: .heavy, design: .rounded))
+            if !(selectedTab == 5 && kb.isKeyboardVisible) {
+                VStack(spacing: 0) {
+                    if let toastMsg = updater.transientToast {
+                        HStack(spacing: 8) {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 12, weight: .bold))
                                 .foregroundColor(.white)
-                            Text("Bấm Cập nhật để nâng cấp & sửa lỗi ngay (không xóa app)")
-                                .font(.system(size: 10.5, weight: .medium))
-                                .foregroundColor(.white.opacity(0.88))
-                                .lineLimit(1)
+                            Text(toastMsg)
+                                .font(.system(size: 12, weight: .bold, design: .rounded))
+                                .foregroundColor(.white)
+                                .lineLimit(2)
+                            Spacer(minLength: 0)
                         }
-                        Spacer(minLength: 4)
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 9)
+                        .background(
+                            LinearGradient(colors: [Color(red: 0.38, green: 0.30, blue: 0.96), Color(red: 0.08, green: 0.65, blue: 0.90)], startPoint: .leading, endPoint: .trailing),
+                            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        )
+                        .shadow(color: Color.black.opacity(0.22), radius: 8, y: 3)
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 6)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
 
-                        Button {
+                    if let ann = updater.activeAnnouncementBanner, !updater.hasAnyUpdate {
+                        HStack(spacing: 8) {
+                            Image(systemName: "megaphone.fill")
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundColor(.yellow)
+                            Text(ann)
+                                .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                                .foregroundColor(.white)
+                                .lineLimit(2)
+                            Spacer(minLength: 4)
+                            Button {
+                                withAnimation(.easeOut(duration: 0.2)) {
+                                    updater.dismissAnnouncement(ann)
+                                }
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 15))
+                                    .foregroundColor(.white.opacity(0.75))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(Color(red: 0.12, green: 0.15, blue: 0.26).opacity(0.95), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).stroke(Color.indigo.opacity(0.4), lineWidth: 1))
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 6)
+                    }
+
+                    if updater.hasAnyUpdate && selectedTab != 6 {
+                        HStack(spacing: 9) {
+                            Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                                .font(.system(size: 18, weight: .bold))
+                                .foregroundColor(.white)
+
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("Bản cập nhật mới \(updater.targetVersionDisplay)")
+                                    .font(.system(size: 12.5, weight: .heavy, design: .rounded))
+                                    .foregroundColor(.white)
+                                Text("Bấm Cập nhật để nâng cấp & sửa lỗi ngay (không xóa app)")
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundColor(.white.opacity(0.88))
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 4)
+
+                            Button {
+                                updater.showUpdateSheet = true
+                            } label: {
+                                Text("Cập nhật")
+                                    .font(.system(size: 11.5, weight: .black, design: .rounded))
+                                    .foregroundColor(Color(red: 0.16, green: 0.12, blue: 0.38))
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 6)
+                                    .background(Color.white, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .background(
+                            LinearGradient(colors: [Color(red: 0.94, green: 0.44, blue: 0.12), Color(red: 0.56, green: 0.26, blue: 0.96)], startPoint: .leading, endPoint: .trailing),
+                            in: RoundedRectangle(cornerRadius: 15, style: .continuous)
+                        )
+                        .shadow(color: Color.orange.opacity(0.32), radius: 10, y: 3)
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 6)
+                        .onTapGesture {
                             updater.showUpdateSheet = true
-                        } label: {
-                            Text("Cập nhật")
-                                .font(.system(size: 11.5, weight: .black, design: .rounded))
-                                .foregroundColor(Color(red: 0.16, green: 0.12, blue: 0.38))
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 6)
-                                .background(Color.white, in: Capsule())
                         }
-                        .buttonStyle(.plain)
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
-                    .background(
-                        LinearGradient(colors: [Color(red: 0.94, green: 0.44, blue: 0.12), Color(red: 0.56, green: 0.26, blue: 0.96)], startPoint: .leading, endPoint: .trailing),
-                        in: RoundedRectangle(cornerRadius: 15, style: .continuous)
-                    )
-                    .shadow(color: Color.orange.opacity(0.32), radius: 10, y: 3)
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 6)
-                    .onTapGesture {
-                        updater.showUpdateSheet = true
+
+                    LiveNowPlayingBar(nowPlaying: nowPlaying) { targetTab in
+                        selectTabSynchronously(targetTab)
+                    }
+                    .animation(.spring(response: 0.35, dampingFraction: 0.82), value: nowPlaying.currentSession?.feature)
+
+                    ModernBottomTabBar(selectedTab: $selectedTab) { targetTab in
+                        selectTabSynchronously(targetTab)
                     }
                 }
-
-                LiveNowPlayingBar(nowPlaying: nowPlaying) { targetTab in
-                    selectTabSynchronously(targetTab)
-                }
-                .animation(.spring(response: 0.35, dampingFraction: 0.82), value: nowPlaying.currentSession?.feature)
-
-                ModernBottomTabBar(selectedTab: $selectedTab) { targetTab in
-                    selectTabSynchronously(targetTab)
-                }
+                .ignoresSafeArea(.keyboard, edges: .bottom)
             }
-            .ignoresSafeArea(.keyboard, edges: .bottom)
         }
         .sheet(isPresented: $updater.showUpdateSheet) {
             LiveUpdateSheetView()
@@ -241,6 +249,13 @@ struct MainTabView: View {
             if isTabLocked(selectedTab) {
                 selectTabSynchronously(firstUnlockedTab())
             }
+            kb.suppressFloatingDismissPill = (selectedTab == 5)
+        }
+        .onDisappear {
+            kb.suppressFloatingDismissPill = false
+        }
+        .onChange(of: selectedTab) { newTab in
+            kb.suppressFloatingDismissPill = (newTab == 5)
         }
         .onChange(of: license.allowedFeatures) { _ in
             if isTabLocked(selectedTab) {
