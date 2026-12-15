@@ -365,11 +365,13 @@ private fun OverlayHomeTab(licState: LicenseUiState, st: StudioUiState) {
                     fontWeight = FontWeight.Bold,
                     fontSize = 14.sp
                 )
+                val primaryAcc = st.primaryAccount
+                val detectedRoom = st.detectedRoom
                 Text(
                     text = when {
-                        st.primaryAccount == null -> "⚠️ Chưa có tài khoản Discord — sang tab Tài Khoản để đăng nhập hoặc dán Token."
-                        st.detectedRoom != null -> "🎯 Đã tự phát hiện phòng Voice: ${st.detectedRoom.channelName.ifEmpty { st.detectedRoom.channelId }}"
-                        else -> "👤 Acc đang gắn: ${st.primaryAccount.username} • Vào bất kỳ phòng Voice nào trên Discord gốc, Menu Nổi sẽ tự nhận phòng!"
+                        primaryAcc == null -> "⚠️ Chưa có tài khoản Discord — sang tab Tài Khoản để đăng nhập hoặc dán Token."
+                        detectedRoom != null -> "🎯 Đã tự phát hiện phòng Voice: ${detectedRoom.channelName.ifEmpty { detectedRoom.channelId }}"
+                        else -> "👤 Acc đang gắn: ${primaryAcc.username} • Vào bất kỳ phòng Voice nào trên Discord gốc, Menu Nổi sẽ tự nhận phòng!"
                     },
                     color = Color(0xFFCBD5E1),
                     fontSize = 12.sp
