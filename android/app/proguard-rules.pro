@@ -1,0 +1,9 @@
+-keep class com.quocthang.discord.nativebridge.DaveNative { *; }
+-keep class com.quocthang.discord.security.** { *; }
+-keep class com.quocthang.discord.discord.** { *; }
+-keep class com.quocthang.discord.support.** { *; }
+-keepattributes Signature
+-keepattributes *Annotation*
+-dontwarn okhttp3.**
+-dontwarn okio.**
+-dontwarn javax.annotation.**

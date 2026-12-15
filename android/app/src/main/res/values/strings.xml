@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">QT Studio</string>
+    <string name="watcher_service_label">QT Studio — Tự Hiện Menu Trên Discord</string>
+    <string name="watcher_service_desc">Tùy chọn phát hiện khi bạn mở ứng dụng Discord gốc từ CH Play để tự động hiển thị bong bóng Menu Nổi (không đọc tin nhắn hay mật khẩu).</string>
+</resources>

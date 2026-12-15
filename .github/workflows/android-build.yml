@@ -1,0 +1,99 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [ "main" ]
+    paths:
+      - "android/**"
+      - "DaveFFI/**"
+      - ".github/workflows/android-build.yml"
+  workflow_dispatch:
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Install Android NDK & CMake
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y cmake ninja-build pkg-config clang
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018" "platforms;android-35" "build-tools;35.0.0"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Set up Rust for Android (DAVE E2EE + Opus + WebRTC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            DaveFFI -> target
+            android/dave_jni -> target
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Build libdave_jni.so (arm64-v8a & armeabi-v7a)
+        run: |
+          cd android/dave_jni
+          cargo ndk -p 26 -t arm64-v8a -t armeabi-v7a -o ../app/src/main/jniLibs build --release
+          ls -lh ../app/src/main/jniLibs/arm64-v8a/libdave_jni.so ../app/src/main/jniLibs/armeabi-v7a/libdave_jni.so
+
+      - name: Prepare Release Signing Keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          KS_FILE="${RUNNER_TEMP}/qtstudio-release.jks"
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KS_FILE"
+            echo "ANDROID_KEYSTORE_PATH=${KS_FILE}" >> "$GITHUB_ENV"
+            echo "ANDROID_KEYSTORE_PASSWORD=${ANDROID_KEYSTORE_PASSWORD}" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_ALIAS=${ANDROID_KEY_ALIAS}" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_PASSWORD=${ANDROID_KEY_PASSWORD}" >> "$GITHUB_ENV"
+          else
+            keytool -genkeypair -v -keystore "$KS_FILE" -storetype PKCS12 \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -alias "qtstudio" -storepass "qtstudio2026" -keypass "qtstudio2026" \
+              -dname "CN=Quoc Thang Studio, OU=Mobile, O=QT Studio, L=VN, ST=VN, C=VN"
+            echo "ANDROID_KEYSTORE_PATH=${KS_FILE}" >> "$GITHUB_ENV"
+            echo "ANDROID_KEYSTORE_PASSWORD=qtstudio2026" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_ALIAS=qtstudio" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_PASSWORD=qtstudio2026" >> "$GITHUB_ENV"
+          fi
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Build Signed Release APK
+        working-directory: android
+        run: |
+          BUILD_CODE=$((210 + GITHUB_RUN_NUMBER))
+          VER_NAME="2.1.${GITHUB_RUN_NUMBER}"
+          gradle assembleRelease \
+            -PAPP_VERSION_CODE="${BUILD_CODE}" \
+            -PAPP_VERSION_NAME="${VER_NAME}" \
+            --no-daemon
+          cp app/build/outputs/apk/release/app-release.apk ../DiscordTool-Android.apk
+          ls -lh ../DiscordTool-Android.apk
+
+      - name: Upload DiscordTool-Android.apk
+        uses: actions/upload-artifact@v4
+        with:
+          name: DiscordTool-Android-APK
+          path: DiscordTool-Android.apk

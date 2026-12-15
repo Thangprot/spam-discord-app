@@ -8,3 +8,11 @@ bot_sell_key/bot_sell_config.json
 bot_sell_key/bot_sell_data.json
 bot_sell_key/__pycache__/
 __pycache__/
+android/dave_jni/target/
+android/.gradle/
+android/build/
+android/app/build/
+android/app/src/main/jniLibs/
+android/local.properties
+*.apk
+*.jks
