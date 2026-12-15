@@ -25,9 +25,16 @@ jobs:
       - name: Install Android NDK & CMake
         run: |
           sudo apt-get update -y
-          sudo apt-get install -y cmake ninja-build pkg-config clang
-          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018" "platforms;android-35" "build-tools;35.0.0"
-          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          sudo apt-get install -y cmake ninja-build pkg-config clang libclang-dev
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0"
+          if [ -n "$ANDROID_NDK_ROOT" ] && [ -d "$ANDROID_NDK_ROOT" ]; then
+            echo "Using preinstalled NDK: ${ANDROID_NDK_ROOT}"
+            echo "ANDROID_NDK_HOME=${ANDROID_NDK_ROOT}" >> "$GITHUB_ENV"
+          else
+            yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;27.3.13750724"
+            echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/27.3.13750724" >> "$GITHUB_ENV"
+            echo "ANDROID_NDK_ROOT=${ANDROID_HOME}/ndk/27.3.13750724" >> "$GITHUB_ENV"
+          fi
 
       - name: Set up Rust for Android (DAVE E2EE + Opus + WebRTC)
         uses: dtolnay/rust-toolchain@stable
@@ -47,7 +54,7 @@ jobs:
       - name: Build libdave_jni.so (arm64-v8a & armeabi-v7a)
         run: |
           cd android/dave_jni
-          cargo ndk -p 26 -t arm64-v8a -t armeabi-v7a -o ../app/src/main/jniLibs build --release
+          cargo ndk --platform 26 -t arm64-v8a -t armeabi-v7a -o ../app/src/main/jniLibs build --release
           ls -lh ../app/src/main/jniLibs/arm64-v8a/libdave_jni.so ../app/src/main/jniLibs/armeabi-v7a/libdave_jni.so
 
       - name: Prepare Release Signing Keystore
