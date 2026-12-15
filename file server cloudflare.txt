@@ -354,6 +354,22 @@ function formatDurationCapVi(ms, preferredUnit = "") {
   return remMin > 0 ? `${h} giờ ${remMin} phút` : `${h} giờ`;
 }
 
+function formatDurationTotalVi(ms) {
+  const safeMs = Math.max(0, Number(ms || 0));
+  if (safeMs <= 0) return "0 giờ";
+  const totalMin = Math.round(safeMs / 60000);
+  if (totalMin <= 0) return "<1 phút";
+  const d = Math.floor(totalMin / 1440);
+  const h = Math.floor((totalMin % 1440) / 60);
+  const m = totalMin % 60;
+  const parts = [];
+  if (d > 0) parts.push(`${d} ngày`);
+  if (h > 0) parts.push(`${h} giờ`);
+  if (m > 0 && d === 0) parts.push(`${m} phút`);
+  else if (m > 0 && d > 0 && h === 0) parts.push(`${m} phút`);
+  return parts.join(" ") || "<1 phút";
+}
+
 const VALID_FEATURES = new Set(["tokens", "spam", "voice", "music", "live_mic", "fake_game", "bot_nuke", "user_nuke", "support"]);
 
 function applyLivePatchToFunctionalConfig(baseCfg, otaCfg) {
@@ -1017,7 +1033,7 @@ function setMemLicCache(key, data) {
 
 function buildLicenseMetadata(data) {
   const mids = Array.isArray(data.machine_ids) ? data.machine_ids : (data.machine_id ? [data.machine_id] : []);
-  return {
+  const meta = {
     v: 1,
     email: String(data.email || "").slice(0, 120),
     created_at: data.created_at || 0,
@@ -1030,6 +1046,14 @@ function buildLicenseMetadata(data) {
     first_mid: mids[0] ? String(mids[0]).slice(0, 16) : null,
     disabled: !!data.disabled,
   };
+  if (data.created_by_support_key) {
+    meta.created_by_support_key = String(data.created_by_support_key).trim().toUpperCase().slice(0, 64);
+    meta.created_by_support = String(data.created_by_support || "").trim().slice(0, 50);
+    if (typeof data.support_granted_duration_ms === "number" && data.support_granted_duration_ms > 0) {
+      meta.support_granted_duration_ms = data.support_granted_duration_ms;
+    }
+  }
+  return meta;
 }
 
 const getLicense = async (env, key) => {
@@ -2055,6 +2079,30 @@ function renderAdminDashboardPage(csrfToken) {
       width: 100%; max-width: 280px; border-radius: 16px; margin: 12px auto; display: block;
       background: #fff; box-shadow: 0 8px 25px rgba(0,0,0,0.35);
     }
+    .sup-stats-strip {
+      display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;
+      margin: 8px 0 10px; padding: 10px 12px; border-radius: 12px; cursor: pointer;
+      background: linear-gradient(135deg, rgba(56,189,248,0.12), rgba(168,85,247,0.12));
+      border: 1px solid rgba(56,189,248,0.32); transition: all 0.18s ease;
+    }
+    .sup-stats-strip:hover {
+      background: linear-gradient(135deg, rgba(56,189,248,0.22), rgba(168,85,247,0.20));
+      border-color: rgba(56,189,248,0.65); transform: translateY(-1px);
+    }
+    .sup-created-modal-box {
+      width: 100%; max-width: 780px; max-height: 88vh; display: flex; flex-direction: column;
+      background: #0f172a; border: 1px solid rgba(56,189,248,0.45); border-radius: 22px;
+      padding: 18px; text-align: left; box-shadow: 0 24px 60px rgba(0,0,0,0.72); overflow: hidden;
+    }
+    .sup-created-scroll {
+      overflow-y: auto; flex: 1; padding-right: 4px; margin-top: 8px;
+    }
+    .sup-ck-grid {
+      display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin: 10px 0;
+    }
+    @media (max-width: 640px) {
+      .sup-ck-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
   </style>
 </head>
 <body>
@@ -2566,6 +2614,20 @@ function renderAdminDashboardPage(csrfToken) {
         <h2>👨‍💻 Danh Sách Key Đội Support (<span id="supKeyCount">0</span>)</h2>
         <button class="btn-sm btn-blue" onclick="loadSupportAdminData()">🔄 Tải Lại</button>
       </div>
+      <div class="grid-3" style="margin-bottom:12px;">
+        <div class="stat">
+          <div class="k">Tổng Key Support</div>
+          <div class="v" id="supOverviewCount" style="color:#38bdf8;">0</div>
+        </div>
+        <div class="stat">
+          <div class="k">Tổng Key Khách Đã Tạo</div>
+          <div class="v" id="supOverviewCreatedKeys" style="color:#fbbf24;">0</div>
+        </div>
+        <div class="stat">
+          <div class="k">Tổng Thời Gian Đã Cấp</div>
+          <div class="v" id="supOverviewCreatedDur" style="color:#a78bfa;font-size:17px;">0 giờ</div>
+        </div>
+      </div>
       <div id="supKeysContainer"><p style="color:var(--muted);text-align:center;padding:18px;">Đang tải danh sách Key Support...</p></div>
     </div>
 
@@ -2780,6 +2842,57 @@ function renderAdminDashboardPage(csrfToken) {
   </div>
 </div>
 
+<div id="supCreatedKeysModal" class="qr-modal-backdrop" style="z-index:95;" onclick="if(event.target===this)closeSupCreatedKeysModal()">
+  <div class="sup-created-modal-box">
+    <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:4px;">
+      <div>
+        <div id="supCkTitle" style="font-size:16px;font-weight:800;color:#e2e8f0;">📋 Danh Sách Key Support Đã Tạo</div>
+        <div id="supCkSubKey" class="mono" style="font-size:12px;color:#38bdf8;margin-top:2px;"></div>
+      </div>
+      <div style="display:flex;gap:6px;">
+        <button class="btn-sm btn-blue" onclick="refreshSupCreatedKeysModal()">🔄 Làm Mới</button>
+        <button class="btn-sm btn-slate" onclick="closeSupCreatedKeysModal()">✕ Đóng</button>
+      </div>
+    </div>
+    <div class="sup-ck-grid">
+      <div class="stat" style="padding:10px;">
+        <div class="k">Số Key Đã Tạo</div>
+        <div class="v" id="supCkTotalKeys" style="font-size:18px;color:#fbbf24;">0</div>
+        <div id="supCkTotalKeysSub" style="font-size:10.5px;color:var(--muted);margin-top:2px;"></div>
+      </div>
+      <div class="stat" style="padding:10px;">
+        <div class="k">Tổng Thời Gian Đã Tạo</div>
+        <div class="v" id="supCkTotalDur" style="font-size:16px;color:#a78bfa;">0 giờ</div>
+        <div id="supCkTotalDurSub" style="font-size:10.5px;color:var(--muted);margin-top:2px;"></div>
+      </div>
+      <div class="stat" style="padding:10px;">
+        <div class="k">Hoạt Động / Chờ KH</div>
+        <div class="v" id="supCkActiveWait" style="font-size:18px;color:#34d399;">0 / 0</div>
+        <div style="font-size:10.5px;color:var(--muted);margin-top:2px;">Đang dùng • Chưa nhập</div>
+      </div>
+      <div class="stat" style="padding:10px;">
+        <div class="k">Hết Hạn / Đã Khóa</div>
+        <div class="v" id="supCkExpDis" style="font-size:18px;color:#f87171;">0 / 0</div>
+        <div style="font-size:10.5px;color:var(--muted);margin-top:2px;">Hết hạn • Bị khóa</div>
+      </div>
+    </div>
+    <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:4px;">
+      <input type="text" id="supCkSearch" placeholder="🔍 Tìm mã Key hoặc ghi chú khách..." oninput="renderSupCreatedKeysModalList()" style="flex:1;min-width:180px;margin:0;padding:8px 10px;font-size:12.5px;">
+      <select id="supCkFilter" onchange="renderSupCreatedKeysModalList()" style="width:auto;padding:8px 10px;border-radius:10px;border:1px solid var(--border);background:rgba(2,6,23,0.65);color:#e2e8f0;font-size:12.5px;">
+        <option value="all">Tất cả trạng thái</option>
+        <option value="active">🟢 Đang hoạt động</option>
+        <option value="waiting">⏳ Chờ kích hoạt</option>
+        <option value="expired">🟠 Đã hết hạn</option>
+        <option value="disabled">🔴 Đã khóa</option>
+      </select>
+      <button class="btn-sm btn-slate" onclick="copyFilteredSupCreatedKeys()">📋 Copy DS Key</button>
+    </div>
+    <div id="supCkList" class="sup-created-scroll">
+      <p style="color:var(--muted);text-align:center;padding:24px;">Đang tải danh sách Key...</p>
+    </div>
+  </div>
+</div>
+
 <div id="qrModal" class="qr-modal-backdrop" onclick="if(event.target===this)closeQrModal()">
   <div class="qr-modal-box">
     <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
@@ -2869,6 +2982,8 @@ function renderAdminDashboardPage(csrfToken) {
   let allSupportKeys = [];
   let allTokenLogs = [];
   let currentSupPermKey = '';
+  let currentSupCreatedKey = '';
+  let currentSupCreatedData = null;
   let currentQrKey = '';
   let currentQrDataUrl = '';
 
@@ -3877,6 +3992,15 @@ function renderAdminDashboardPage(csrfToken) {
       renderAiKeyPoolStatus(d.ai_key_status || []);
       document.getElementById('supKeyCount').textContent = keys.length;
       document.getElementById('supTicketCount').textContent = tickets.length;
+      const ov = d.overall_created_stats || {};
+      const ovKeys = Number(ov.total_keys || 0);
+      const ovDurLabel = ov.total_duration_label || fmtDur(ov.total_duration_ms || 0);
+      const ovCountEl = document.getElementById('supOverviewCount');
+      const ovKeysEl = document.getElementById('supOverviewCreatedKeys');
+      const ovDurEl = document.getElementById('supOverviewCreatedDur');
+      if (ovCountEl) ovCountEl.textContent = keys.length;
+      if (ovKeysEl) ovKeysEl.textContent = ovKeys;
+      if (ovDurEl) ovDurEl.textContent = ovDurLabel;
 
       const kBox = document.getElementById('supKeysContainer');
       const now = Date.now();
@@ -3894,9 +4018,16 @@ function renderAdminDashboardPage(csrfToken) {
           const subLabel = 'KEY SUPPORT • ' + (it.agent_name || 'Support');
           const p = it.permissions || { can_unlock_features: true, can_create_keys: false, can_manage_keys: false };
           const q = it.quota || {};
+          const cs = it.created_stats || {};
           const maxK = Number(q.max_created_keys || (it.key_limits && it.key_limits.max_created_keys) || 0);
-          const usedK = Number(q.created_keys_used || it.created_keys_total || 0);
-          const quotaTxt = maxK > 0 ? (usedK + '/' + maxK + ' Key') : (usedK + '/∞ Key');
+          const usedK = Number(cs.cumulative_count !== undefined ? cs.cumulative_count : (q.created_keys_used || it.created_keys_total || 0));
+          const existK = Number(cs.existing_count !== undefined ? cs.existing_count : usedK);
+          const delK = Math.max(0, usedK - existK);
+          const quotaTxt = maxK > 0 ? (usedK + '/' + maxK + ' Key') : (usedK + ' Key');
+          const totalDurLabel = cs.total_duration_label || fmtDur(cs.total_duration_ms || 0);
+          const totalHours = Number(cs.total_hours || 0);
+          const durSub = totalHours > 0 ? (' (' + totalHours + ' giờ)') : '';
+          const existSub = delK > 0 ? (' • Hiện còn ' + existK + ' / đã xóa ' + delK) : (existK > 0 ? (' • ' + (cs.active_count || 0) + ' đang chạy, ' + (cs.waiting_count || 0) + ' chờ KH') : '');
           const capTxt = q.max_key_duration_label || 'Theo hạn Support';
           const strikes = Number(it.violation_strikes || 0);
           const permBadges = [
@@ -3906,16 +4037,26 @@ function renderAdminDashboardPage(csrfToken) {
           ].filter(Boolean).join(' • ') || '💬 Chỉ chat Support';
           return '<div class="key-card">'
             + '<div class="key-head"><span class="key-code">🎧 ' + escHtml(it.agent_name || 'Support') + ' — ' + escHtml(it.key) + '</span>' + badge + '</div>'
+            + '<div class="sup-stats-strip" onclick="openSupCreatedKeysModal(\\'' + it.key + '\\')" title="Bấm để xem danh sách toàn bộ Key do Support này đã tạo">'
+            + '<div style="display:flex;flex-wrap:wrap;gap:14px;align-items:center;">'
+            + '<div><div style="font-size:10.5px;color:#94a3b8;font-weight:700;text-transform:uppercase;">📦 Số Key Đã Tạo</div>'
+            + '<div style="font-size:15px;font-weight:800;color:#fbbf24;">' + escHtml(quotaTxt) + '<span style="font-size:11px;font-weight:600;color:#cbd5e1;">' + escHtml(existSub) + '</span></div></div>'
+            + '<div style="width:1px;height:28px;background:rgba(148,163,184,0.25);"></div>'
+            + '<div><div style="font-size:10.5px;color:#94a3b8;font-weight:700;text-transform:uppercase;">⏱️ Tổng Thời Gian Đã Tạo</div>'
+            + '<div style="font-size:15px;font-weight:800;color:#c084fc;">' + escHtml(totalDurLabel) + '<span style="font-size:11px;font-weight:600;color:#cbd5e1;">' + escHtml(durSub) + '</span></div></div>'
+            + '</div>'
+            + '<span class="badge" style="background:rgba(56,189,248,0.2);color:#7dd3fc;border:1px solid rgba(56,189,248,0.45);font-size:11.5px;padding:6px 10px;">📋 Bấm xem danh sách ➔</span>'
+            + '</div>'
             + '<div class="meta">'
             + '<span>📱 Thiết bị: ' + devs + '/' + (it.max_devices || 2) + '</span>'
-            + '<span>⏱️ Hạn: ' + (it.expires_at ? new Date(it.expires_at).toLocaleString('vi-VN') : fmtDur(it.duration_ms)) + '</span>'
+            + '<span>⏱️ Hạn Support: ' + (it.expires_at ? new Date(it.expires_at).toLocaleString('vi-VN') : fmtDur(it.duration_ms)) + '</span>'
             + '<span style="color:#38bdf8;font-weight:700;">🛡️ Quyền: ' + permBadges + '</span>'
-            + '<span style="color:#fbbf24;font-weight:700;">📦 Đã tạo: ' + escHtml(quotaTxt) + '</span>'
             + '<span style="color:#a78bfa;font-weight:700;">⏳ Trần/Key: ' + escHtml(capTxt) + '</span>'
             + (strikes > 0 ? '<span style="color:#f87171;font-weight:800;">🚨 Vi phạm: ' + strikes + ' lần</span>' : '')
             + (it.last_seen_at ? '<span>🟢 Online cuối: ' + new Date(it.last_seen_at).toLocaleString('vi-VN') + '</span>' : '')
             + '</div>'
             + '<div class="actions">'
+            + '<button class="btn-sm btn-blue" onclick="openSupCreatedKeysModal(\\'' + it.key + '\\')">📋 DS Key Đã Tạo (' + existK + ')</button>'
             + '<button class="btn-sm btn-green" onclick="showKeyQr(\\'' + it.key + '\\', \\'' + escHtml(subLabel) + '\\')">📱 Mã QR</button>'
             + '<button class="btn-sm btn-slate" onclick="copyOne(\\'' + it.key + '\\')">Copy Key</button>'
             + '<button class="btn-sm btn-blue" onclick="openSupPermModal(\\'' + it.key + '\\')">⚙️ Quyền &amp; Giới Hạn</button>'
@@ -4003,11 +4144,151 @@ function renderAdminDashboardPage(csrfToken) {
     document.getElementById('editSupMaxDurUnit').value = unit === 'hours' ? 'hours' : 'days';
     document.getElementById('editSupResetCount').checked = false;
     document.getElementById('editSupResetStrikes').checked = false;
-    document.getElementById('editSupUsedInfo').textContent = '📊 Đã tạo lũy kế: ' + usedK + ' / ' + (maxK > 0 ? maxK : '∞') + ' Key • Vi phạm: ' + (it.violation_strikes || 0) + ' lần';
+    const cs = it.created_stats || {};
+    const totalDurStr = cs.total_duration_label || fmtDur(cs.total_duration_ms || it.created_duration_ms_total || 0);
+    document.getElementById('editSupUsedInfo').textContent = '📊 Đã tạo lũy kế: ' + usedK + ' / ' + (maxK > 0 ? maxK : '∞') + ' Key • Tổng thời gian: ' + totalDurStr + ' • Vi phạm: ' + (it.violation_strikes || 0) + ' lần';
     document.getElementById('supPermModal').style.display = 'flex';
   }
   function closeSupPermModal() {
     document.getElementById('supPermModal').style.display = 'none';
+  }
+
+  async function openSupCreatedKeysModal(supKey) {
+    currentSupCreatedKey = supKey;
+    currentSupCreatedData = null;
+    const cached = allSupportKeys.find(x => x.key === supKey);
+    document.getElementById('supCkTitle').textContent = '📋 Key Đã Tạo Bởi: ' + (cached?.agent_name || 'Support');
+    document.getElementById('supCkSubKey').textContent = 'Key Support: ' + supKey;
+    document.getElementById('supCkSearch').value = '';
+    document.getElementById('supCkFilter').value = 'all';
+    document.getElementById('supCkTotalKeys').textContent = '...';
+    document.getElementById('supCkTotalKeysSub').textContent = '';
+    document.getElementById('supCkTotalDur').textContent = '...';
+    document.getElementById('supCkTotalDurSub').textContent = '';
+    document.getElementById('supCkActiveWait').textContent = '0 / 0';
+    document.getElementById('supCkExpDis').textContent = '0 / 0';
+    document.getElementById('supCkList').innerHTML = '<p style="color:var(--muted);text-align:center;padding:24px;">⏳ Đang tải danh sách Key do Support tạo...</p>';
+    document.getElementById('supCreatedKeysModal').style.display = 'flex';
+    await refreshSupCreatedKeysModal();
+  }
+
+  function closeSupCreatedKeysModal() {
+    document.getElementById('supCreatedKeysModal').style.display = 'none';
+    currentSupCreatedKey = '';
+    currentSupCreatedData = null;
+  }
+
+  async function refreshSupCreatedKeysModal() {
+    if (!currentSupCreatedKey) return;
+    try {
+      const d = await api('/admin/support/created_keys', { support_key: currentSupCreatedKey });
+      if (!d.ok) throw new Error(d.error || 'Không tải được danh sách Key');
+      currentSupCreatedData = d;
+      const sum = d.summary || {};
+      const q = d.quota || {};
+      const maxK = Number(q.max_created_keys || 0);
+      document.getElementById('supCkTitle').textContent = '📋 Key Đã Tạo Bởi: ' + (d.agent_name || 'Support');
+      document.getElementById('supCkSubKey').textContent = 'Key Support: ' + d.support_key + (d.support_disabled ? ' (🔴 ĐÃ KHÓA)' : '');
+      document.getElementById('supCkTotalKeys').textContent = maxK > 0 ? (sum.cumulative_count + ' / ' + maxK) : String(sum.cumulative_count || 0);
+      document.getElementById('supCkTotalKeysSub').textContent = sum.deleted_count > 0
+        ? ('Hiện còn ' + sum.existing_count + ' • Đã xóa ' + sum.deleted_count)
+        : ('Hiện có ' + (sum.existing_count || 0) + ' Key trên hệ thống');
+      document.getElementById('supCkTotalDur').textContent = sum.total_duration_label || fmtDur(sum.total_duration_ms || 0);
+      document.getElementById('supCkTotalDurSub').textContent = (sum.total_hours || 0) + ' giờ (' + (sum.total_days || 0) + ' ngày)'
+        + (sum.deleted_count > 0 ? ' • Hiện còn: ' + (sum.existing_duration_label || '0 giờ') : '');
+      document.getElementById('supCkActiveWait').textContent = (sum.active_count || 0) + ' / ' + (sum.waiting_count || 0);
+      document.getElementById('supCkExpDis').textContent = (sum.expired_count || 0) + ' / ' + (sum.disabled_count || 0);
+      renderSupCreatedKeysModalList();
+    } catch (e) {
+      if (e.message !== 'Unauthorized') {
+        document.getElementById('supCkList').innerHTML = '<p style="color:#f87171;text-align:center;padding:22px;">❌ ' + escHtml(e.message || 'Lỗi tải danh sách') + '</p>';
+      }
+    }
+  }
+
+  function getFilteredSupCreatedItems() {
+    const items = (currentSupCreatedData && Array.isArray(currentSupCreatedData.items)) ? currentSupCreatedData.items : [];
+    const q = (document.getElementById('supCkSearch').value || '').toLowerCase().trim();
+    const flt = document.getElementById('supCkFilter').value;
+    const now = Date.now();
+    return items.filter(it => {
+      const matchQ = !q || (it.key || '').toLowerCase().includes(q) || (it.note || '').toLowerCase().includes(q);
+      if (!matchQ) return false;
+      const isExp = !it.waiting_activation && it.expires_at && now > it.expires_at;
+      if (flt === 'active') return !it.disabled && !it.waiting_activation && !isExp;
+      if (flt === 'waiting') return !it.disabled && !!it.waiting_activation;
+      if (flt === 'expired') return !it.disabled && !!isExp;
+      if (flt === 'disabled') return !!it.disabled;
+      return true;
+    });
+  }
+
+  function renderSupCreatedKeysModalList() {
+    const box = document.getElementById('supCkList');
+    if (!currentSupCreatedData) return;
+    const list = getFilteredSupCreatedItems();
+    const now = Date.now();
+    if (!list.length) {
+      const totalExisting = (currentSupCreatedData.items || []).length;
+      box.innerHTML = '<p style="color:var(--muted);text-align:center;padding:26px;">'
+        + (totalExisting === 0 ? 'Support này chưa tạo Key khách nào (hoặc toàn bộ Key đã bị xóa).' : 'Không có Key nào khớp với bộ lọc hiện tại.')
+        + '</p>';
+      return;
+    }
+    box.innerHTML = list.map(it => {
+      const isExp = !it.waiting_activation && it.expires_at && now > it.expires_at;
+      let badge = '<span class="badge b-ok">🟢 Hoạt động</span>';
+      if (it.disabled) badge = '<span class="badge b-ban">🔴 Đã khóa</span>';
+      else if (it.waiting_activation) badge = '<span class="badge b-wait">⏳ Chờ kích hoạt</span>';
+      else if (isExp) badge = '<span class="badge b-exp">🟠 Hết hạn</span>';
+
+      const durMs = it.support_granted_duration_ms || it.duration_ms || 0;
+      const durTxt = it.duration_label || fmtDur(durMs);
+      const createdText = it.created_at ? new Date(it.created_at).toLocaleString('vi-VN') : 'N/A';
+      const expText = it.waiting_activation
+        ? ('Đếm khi kích hoạt (' + durTxt + ')')
+        : (it.expires_at ? new Date(it.expires_at).toLocaleString('vi-VN') : 'N/A');
+      const remTxt = it.waiting_activation
+        ? ('Còn nguyên ' + durTxt)
+        : (it.remaining_ms > 0 ? ('Còn ' + fmtDur(it.remaining_ms)) : 'Đã hết hạn');
+      const afArr = Array.isArray(it.allowed_features) && it.allowed_features.length ? it.allowed_features : ['all'];
+      const afLabel = it.allowed_features_label || (afArr.includes('all') ? '🌟 Full Tất Cả Chức Năng' : afArr.join(', '));
+      const afEnc = encodeURIComponent(JSON.stringify(afArr));
+      const strikesHtml = (it.violation_strikes && it.violation_strikes > 0)
+        ? '<span style="color:#f87171;font-weight:700;">🚨 Vi phạm: ' + it.violation_strikes + ' lần</span>' : '';
+      const lockReasonHtml = it.lock_reason
+        ? '<div style="font-size:11.5px;color:#fca5a5;margin-bottom:6px;">🔒 Lý do khóa: ' + escHtml(it.lock_reason) + '</div>' : '';
+
+      return '<div class="key-card" style="margin-bottom:8px;">'
+        + '<div class="key-head"><span class="key-code">' + escHtml(it.key) + '</span>' + badge + '</div>'
+        + '<div class="meta">'
+        + '<span style="color:#c084fc;font-weight:800;">⏱️ Thời lượng cấp: ' + escHtml(durTxt) + '</span>'
+        + '<span style="color:#34d399;font-weight:700;">⌛ ' + escHtml(remTxt) + '</span>'
+        + '<span>📅 Tạo: ' + escHtml(createdText) + '</span>'
+        + '<span>📆 Hạn: ' + escHtml(expText) + '</span>'
+        + '<span>👤 ' + escHtml(it.note || '(Không ghi chú)') + '</span>'
+        + '<span style="color:#38bdf8;font-weight:700;">🧩 Gói: ' + escHtml(afLabel) + '</span>'
+        + '<span>📱 Thiết bị: ' + (it.used_devices || 0) + '/' + (it.max_devices || 1) + '</span>'
+        + strikesHtml
+        + '</div>'
+        + lockReasonHtml
+        + '<div class="actions">'
+        + '<button class="btn-sm btn-green" onclick="showKeyQr(\\'' + it.key + '\\', \\'Thời lượng: ' + escHtml(durTxt) + '\\')">📱 Mã QR</button>'
+        + '<button class="btn-sm btn-slate" onclick="copyOne(\\'' + it.key + '\\')">Copy</button>'
+        + '<button class="btn-sm btn-blue" onclick="openFeatModal(\\'' + it.key + '\\', \\'' + afEnc + '\\')">🔓 Sửa Chức Năng</button>'
+        + '<button class="btn-sm btn-blue" onclick="extendKey(\\'' + it.key + '\\')">+ Gia Hạn</button>'
+        + '<button class="btn-sm btn-amber" onclick="resetHwid(\\'' + it.key + '\\')">Reset Máy</button>'
+        + '<button class="btn-sm ' + (it.disabled ? 'btn-green' : 'btn-red') + '" onclick="toggleKey(\\'' + it.key + '\\')">' + (it.disabled ? 'Mở Khóa' : 'Khóa Key') + '</button>'
+        + '<button class="btn-sm btn-red" onclick="deleteKey(\\'' + it.key + '\\')">Xóa</button>'
+        + '</div></div>';
+    }).join('');
+  }
+
+  function copyFilteredSupCreatedKeys() {
+    const list = getFilteredSupCreatedItems();
+    if (!list.length) { toast('Không có Key nào để copy!', true); return; }
+    navigator.clipboard.writeText(list.map(x => x.key).join('\\n'));
+    toast('Đã copy ' + list.length + ' Key do Support tạo!');
   }
   async function saveSupPermModal() {
     if (!currentSupPermKey) return;
@@ -4083,6 +4364,7 @@ function renderAdminDashboardPage(csrfToken) {
       toast('Đã cập nhật chức năng cho ' + editingFeatKey + '!');
       closeFeatModal();
       loadKeyList();
+      if (currentSupCreatedKey) refreshSupCreatedKeysModal();
     } else toast(d.error || 'Lỗi cập nhật chức năng', true);
   }
 
@@ -4275,11 +4557,15 @@ function renderAdminDashboardPage(csrfToken) {
       const lockReasonHtml = it.lock_reason
         ? ('<div style="font-size:11.5px;color:#fca5a5;margin-bottom:8px;">🔒 Lý do khóa: ' + escHtml(it.lock_reason) + '</div>') : '';
 
+      const supCreatorHtml = it.created_by_support_key
+        ? ('<span style="color:#c084fc;font-weight:700;cursor:pointer;text-decoration:underline;" onclick="openSupCreatedKeysModal(\\'' + it.created_by_support_key + '\\')" title="Bấm để xem danh sách Key của Support này">🎧 Support: ' + escHtml(it.created_by_support || it.created_by_support_key) + '</span>') : '';
+
       return '<div class="key-card">'
         + '<div class="key-head"><span class="key-code">' + it.key + '</span>' + badge + '</div>'
         + '<div class="meta">'
         + '<span>👤 ' + (it.email || '(Không ghi chú)') + '</span>'
         + '<span style="color:#38bdf8;font-weight:700;">🧩 Gói: ' + escHtml(afLabel) + '</span>'
+        + supCreatorHtml
         + '<span>📅 Tạo: ' + createdText + '</span>'
         + '<span>⏱ Hạn: ' + expText + '</span>'
         + '<span>📱 Thiết bị: ' + usedDev + '/' + maxDev + '</span>'
@@ -4304,27 +4590,43 @@ function renderAdminDashboardPage(csrfToken) {
     const hours = parseFloat(inp);
     if (isNaN(hours) || hours <= 0) { toast('Số giờ không hợp lệ', true); return; }
     const d = await api('/admin/extend', { key, hours });
-    if (d.success) { toast('Đã cộng thêm ' + hours + ' giờ!'); loadKeyList(); }
+    if (d.success) {
+      toast('Đã cộng thêm ' + hours + ' giờ!');
+      loadKeyList();
+      if (currentSupCreatedKey) { refreshSupCreatedKeysModal(); loadSupportAdminData(); }
+    }
     else toast(d.error || 'Lỗi gia hạn', true);
   }
 
   async function resetHwid(key) {
     if (!confirm('Reset thiết bị cho ' + key + '?')) return;
     const d = await api('/admin/reset_hwid', { key });
-    if (d.success) { toast('Đã reset thiết bị!'); loadKeyList(); }
+    if (d.success) {
+      toast('Đã reset thiết bị!');
+      loadKeyList();
+      if (currentSupCreatedKey) refreshSupCreatedKeysModal();
+    }
     else toast(d.error || 'Lỗi', true);
   }
 
   async function toggleKey(key) {
     const d = await api('/admin/toggle', { key });
-    if (d.success) { toast(d.disabled ? 'Đã khóa key!' : 'Đã mở khóa key!'); loadKeyList(); }
+    if (d.success) {
+      toast(d.disabled ? 'Đã khóa key!' : 'Đã mở khóa key!');
+      loadKeyList();
+      if (currentSupCreatedKey) { refreshSupCreatedKeysModal(); loadSupportAdminData(); }
+    }
     else toast(d.error || 'Lỗi', true);
   }
 
   async function deleteKey(key) {
     if (!confirm('XÓA VĨNH VIỄN key ' + key + '? App đang dùng key này sẽ bị khóa ngay lập tức!')) return;
     const d = await api('/admin/delete', { key });
-    if (d.success) { toast('Đã xóa vĩnh viễn ' + key); loadKeyList(); }
+    if (d.success) {
+      toast('Đã xóa vĩnh viễn ' + key);
+      loadKeyList();
+      if (currentSupCreatedKey) { refreshSupCreatedKeysModal(); loadSupportAdminData(); }
+    }
     else toast(d.error || 'Lỗi xóa key', true);
   }
 
@@ -4677,6 +4979,9 @@ function licenseObjToListItem(name, lic) {
     allowed_features_label: formatAllowedFeaturesSummary(af),
     violation_strikes: lic.violation_strikes || 0,
     lock_reason: lic.lock_reason || "",
+    created_by_support: lic.created_by_support || "",
+    created_by_support_key: lic.created_by_support_key || "",
+    support_granted_duration_ms: typeof lic.support_granted_duration_ms === "number" ? lic.support_granted_duration_ms : 0,
   };
 }
 
@@ -4748,6 +5053,9 @@ async function handleListKeys(req, env) {
           machine_ids: Array.from({ length: meta.used_devices || 0 }, (_, idx) => idx === 0 ? (meta.first_mid || "bound") : "bound"),
           machine_id: meta.first_mid || null,
           disabled: !!meta.disabled,
+          created_by_support: meta.created_by_support || "",
+          created_by_support_key: meta.created_by_support_key || "",
+          support_granted_duration_ms: typeof meta.support_granted_duration_ms === "number" ? meta.support_granted_duration_ms : 0,
         });
       } else {
         legacyEntries.push(entry);
@@ -6060,6 +6368,8 @@ async function inspectCustomerKeyDetailed(env, rawKey, includeSupportHistory = f
     lock_reason: lic.lock_reason || "",
     created_by_support: lic.created_by_support || "",
     created_by_support_key: lic.created_by_support_key || "",
+    support_granted_duration_ms: getLicenseGrantedDurationMs(lic),
+    duration_label: formatDurationTotalVi(totalDurationMs),
   };
 
   if (includeSupportHistory) {
@@ -6363,6 +6673,131 @@ function computeSupportMaxCreatableDuration(supRecord) {
   return computeSupportCreationQuota(supRecord, 0);
 }
 
+function getLicenseGrantedDurationMs(lic) {
+  if (!lic || typeof lic !== "object") return 0;
+  if (typeof lic.support_granted_duration_ms === "number" && lic.support_granted_duration_ms > 0) {
+    return lic.support_granted_duration_ms;
+  }
+  const dur = Number(lic.duration_ms || 0);
+  if (dur > 0) return dur;
+  const startRef = lic.activated_at || lic.created_at || 0;
+  if (lic.expires_at && startRef && lic.expires_at > startRef) {
+    return lic.expires_at - startRef;
+  }
+  return 0;
+}
+
+function summarizeSupportCreatedItems(supRecord, items) {
+  const now = nowMs();
+  let existingCount = 0;
+  let activeCount = 0;
+  let waitingCount = 0;
+  let expiredCount = 0;
+  let disabledCount = 0;
+  let existingDurationMs = 0;
+  let lastCreatedAt = 0;
+
+  for (const it of (Array.isArray(items) ? items : [])) {
+    existingCount++;
+    const dur = getLicenseGrantedDurationMs(it);
+    existingDurationMs += dur;
+    if ((it.created_at || 0) > lastCreatedAt) lastCreatedAt = it.created_at || 0;
+    const waiting = !!(it.waiting_activation || (it.start_on_activate && !it.activated_at && !it.expires_at));
+    const isExp = !waiting && it.expires_at && now > it.expires_at;
+    if (it.disabled) disabledCount++;
+    else if (waiting) waitingCount++;
+    else if (isExp) expiredCount++;
+    else activeCount++;
+  }
+
+  const cumulativeCount = Math.max(existingCount, Math.max(0, parseInt(supRecord?.created_keys_total, 10) || 0));
+  const deletedCount = Math.max(0, cumulativeCount - existingCount);
+  const totalDurationMs = Math.max(existingDurationMs, Math.max(0, Number(supRecord?.created_duration_ms_total || 0)));
+
+  return {
+    existing_count: existingCount,
+    cumulative_count: cumulativeCount,
+    deleted_count: deletedCount,
+    active_count: activeCount,
+    waiting_count: waitingCount,
+    expired_count: expiredCount,
+    disabled_count: disabledCount,
+    existing_duration_ms: existingDurationMs,
+    existing_duration_label: formatDurationTotalVi(existingDurationMs),
+    total_duration_ms: totalDurationMs,
+    total_duration_label: formatDurationTotalVi(totalDurationMs),
+    total_hours: Math.round((totalDurationMs / (3600 * 1000)) * 100) / 100,
+    total_days: Math.round((totalDurationMs / (24 * 3600 * 1000)) * 100) / 100,
+    last_created_at: lastCreatedAt,
+  };
+}
+
+async function buildSupportCreatedKeysSummaryMap(env) {
+  const grouped = new Map(); // supKey -> [licObj, ...]
+  const seenLicKeys = new Set();
+  const pushLic = (licKey, lic) => {
+    if (!lic || typeof lic !== "object" || seenLicKeys.has(licKey)) return;
+    seenLicKeys.add(licKey);
+    const owner = String(lic.created_by_support_key || "").trim().toUpperCase();
+    if (!owner) return;
+    if (!grouped.has(owner)) grouped.set(owner, []);
+    grouped.get(owner).push(lic);
+  };
+
+  const db = await ensureD1(env);
+  if (db) {
+    const { results } = await db.prepare("SELECT key, data FROM licenses ORDER BY created_at DESC LIMIT 5000").all();
+    for (const row of (results || [])) {
+      try {
+        pushLic(row.key, JSON.parse(row.data));
+      } catch {}
+    }
+  }
+
+  for (const [k, lic] of MEM_LIC_CACHE) {
+    pushLic(k, lic);
+  }
+
+  if (!db && env && env.APP_DATA) {
+    const INTERNAL_PREFIXES = ["~NONCE:", "NONCE:", "ADMIN_RL:", "SEC:", "IMG:", "ADM_CHAL:", "SUPKEY:", "SUPTICKET:", "SUPMSG:", "SUP:"];
+    try {
+      let cursor = undefined;
+      let pages = 0;
+      const legacyToFetch = [];
+      while (pages < 4) {
+        pages++;
+        const listed = await env.APP_DATA.list({ limit: 1000, cursor });
+        for (const entry of listed.keys) {
+          const name = entry.name;
+          if (seenLicKeys.has(name) || INTERNAL_PREFIXES.some(p => name.startsWith(p))) continue;
+          const meta = entry.metadata;
+          if (meta && typeof meta === "object" && meta.v === 1) {
+            if (meta.created_by_support_key) {
+              pushLic(name, meta);
+            } else {
+              // Key cũ chưa lưu created_by_support_key trong metadata (kiểm tra note có "(Support:" hoặc "Tạo bởi Support:")
+              const em = String(meta.email || "");
+              if (em.includes("Support:")) legacyToFetch.push(name);
+              else seenLicKeys.add(name);
+            }
+          } else {
+            legacyToFetch.push(name);
+          }
+        }
+        if (listed.list_complete || !listed.cursor) break;
+        cursor = listed.cursor;
+      }
+      // Đọc tối đa 25 key legacy để luôn an toàn dưới giới hạn subrequest của Worker Free
+      for (const name of legacyToFetch.slice(0, 25)) {
+        const lic = await getLicense(env, name);
+        if (lic) pushLic(name, lic);
+      }
+    } catch {}
+  }
+
+  return grouped;
+}
+
 async function listLicensesCreatedBySupport(env, rawSupKey) {
   const supKey = String(rawSupKey || "").trim().toUpperCase();
   if (!supKey) return [];
@@ -6387,10 +6822,32 @@ async function listLicensesCreatedBySupport(env, rawSupKey) {
   if (!db && env && env.APP_DATA) {
     const INTERNAL_PREFIXES = ["~NONCE:", "NONCE:", "ADMIN_RL:", "SEC:", "IMG:", "ADM_CHAL:", "SUPKEY:", "SUPTICKET:", "SUPMSG:", "SUP:"];
     try {
-      const listed = await env.APP_DATA.list({ limit: 1000 });
-      for (const entry of listed.keys) {
-        const name = entry.name;
-        if (byKey.has(name) || INTERNAL_PREFIXES.some(p => name.startsWith(p))) continue;
+      let cursor = undefined;
+      let pages = 0;
+      const toFetch = [];
+      while (pages < 4) {
+        pages++;
+        const listed = await env.APP_DATA.list({ limit: 1000, cursor });
+        for (const entry of listed.keys) {
+          const name = entry.name;
+          if (byKey.has(name) || INTERNAL_PREFIXES.some(p => name.startsWith(p))) continue;
+          const meta = entry.metadata;
+          if (meta && typeof meta === "object" && meta.v === 1) {
+            if (meta.created_by_support_key) {
+              if (String(meta.created_by_support_key).trim().toUpperCase() === supKey) {
+                toFetch.push(name);
+              }
+            } else if (String(meta.email || "").includes("Support:")) {
+              toFetch.push(name);
+            }
+          } else {
+            toFetch.push(name);
+          }
+        }
+        if (listed.list_complete || !listed.cursor) break;
+        cursor = listed.cursor;
+      }
+      for (const name of toFetch.slice(0, 35)) {
         const lic = await getLicense(env, name);
         if (lic && String(lic.created_by_support_key || "").trim().toUpperCase() === supKey) {
           byKey.set(name, lic);
@@ -7616,12 +8073,15 @@ async function handleSupportAgentCreateUserKey(req, env) {
       return { valid: false, error: "Thời hạn Key phải lớn hơn 0." };
     }
 
-    // Đồng bộ bộ đếm lũy kế cho Key cũ (nếu chưa có field created_keys_total) -> CHỐNG XÓA KEY ĐỂ RESET LƯỢT!
+    // Đồng bộ bộ đếm lũy kế cho Key cũ (nếu chưa có field created_keys_total / created_duration_ms_total) -> CHỐNG XÓA KEY ĐỂ RESET LƯỢT!
     let existingCount = 0;
-    if (typeof sup.created_keys_total !== "number") {
+    let existingDurationMs = 0;
+    if (typeof sup.created_keys_total !== "number" || typeof sup.created_duration_ms_total !== "number") {
       const existingList = await listLicensesCreatedBySupport(env, auth.key);
       existingCount = existingList.length;
-      sup.created_keys_total = existingCount;
+      existingDurationMs = existingList.reduce((acc, it) => acc + getLicenseGrantedDurationMs(it), 0);
+      if (typeof sup.created_keys_total !== "number") sup.created_keys_total = existingCount;
+      if (typeof sup.created_duration_ms_total !== "number") sup.created_duration_ms_total = existingDurationMs;
     }
 
     const quota = computeSupportCreationQuota(sup, existingCount);
@@ -7685,12 +8145,14 @@ async function handleSupportAgentCreateUserKey(req, env) {
         lock_reason: "",
         created_by_support: auth.agent_name,
         created_by_support_key: auth.key,
+        support_granted_duration_ms: durationMs,
       });
       keys.push(k);
     }
 
     // Tăng bộ đếm lũy kế vĩnh viễn trên Key Support (KHÔNG BAO GIỜ giảm khi Support tự xóa Key!)
     sup.created_keys_total = quota.created_keys_used + keys.length;
+    sup.created_duration_ms_total = Math.max(existingDurationMs, Number(sup.created_duration_ms_total || 0)) + (durationMs * keys.length);
     await putSupportKey(env, auth.key, sup);
     const updatedQuota = computeSupportCreationQuota(sup, 0);
 
@@ -7864,13 +8326,20 @@ async function handleSupportAgentManageMyKey(req, env) {
         if (st.silent_kick) return { valid: false, silent_kick: true, key_locked: true, error: "" };
         return { valid: false, error: `⛔ Tổng thời hạn Key sau gia hạn không được vượt quá trần tối đa cho phép (${quota.max_creatable_label})!` };
       }
+      const prevDurMs = getLicenseGrantedDurationMs(lic);
       if (waiting) {
         lic.duration_ms = (lic.duration_ms || 0) + addMs;
       } else {
         const base = Math.max(now, lic.expires_at || now);
         lic.expires_at = base + addMs;
+        lic.duration_ms = (lic.duration_ms || prevDurMs) + addMs;
       }
+      lic.support_granted_duration_ms = prevDurMs + addMs;
       await putLicense(env, targetKey, lic);
+      if (auth.sup_record) {
+        auth.sup_record.created_duration_ms_total = Math.max(0, Number(auth.sup_record.created_duration_ms_total || 0)) + addMs;
+        await putSupportKey(env, auth.key, auth.sup_record);
+      }
     } else {
       return { valid: false, error: "Hành động quản lý Key không hợp lệ." };
     }
@@ -7941,6 +8410,7 @@ async function handleAdminSupportGenerateKey(req, env) {
       permissions,
       key_limits: keyLimits,
       created_keys_total: 0,
+      created_duration_ms_total: 0,
     });
     keys.push(key);
   }
@@ -7978,6 +8448,7 @@ async function handleAdminSupportUpdatePerms(req, env) {
   }
   if (body.reset_created_count === true) {
     sup.created_keys_total = 0;
+    sup.created_duration_ms_total = 0;
   }
   if (body.reset_strikes === true) {
     sup.violation_strikes = 0;
@@ -8003,16 +8474,69 @@ async function handleAdminSupportList(req, env) {
   if (guard.res) return guard.res;
 
   const rawKeys = await listSupportKeys(env);
-  const keys = rawKeys.map(sk => ({
-    ...sk,
-    key_limits: normalizeSupportKeyLimits(sk.key_limits || sk),
-    quota: computeSupportCreationQuota(sk, 0),
-  }));
+  const groupedCreated = await buildSupportCreatedKeysSummaryMap(env);
+  let overallKeys = 0;
+  let overallExistingKeys = 0;
+  let overallDurationMs = 0;
+
+  const keys = rawKeys.map(sk => {
+    const kUpper = String(sk.key || "").trim().toUpperCase();
+    const createdList = groupedCreated.get(kUpper) || [];
+    const createdStats = summarizeSupportCreatedItems(sk, createdList);
+    overallKeys += createdStats.cumulative_count;
+    overallExistingKeys += createdStats.existing_count;
+    overallDurationMs += createdStats.total_duration_ms;
+    return {
+      ...sk,
+      key_limits: normalizeSupportKeyLimits(sk.key_limits || sk),
+      quota: computeSupportCreationQuota(sk, createdStats.existing_count),
+      created_stats: createdStats,
+    };
+  });
   const tickets = await listSupportTickets(env, 100);
   const settings = await getSupportSettings(env);
   const aiSettings = await getSupportAiSettings(env);
   const aiKeyStatus = getGeminiKeyPoolStatus(aiSettings);
-  return json({ ok: true, keys, tickets, settings, ai_settings: aiSettings, ai_key_status: aiKeyStatus });
+  return json({
+    ok: true,
+    keys,
+    overall_created_stats: {
+      total_keys: overallKeys,
+      existing_keys: overallExistingKeys,
+      total_duration_ms: overallDurationMs,
+      total_duration_label: formatDurationTotalVi(overallDurationMs),
+      total_hours: Math.round((overallDurationMs / (3600 * 1000)) * 100) / 100,
+    },
+    tickets,
+    settings,
+    ai_settings: aiSettings,
+    ai_key_status: aiKeyStatus,
+  });
+}
+
+async function handleAdminSupportCreatedKeys(req, env) {
+  const guard = await requireAdmin(req, env);
+  if (guard.res) return guard.res;
+
+  const body = await req.json().catch(() => ({}));
+  const supKey = String(body.support_key || body.key || "").trim().toUpperCase();
+  if (!supKey) return json({ error: "Thiếu mã Key Support" }, 400);
+
+  const sup = await getSupportKey(env, supKey);
+  const items = await listLicensesCreatedBySupport(env, supKey);
+  const summary = summarizeSupportCreatedItems(sup || {}, items);
+  const quota = sup ? computeSupportCreationQuota(sup, items.length) : null;
+
+  return json({
+    ok: true,
+    support_key: supKey,
+    agent_name: sup?.agent_name || (items[0]?.created_by_support || "Support"),
+    support_disabled: !!sup?.disabled,
+    support_exists: !!sup,
+    quota,
+    summary,
+    items,
+  });
 }
 
 async function handleAdminSupportToggle(req, env) {
@@ -9267,6 +9791,7 @@ export default {
         // Admin Support Team & Support Keys Management
         case "/admin/support/generate":     return await handleAdminSupportGenerateKey(req, env);
         case "/admin/support/list":         return await handleAdminSupportList(req, env);
+        case "/admin/support/created_keys": return await handleAdminSupportCreatedKeys(req, env);
         case "/admin/support/toggle":       return await handleAdminSupportToggle(req, env);
         case "/admin/support/reset_hwid":   return await handleAdminSupportResetHwid(req, env);
         case "/admin/support/extend":       return await handleAdminSupportExtend(req, env);
