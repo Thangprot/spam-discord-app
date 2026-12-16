@@ -1,0 +1,218 @@
+package com.quocthang.discord.security
+
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+data class InviteQuestUiState(
+    val isLoading: Boolean = false,
+    val isCreatingInvite: Boolean = false,
+    val isClaiming: Boolean = false,
+    val enabled: Boolean = false,
+    val serverName: String = "Discord Server",
+    val description: String = "Mời bạn bè vào Server Discord để nhận +1 giờ dùng App cho mỗi người.",
+    val inviteActive: Boolean = false,
+    val inviteCode: String = "",
+    val inviteUrl: String = "",
+    val totalUses: Int = 0,
+    val claimedUses: Int = 0,
+    val availableClaims: Int = 0,
+    val dailyUsed: Int = 0,
+    val dailyLimit: Int = 12,
+    val cooldownLeftSec: Int = 0,
+    val needsEmailForNewKey: Boolean = true,
+    val hasIssuedKey: Boolean = false,
+    val issuedKeyMasked: String = "",
+    val emailMasked: String = "",
+    val warningMessage: String? = null,
+    val errorMessage: String? = null,
+    val successMessage: String? = null
+)
+
+object InviteQuestManager {
+    private val _state = MutableStateFlow(InviteQuestUiState())
+    val state: StateFlow<InviteQuestUiState> = _state.asStateFlow()
+
+    @Volatile private var claimTicket: String? = null
+    @Volatile private var claimProofKey: String? = null
+
+    suspend fun refreshStatus(isLoggedIn: Boolean) {
+        _state.value = _state.value.copy(isLoading = true, errorMessage = null)
+        try {
+            val report = AppIntegrityAuditor.collectReport()
+            val body = LinkedHashMap<String, Any>()
+            body["machine_id"] = MachineID.get()
+            body["integrity"] = report.payload
+            val licKey = LicenseManager.state.value.licenseKey
+            val useLayer4 = isLoggedIn && licKey.isNotEmpty()
+            if (useLayer4) body["license_key"] = licKey
+
+            val res = SecureAPIClient.sendEncryptedRequest(
+                endpoint = "/quest/status",
+                bodyMap = body,
+                clazz = InviteQuestStatusResponse::class.java,
+                requireLayer4Proof = useLayer4
+            )
+            if (res.valid == false) {
+                _state.value = _state.value.copy(
+                    isLoading = false,
+                    errorMessage = res.error ?: "Không thể tải trạng thái nhiệm vụ."
+                )
+                return
+            }
+            val enabled = (res.enabled == true)
+            claimTicket = res.claim_ticket
+            claimProofKey = res.claim_proof_key
+            _state.value = _state.value.copy(
+                isLoading = false,
+                enabled = enabled,
+                serverName = res.server_name?.takeIf { it.isNotEmpty() } ?: "Discord Server",
+                description = res.description?.takeIf { it.isNotEmpty() } ?: _state.value.description,
+                inviteActive = res.invite_active == true,
+                inviteCode = res.invite_code ?: "",
+                inviteUrl = res.invite_url ?: "",
+                totalUses = res.total_uses ?: 0,
+                claimedUses = res.claimed_uses ?: 0,
+                availableClaims = res.available_claims ?: 0,
+                dailyUsed = res.daily_used ?: 0,
+                dailyLimit = res.daily_limit ?: 12,
+                cooldownLeftSec = res.cooldown_left_sec ?: 0,
+                needsEmailForNewKey = res.needs_email_for_new_key == true,
+                hasIssuedKey = res.has_issued_key == true,
+                issuedKeyMasked = res.issued_key_masked ?: "",
+                emailMasked = res.email_masked ?: "",
+                warningMessage = res.warning,
+                errorMessage = if (!enabled) (res.error ?: "Chức năng Nhiệm Vụ hiện đang tạm tắt.") else null
+            )
+        } catch (e: Exception) {
+            _state.value = _state.value.copy(
+                isLoading = false,
+                errorMessage = e.message ?: "Lỗi kết nối máy chủ."
+            )
+        }
+    }
+
+    suspend fun createInviteLink(isLoggedIn: Boolean): String? {
+        _state.value = _state.value.copy(isCreatingInvite = true, errorMessage = null, successMessage = null)
+        return try {
+            val report = AppIntegrityAuditor.collectReport()
+            val body = LinkedHashMap<String, Any>()
+            body["machine_id"] = MachineID.get()
+            body["integrity"] = report.payload
+            val licKey = LicenseManager.state.value.licenseKey
+            val useLayer4 = isLoggedIn && licKey.isNotEmpty()
+            if (useLayer4) body["license_key"] = licKey
+
+            val res = SecureAPIClient.sendEncryptedRequest(
+                endpoint = "/quest/create-invite",
+                bodyMap = body,
+                clazz = InviteQuestCreateResponse::class.java,
+                requireLayer4Proof = useLayer4
+            )
+            if (res.valid == true && !res.invite_url.isNullOrEmpty()) {
+                _state.value = _state.value.copy(
+                    isCreatingInvite = false,
+                    inviteActive = true,
+                    inviteCode = res.invite_code ?: "",
+                    inviteUrl = res.invite_url,
+                    successMessage = if (res.reused == true) "✅ Đã tải lại link mời đang hoạt động!" else "✅ Đã tạo link mời Discord thành công!"
+                )
+                refreshStatus(isLoggedIn)
+                res.invite_url
+            } else {
+                _state.value = _state.value.copy(
+                    isCreatingInvite = false,
+                    errorMessage = res.error ?: "Không tạo được link mời Discord."
+                )
+                null
+            }
+        } catch (e: Exception) {
+            _state.value = _state.value.copy(
+                isCreatingInvite = false,
+                errorMessage = e.message ?: "Lỗi tạo link mời."
+            )
+            null
+        }
+    }
+
+    suspend fun claimOneHourReward(isLoggedIn: Boolean, gmailInput: String) {
+        _state.value = _state.value.copy(isClaiming = true, errorMessage = null, successMessage = null)
+        try {
+            if (claimTicket.isNullOrEmpty() || claimProofKey.isNullOrEmpty() || _state.value.inviteCode.isEmpty()) {
+                refreshStatus(isLoggedIn)
+            }
+            val ticket = claimTicket
+            val proofKey = claimProofKey
+            val codeForProof = _state.value.inviteCode
+            if (ticket.isNullOrEmpty() || proofKey.isNullOrEmpty() || codeForProof.isEmpty()) {
+                val wait = _state.value.cooldownLeftSec
+                _state.value = _state.value.copy(
+                    isClaiming = false,
+                    errorMessage = if (wait > 0) "Vui lòng chờ $wait giây rồi bấm Kiểm tra lại." else "Chưa có lượt mời mới hợp lệ để nhận +1 giờ."
+                )
+                return
+            }
+
+            val cleanGmail = gmailInput.trim().lowercase()
+            if (!isLoggedIn && _state.value.needsEmailForNewKey) {
+                if (!cleanGmail.endsWith("@gmail.com") && !cleanGmail.endsWith("@googlemail.com")) {
+                    _state.value = _state.value.copy(
+                        isClaiming = false,
+                        errorMessage = "Vui lòng nhập địa chỉ Gmail hợp lệ (@gmail.com) để nhận Key!"
+                    )
+                    return
+                }
+            }
+
+            val report = AppIntegrityAuditor.collectReport()
+            val mid = MachineID.get()
+            val body = LinkedHashMap<String, Any>()
+            body["machine_id"] = mid
+            body["claim_ticket"] = ticket
+            body["integrity"] = report.payload
+            if (!isLoggedIn && _state.value.needsEmailForNewKey) {
+                body["email"] = cleanGmail
+            }
+            val licKey = LicenseManager.state.value.licenseKey
+            val useLayer4 = isLoggedIn && licKey.isNotEmpty()
+            if (useLayer4) body["license_key"] = licKey
+
+            val res = SecureAPIClient.sendEncryptedRequest(
+                endpoint = "/quest/claim",
+                bodyMap = body,
+                clazz = InviteQuestClaimResponse::class.java,
+                requireLayer4Proof = useLayer4,
+                extraHeadersBuilder = { nonce, ts ->
+                    val proof = CryptoHelpers.hmacHex("/quest/claim:$nonce:$ts:$mid:$codeForProof", proofKey)
+                    mapOf("X-QT-Quest-Proof" to proof)
+                }
+            )
+            claimTicket = null
+            claimProofKey = null
+
+            if (res.valid == true) {
+                _state.value = _state.value.copy(
+                    isClaiming = false,
+                    successMessage = res.message ?: "🎉 Nhận thưởng +1 giờ thành công!"
+                )
+                if (useLayer4) {
+                    LicenseManager.activateKey(licKey, isAutoRestore = true)
+                }
+                refreshStatus(isLoggedIn)
+            } else {
+                _state.value = _state.value.copy(
+                    isClaiming = false,
+                    errorMessage = res.error ?: "Nhận thưởng thất bại."
+                )
+                refreshStatus(isLoggedIn)
+            }
+        } catch (e: Exception) {
+            claimTicket = null
+            claimProofKey = null
+            _state.value = _state.value.copy(
+                isClaiming = false,
+                errorMessage = e.message ?: "Lỗi nhận thưởng."
+            )
+        }
+    }
+}

@@ -12,7 +12,7 @@
 const CORS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "POST, GET, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Admin-CSRF, X-QT-Proof",
+  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Admin-CSRF, X-QT-Proof, X-QT-Quest-Proof",
 };
 
 const SEC_HEADERS_HTML = {
@@ -956,6 +956,7 @@ async function ensureD1(env) {
       db.prepare("CREATE TABLE IF NOT EXISTS support_tickets (ticket_id TEXT PRIMARY KEY, user_key TEXT NOT NULL, status TEXT NOT NULL, assigned_agent_key TEXT DEFAULT '', assigned_agent_name TEXT DEFAULT '', updated_at INTEGER DEFAULT 0, created_at INTEGER DEFAULT 0, data TEXT NOT NULL)"),
       db.prepare("CREATE TABLE IF NOT EXISTS support_messages (msg_id TEXT PRIMARY KEY, ticket_id TEXT NOT NULL, seq INTEGER DEFAULT 0, created_at INTEGER DEFAULT 0, data TEXT NOT NULL)"),
       db.prepare("CREATE TABLE IF NOT EXISTS ota_ipa_chunks (upload_id TEXT NOT NULL, chunk_idx INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (upload_id, chunk_idx))"),
+      db.prepare("CREATE TABLE IF NOT EXISTS quest_records (machine_id TEXT PRIMARY KEY, data TEXT NOT NULL, updated_at INTEGER DEFAULT 0)"),
     ]);
     D1_INIT_SET.add(db);
   }
@@ -2122,6 +2123,7 @@ function renderAdminDashboardPage(csrfToken) {
     <button class="tab active" id="tGen" onclick="switchTab('gen')">⚡ Tạo Key Khách</button>
     <button class="tab" id="tManage" onclick="switchTab('manage')">🔑 Quản Lý Key</button>
     <button class="tab" id="tSup" onclick="switchTab('sup')">🎧 Đội Support & Key Support</button>
+    <button class="tab" id="tQuest" onclick="switchTab('quest')">🎁 Nhiệm Vụ Mời Bạn</button>
     <button class="tab" id="tOta" onclick="switchTab('ota')">🚀 Cập Nhật OTA & Hotfix</button>
     <button class="tab" id="tTok" onclick="switchTab('tok')">📊 Trạng Thái Token</button>
     <button class="tab" id="tSec" onclick="switchTab('sec')">🛡️ Anti-Crack & Hash</button>
@@ -2840,6 +2842,216 @@ function renderAdminDashboardPage(csrfToken) {
       <button class="btn-sm btn-green" style="padding:10px 16px;" onclick="saveUiBundleAdminConfig()">💾 Lưu Giao Diện &amp; Thông Tin Cloud (/ui-bundle)</button>
     </div>
   </div>
+
+  <!-- TAB 7: NHIỆM VỤ MỜI BẠN VÀO SERVER DISCORD (+1 GIỜ / NGƯỜI & GỬI KEY QUA GMAIL) -->
+  <div id="pQuest" style="display:none;">
+    <div class="card">
+      <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:8px;">
+        <div>
+          <h2 style="margin:0;">🎁 Nhiệm Vụ Mời Bạn Vào Server Discord (+1 Giờ / Người)</h2>
+          <p class="desc" style="margin:4px 0 0;">Toàn bộ Bot Token Discord, thông tin Gmail, kiểm tra lượt mời và cộng tối đa <b>1 giờ / lần</b> chạy 100% trên Cloudflare — chống lộ API &amp; chống gian lận.</p>
+        </div>
+        <span class="badge" id="qStatBadge" style="background:rgba(56,189,248,0.16);color:#38bdf8;border:1px solid rgba(56,189,248,0.35);">⏳ Đang tải...</span>
+      </div>
+
+      <div class="stats" style="margin:12px 0 16px;">
+        <div class="stat"><div class="k">Link Mời Đã Tạo</div><div class="v" id="qStatInvites">0</div></div>
+        <div class="stat"><div class="k">Tổng Lượt Nhận (+1h)</div><div class="v" id="qStatClaims" style="color:#34d399;">0</div></div>
+        <div class="stat"><div class="k">Key Mới Đã Gửi Gmail</div><div class="v" id="qStatKeys" style="color:#a78bfa;">0</div></div>
+        <div class="stat"><div class="k">Trần Cứng / Lần Nhận</div><div class="v" style="color:#fbbf24;">MAX 1 Giờ</div></div>
+      </div>
+
+      <div class="toggle-row" style="margin-bottom:14px;">
+        <div>
+          <div style="font-size:13px;font-weight:700;">🟢 Bật Chức Năng Nhiệm Vụ Mời Bạn Trên App (Ngoài Màn Hình Nhập Key &amp; Trong App)</div>
+          <div style="font-size:11px;color:var(--muted);">Khi bật: khách chưa có Key có thể mời bạn nhận Key 1h qua Gmail; khách đã có Key nhận +1h trực tiếp vào Key (tối đa +1h/lần).</div>
+        </div>
+        <input type="checkbox" id="qEnabled">
+      </div>
+
+      <div style="padding:14px;border-radius:14px;background:rgba(15,23,42,0.58);border:1px solid rgba(99,102,241,0.3);margin-bottom:14px;">
+        <div style="font-size:13.5px;font-weight:800;color:#818cf8;margin-bottom:10px;">🤖 1. Cấu Hình Bot Discord Tạo Link Mời &amp; Xác Thực Lượt Mời (Chỉ Lưu Trên Cloudflare)</div>
+        <div class="grid-3" style="margin-bottom:10px;">
+          <div>
+            <label>Discord Bot Token <span id="qBotMaskBadge" style="color:#34d399;font-weight:700;"></span></label>
+            <input type="password" id="qBotToken" placeholder="Để trống nếu giữ nguyên Bot Token đã lưu" autocomplete="off">
+          </div>
+          <div>
+            <label>Discord Server (Guild ID)</label>
+            <input type="text" id="qGuildId" placeholder="VD: 123456789012345678">
+          </div>
+          <div>
+            <label>Discord Channel ID (Kênh Tạo Link Mời)</label>
+            <input type="text" id="qChannelId" placeholder="VD: 987654321098765432">
+          </div>
+        </div>
+        <div class="grid-2" style="margin-bottom:10px;">
+          <div>
+            <label>Tên Server Hiển Thị Trong App</label>
+            <input type="text" id="qServerName" placeholder="VD: Quoc Thang Community">
+          </div>
+          <div>
+            <label>Hạn Link Mời Discord (Giây • 3600–604800)</label>
+            <input type="number" id="qInviteAge" value="86400" min="3600" max="604800">
+          </div>
+        </div>
+        <div style="font-size:11.5px;color:var(--muted);margin-bottom:10px;">
+          💡 Bot cần 2 quyền trong kênh/server: <b>Create Instant Invite</b> (Tạo link mời) và <b>Manage Channels / Manage Server</b> (Đọc chính xác số lượt mời thật <code>uses</code>).
+        </div>
+        <button class="btn-sm btn-blue" onclick="testQuestBot()">🧪 Kiểm Tra Bot Discord &amp; Quyền Kênh</button>
+        <span id="qBotTestOut" style="font-size:12px;margin-left:8px;"></span>
+      </div>
+
+      <div style="padding:14px;border-radius:14px;background:rgba(15,23,42,0.58);border:1px solid rgba(16,185,129,0.3);margin-bottom:14px;">
+        <div style="font-size:13.5px;font-weight:800;color:#34d399;margin-bottom:10px;">📧 2. Cấu Hình Gmail Gửi Key Tự Động Cho Người Chưa Có Key</div>
+        <div class="grid-3" style="margin-bottom:10px;">
+          <div>
+            <label>Phương Thức Gửi Gmail</label>
+            <select id="qGmailMode" onchange="toggleQuestGmailMode()" style="width:100%;padding:10px 12px;border-radius:10px;border:1px solid var(--border);background:rgba(2,6,23,0.65);color:#e2e8f0;font-size:13px;">
+              <option value="gmail_smtp">📮 Gmail Trực Tiếp (Gmail + App Password 16 ký tự)</option>
+              <option value="apps_script">⚡ Google Apps Script Bridge (HTTPS 100% không bị chặn cổng)</option>
+              <option value="gmail_oauth">🔐 Gmail REST API (OAuth2 Refresh Token)</option>
+              <option value="resend">✉️ Resend HTTP API (Dự phòng)</option>
+            </select>
+          </div>
+          <div>
+            <label>Địa Chỉ Gmail Gửi Đi</label>
+            <input type="email" id="qGmailUser" placeholder="yourshop@gmail.com">
+          </div>
+          <div>
+            <label>Tên Người Gửi Hiển Thị</label>
+            <input type="text" id="qSenderName" placeholder="Quoc Thang Studio">
+          </div>
+        </div>
+
+        <div id="qGmailSmtpBox" style="margin-bottom:10px;">
+          <label>Mật Khẩu Ứng Dụng Gmail (App Password 16 ký tự) <span id="qAppPassMaskBadge" style="color:#34d399;font-weight:700;"></span></label>
+          <input type="password" id="qGmailAppPass" placeholder="xxxx xxxx xxxx xxxx (Để trống nếu giữ nguyên mật khẩu đã lưu)" autocomplete="off">
+          <div style="font-size:11px;color:var(--muted);margin-top:4px;">Tạo tại <b>myaccount.google.com/apppasswords</b> (bật Xác minh 2 bước trước). Kết nối TLS cổng 465 trực tiếp qua Cloudflare Sockets.</div>
+        </div>
+
+        <div id="qGmailAppsScriptBox" style="display:none;margin-bottom:10px;">
+          <div class="grid-2" style="margin-bottom:8px;">
+            <div>
+              <label>Google Apps Script Web App URL <span id="qAsUrlMaskBadge" style="color:#34d399;font-weight:700;"></span></label>
+              <input type="text" id="qAsUrl" placeholder="https://script.google.com/macros/s/.../exec">
+            </div>
+            <div>
+              <label>Mã Secret Apps Script <span id="qAsSecMaskBadge" style="color:#34d399;font-weight:700;"></span></label>
+              <input type="password" id="qAsSecret" placeholder="Chuỗi bí mật tự đặt (khớp trong Apps Script)" autocomplete="off">
+            </div>
+          </div>
+          <div style="padding:10px;border-radius:10px;background:rgba(2,6,23,0.75);border:1px solid var(--border);font-size:11.5px;color:#cbd5e1;">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+              <b>📋 Code dán vào script.google.com → Deploy → Web App (Anyone):</b>
+              <button class="btn-sm btn-slate" onclick="copyAppsScriptCode()">📋 Copy Code</button>
+            </div>
+            <pre id="qAppsScriptPre" style="margin:0;white-space:pre-wrap;font-size:11px;color:#93c5fd;overflow-x:auto;"></pre>
+          </div>
+        </div>
+
+        <div id="qGmailOauthBox" style="display:none;margin-bottom:10px;">
+          <div class="grid-3">
+            <div>
+              <label>Google OAuth Client ID</label>
+              <input type="text" id="qOauthCid" placeholder="xxxx.apps.googleusercontent.com">
+            </div>
+            <div>
+              <label>Google OAuth Client Secret <span id="qOauthSecBadge" style="color:#34d399;font-weight:700;"></span></label>
+              <input type="password" id="qOauthSec" placeholder="Để trống nếu giữ nguyên" autocomplete="off">
+            </div>
+            <div>
+              <label>Google OAuth Refresh Token <span id="qOauthRefBadge" style="color:#34d399;font-weight:700;"></span></label>
+              <input type="password" id="qOauthRef" placeholder="Để trống nếu giữ nguyên" autocomplete="off">
+            </div>
+          </div>
+        </div>
+
+        <div id="qGmailResendBox" style="display:none;margin-bottom:10px;">
+          <div class="grid-2">
+            <div>
+              <label>Resend API Key <span id="qResendMaskBadge" style="color:#34d399;font-weight:700;"></span></label>
+              <input type="password" id="qResendKey" placeholder="re_xxxxxxxx..." autocomplete="off">
+            </div>
+            <div>
+              <label>Địa Chỉ Gửi Đi (From Email)</label>
+              <input type="email" id="qResendFrom" placeholder="noreply@yourdomain.com">
+            </div>
+          </div>
+        </div>
+
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px;">
+          <input type="email" id="qTestEmailTo" placeholder="Nhập Gmail nhận thư test..." style="flex:1;min-width:220px;margin:0;">
+          <button class="btn-sm btn-green" onclick="testQuestEmail()">📧 Lưu &amp; Gửi Thử Gmail</button>
+        </div>
+        <div id="qEmailTestOut" style="font-size:12px;margin-top:6px;"></div>
+      </div>
+
+      <div style="padding:14px;border-radius:14px;background:rgba(15,23,42,0.58);border:1px solid rgba(245,158,11,0.3);margin-bottom:14px;">
+        <div style="font-size:13.5px;font-weight:800;color:#fbbf24;margin-bottom:10px;">🛡️ 3. Quy Tắc Thưởng, Giới Hạn Chống Farm &amp; Bảo Mật Chống Lộ API</div>
+        <div class="grid-4" style="margin-bottom:10px;">
+          <div>
+            <label>Tiền Tố Key Nhiệm Vụ</label>
+            <input type="text" id="qKeyPrefix" value="QTNV" maxlength="6">
+          </div>
+          <div>
+            <label>Tối Đa Lượt Nhận / Ngày / Máy</label>
+            <input type="number" id="qMaxDaily" value="12" min="1" max="24">
+          </div>
+          <div>
+            <label>Giãn Cách Giữa 2 Lần Nhận (Giây)</label>
+            <input type="number" id="qCooldown" value="15" min="10" max="600">
+          </div>
+          <div>
+            <label>Tối Đa Key Mới / 1 Gmail</label>
+            <input type="number" id="qMaxEmailKeys" value="1" min="1" max="5">
+          </div>
+        </div>
+
+        <div style="margin-bottom:10px;">
+          <label>Mô Tả / Hướng Dẫn Nhiệm Vụ Hiển Thị Trong App</label>
+          <input type="text" id="qDesc" placeholder="Mời 1 người bạn vào Server Discord để nhận ngay +1 giờ sử dụng App miễn phí!">
+        </div>
+
+        <div class="toggle-row" style="margin-bottom:8px;">
+          <div>
+            <div style="font-size:13px;font-weight:700;">🌟 Cấp Full Chức Năng Cho Key Tạo Từ Nhiệm Vụ (Tắt để chọn chức năng lẻ)</div>
+            <div style="font-size:11px;color:var(--muted);">Áp dụng khi tạo Key mới 1 giờ cho người chưa có Key.</div>
+          </div>
+          <input type="checkbox" id="qFullFeatures" checked onchange="toggleQuestFeaturesBox()">
+        </div>
+        <div id="qFeaturesPicker" style="display:none;padding:10px;border-radius:10px;background:rgba(2,6,23,0.55);border:1px solid var(--border);margin-bottom:10px;">
+          <div class="grid-3" style="gap:8px;">
+            <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:12.5px;color:var(--text);"><input type="checkbox" class="qFeatChk" value="spam" checked style="width:auto;"> 💬 Spam</label>
+            <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:12.5px;color:var(--text);"><input type="checkbox" class="qFeatChk" value="voice" checked style="width:auto;"> 🎙️ Treo Voice</label>
+            <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:12.5px;color:var(--text);"><input type="checkbox" class="qFeatChk" value="music" checked style="width:auto;"> 🎵 Xả Nhạc</label>
+            <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:12.5px;color:var(--text);"><input type="checkbox" class="qFeatChk" value="live_mic" checked style="width:auto;"> 🎤 Live Mic</label>
+            <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:12.5px;color:var(--text);"><input type="checkbox" class="qFeatChk" value="fake_game" checked style="width:auto;"> 🎮 Fake Game</label>
+            <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:12.5px;color:var(--text);"><input type="checkbox" class="qFeatChk" value="bot_nuke" style="width:auto;"> 🤖 Bot Nuke</label>
+            <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:12.5px;color:var(--text);"><input type="checkbox" class="qFeatChk" value="user_nuke" style="width:auto;"> 🔥 User Nuke</label>
+          </div>
+        </div>
+
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;">
+          <button class="btn-sm btn-green" style="padding:10px 18px;font-size:13px;" onclick="saveQuestAdminConfig()">💾 Lưu Toàn Bộ Cấu Hình Nhiệm Vụ</button>
+          <button class="btn-sm btn-orange" style="padding:10px 14px;" onclick="rotateQuestSecret()">🔄 Xoay Khóa Bí Mật Quest (Vô Hiệu Hóa Ticket Cũ)</button>
+        </div>
+      </div>
+
+      <div style="margin-top:14px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+          <div style="font-size:13.5px;font-weight:800;color:#e2e8f0;">📜 Nhật Ký Nhận Thưởng Nhiệm Vụ Gần Nhất</div>
+          <div style="display:flex;gap:6px;">
+            <button class="btn-sm btn-blue" onclick="loadQuestAdminData()">🔄 Làm Mới</button>
+            <button class="btn-sm btn-red" onclick="clearQuestLogs()">🗑️ Xóa Nhật Ký</button>
+          </div>
+        </div>
+        <div id="qLogsBox" style="max-height:320px;overflow-y:auto;border:1px solid var(--border);border-radius:12px;padding:10px;background:rgba(2,6,23,0.55);font-size:12px;">
+          <p style="color:var(--muted);text-align:center;">Đang tải...</p>
+        </div>
+      </div>
+    </div>
+  </div>
 </div>
 
 <div id="supCreatedKeysModal" class="qr-modal-backdrop" style="z-index:95;" onclick="if(event.target===this)closeSupCreatedKeysModal()">
@@ -3269,7 +3481,7 @@ function renderAdminDashboardPage(csrfToken) {
 
   let hasClearedAutofillOnce = false;
   function switchTab(t) {
-    ['gen','manage','sup','ota','tok','sec'].forEach(id => {
+    ['gen','manage','sup','quest','ota','tok','sec'].forEach(id => {
       document.getElementById('p' + id[0].toUpperCase() + id.slice(1)).style.display = (id === t) ? 'block' : 'none';
       document.getElementById('t' + id[0].toUpperCase() + id.slice(1)).className = (id === t) ? 'tab active' : 'tab';
     });
@@ -3281,6 +3493,7 @@ function renderAdminDashboardPage(csrfToken) {
       loadKeyList();
     }
     if (t === 'sup') loadSupportAdminData();
+    if (t === 'quest') loadQuestAdminData();
     if (t === 'ota') loadOtaAdminData();
     if (t === 'tok') loadTokenStatusList();
     if (t === 'sec') loadSecData();
@@ -4856,6 +5069,217 @@ function renderAdminDashboardPage(csrfToken) {
   async function clearAlerts() {
     const d = await api('/admin/security/clear_alerts', {});
     if (d.success) { toast('Đã xóa log cảnh báo!'); loadSecData(); }
+  }
+
+  function toggleQuestGmailMode() {
+    const mode = document.getElementById('qGmailMode').value;
+    document.getElementById('qGmailSmtpBox').style.display = (mode === 'gmail_smtp') ? 'block' : 'none';
+    document.getElementById('qGmailAppsScriptBox').style.display = (mode === 'apps_script') ? 'block' : 'none';
+    document.getElementById('qGmailOauthBox').style.display = (mode === 'gmail_oauth') ? 'block' : 'none';
+    document.getElementById('qGmailResendBox').style.display = (mode === 'resend') ? 'block' : 'none';
+  }
+
+  function toggleQuestFeaturesBox() {
+    const isFull = document.getElementById('qFullFeatures').checked;
+    document.getElementById('qFeaturesPicker').style.display = isFull ? 'none' : 'block';
+  }
+
+  function copyAppsScriptCode() {
+    const pre = document.getElementById('qAppsScriptPre');
+    if (!pre || !pre.textContent) return;
+    navigator.clipboard.writeText(pre.textContent).then(() => toast('📋 Đã copy code Google Apps Script!'));
+  }
+
+  async function loadQuestAdminData() {
+    try {
+      const d = await api('/admin/quest/get', {});
+      const cfg = d.config || {};
+      const st = d.stats || {};
+      document.getElementById('qStatInvites').textContent = st.total_invites || 0;
+      document.getElementById('qStatClaims').textContent = st.total_claims || 0;
+      document.getElementById('qStatKeys').textContent = st.total_keys_created || 0;
+      const badge = document.getElementById('qStatBadge');
+      if (cfg.enabled) {
+        badge.textContent = '🟢 ĐANG BẬT • MAX +1 GIỜ/LẦN';
+        badge.style.color = '#34d399';
+      } else {
+        badge.textContent = '⚪ ĐANG TẠM TẮT';
+        badge.style.color = '#94a3b8';
+      }
+      document.getElementById('qEnabled').checked = !!cfg.enabled;
+      document.getElementById('qBotToken').value = '';
+      document.getElementById('qBotMaskBadge').textContent = cfg.bot_token_set ? ('(Đã lưu: ' + escHtml(cfg.bot_token_mask || '••••') + ')') : '(Chưa cài)';
+      document.getElementById('qGuildId').value = cfg.discord_guild_id || '';
+      document.getElementById('qChannelId').value = cfg.discord_channel_id || '';
+      document.getElementById('qServerName').value = cfg.server_name_display || '';
+      document.getElementById('qInviteAge').value = cfg.invite_max_age_sec || 86400;
+
+      document.getElementById('qGmailMode').value = cfg.gmail_mode || 'gmail_smtp';
+      document.getElementById('qGmailUser').value = cfg.gmail_user || '';
+      document.getElementById('qSenderName').value = cfg.gmail_sender_name || 'Quoc Thang Studio';
+      document.getElementById('qGmailAppPass').value = '';
+      document.getElementById('qAppPassMaskBadge').textContent = cfg.gmail_app_password_set ? '(Đã lưu App Password)' : '(Chưa cài)';
+      document.getElementById('qAsUrl').value = cfg.gmail_apps_script_url || '';
+      document.getElementById('qAsUrlMaskBadge').textContent = cfg.gmail_apps_script_url ? '(Đã lưu)' : '';
+      document.getElementById('qAsSecret').value = '';
+      document.getElementById('qAsSecMaskBadge').textContent = cfg.gmail_apps_script_secret_set ? '(Đã lưu Secret)' : '';
+      document.getElementById('qOauthCid').value = cfg.gmail_oauth_client_id || '';
+      document.getElementById('qOauthSec').value = '';
+      document.getElementById('qOauthSecBadge').textContent = cfg.gmail_oauth_client_secret_set ? '(Đã lưu)' : '';
+      document.getElementById('qOauthRef').value = '';
+      document.getElementById('qOauthRefBadge').textContent = cfg.gmail_oauth_refresh_token_set ? '(Đã lưu)' : '';
+      document.getElementById('qResendKey').value = '';
+      document.getElementById('qResendMaskBadge').textContent = cfg.resend_api_key_set ? '(Đã lưu)' : '';
+      document.getElementById('qResendFrom').value = cfg.resend_from_email || '';
+      document.getElementById('qAppsScriptPre').textContent = d.apps_script_template || '';
+      toggleQuestGmailMode();
+
+      document.getElementById('qKeyPrefix').value = cfg.reward_key_prefix || 'QTNV';
+      document.getElementById('qMaxDaily').value = cfg.max_claims_per_day || 12;
+      document.getElementById('qCooldown').value = cfg.claim_cooldown_sec || 15;
+      document.getElementById('qMaxEmailKeys').value = cfg.max_keys_per_email || 1;
+      document.getElementById('qDesc').value = cfg.quest_description || '';
+
+      const af = Array.isArray(cfg.reward_allowed_features) ? cfg.reward_allowed_features : ['all'];
+      const isFull = af.includes('all');
+      document.getElementById('qFullFeatures').checked = isFull;
+      document.querySelectorAll('.qFeatChk').forEach(chk => {
+        chk.checked = isFull || af.includes(chk.value);
+      });
+      toggleQuestFeaturesBox();
+
+      const logs = Array.isArray(d.logs) ? d.logs : [];
+      const box = document.getElementById('qLogsBox');
+      if (!logs.length) {
+        box.innerHTML = '<p style="color:var(--muted);text-align:center;padding:12px;">Chưa có lượt nhận thưởng nào.</p>';
+      } else {
+        box.innerHTML = logs.map(item => {
+          const dt = item.ts ? new Date(item.ts).toLocaleString('vi-VN') : '';
+          const tag = item.mode === 'emailed_new_key'
+            ? '<span style="color:#a78bfa;font-weight:700;">📧 TẠO KEY 1H QUA GMAIL</span>'
+            : '<span style="color:#34d399;font-weight:700;">⚡ CỘNG +1 GIỜ VÀO KEY</span>';
+          return '<div style="padding:8px;border-bottom:1px solid rgba(148,163,184,0.12);display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;">'
+            + '<div>' + tag + ' • <span class="mono" style="color:#38bdf8;">' + escHtml(item.license_key || '') + '</span>'
+            + (item.email ? ' • Gmail: <b>' + escHtml(item.email) + '</b>' : '')
+            + ' • Invite: <span class="mono">' + escHtml(item.invite_code || '') + '</span> (Lượt #' + (item.claim_index || 1) + ')</div>'
+            + '<div style="color:var(--muted);font-size:11px;">' + escHtml(dt) + ' • IP: ' + escHtml(item.ip || '') + '</div>'
+            + '</div>';
+        }).join('');
+      }
+    } catch (e) {
+      if (e.message !== 'Unauthorized') toast(e.message || 'Lỗi tải cấu hình Nhiệm Vụ', true);
+    }
+  }
+
+  function buildQuestPayloadFromForm() {
+    const isFull = document.getElementById('qFullFeatures').checked;
+    const reward_allowed_features = isFull
+      ? ['all']
+      : Array.from(document.querySelectorAll('.qFeatChk:checked')).map(c => c.value);
+    return {
+      enabled: document.getElementById('qEnabled').checked,
+      discord_bot_token: document.getElementById('qBotToken').value.trim(),
+      discord_guild_id: document.getElementById('qGuildId').value.trim(),
+      discord_channel_id: document.getElementById('qChannelId').value.trim(),
+      server_name_display: document.getElementById('qServerName').value.trim(),
+      invite_max_age_sec: parseInt(document.getElementById('qInviteAge').value, 10) || 86400,
+      gmail_mode: document.getElementById('qGmailMode').value,
+      gmail_user: document.getElementById('qGmailUser').value.trim(),
+      gmail_sender_name: document.getElementById('qSenderName').value.trim(),
+      gmail_app_password: document.getElementById('qGmailAppPass').value.trim(),
+      gmail_apps_script_url: document.getElementById('qAsUrl').value.trim(),
+      gmail_apps_script_secret: document.getElementById('qAsSecret').value.trim(),
+      gmail_oauth_client_id: document.getElementById('qOauthCid').value.trim(),
+      gmail_oauth_client_secret: document.getElementById('qOauthSec').value.trim(),
+      gmail_oauth_refresh_token: document.getElementById('qOauthRef').value.trim(),
+      resend_api_key: document.getElementById('qResendKey').value.trim(),
+      resend_from_email: document.getElementById('qResendFrom').value.trim(),
+      reward_key_prefix: document.getElementById('qKeyPrefix').value.trim() || 'QTNV',
+      max_claims_per_day: parseInt(document.getElementById('qMaxDaily').value, 10) || 12,
+      claim_cooldown_sec: parseInt(document.getElementById('qCooldown').value, 10) || 15,
+      max_keys_per_email: parseInt(document.getElementById('qMaxEmailKeys').value, 10) || 1,
+      quest_description: document.getElementById('qDesc').value.trim(),
+      reward_allowed_features: reward_allowed_features.length ? reward_allowed_features : ['all'],
+    };
+  }
+
+  async function saveQuestAdminConfig() {
+    try {
+      const d = await api('/admin/quest/save', buildQuestPayloadFromForm());
+      if (d.success) {
+        toast('🎁 Đã lưu cấu hình Nhiệm Vụ Mời Bạn (Discord Bot + Gmail) thành công!');
+        loadQuestAdminData();
+      } else {
+        toast(d.error || 'Lỗi lưu cấu hình Nhiệm Vụ', true);
+      }
+    } catch (e) {
+      toast(e.message || 'Lỗi lưu cấu hình Nhiệm Vụ', true);
+    }
+  }
+
+  async function testQuestBot() {
+    const out = document.getElementById('qBotTestOut');
+    out.textContent = '⏳ Đang lưu & kiểm tra Bot Discord...';
+    out.style.color = '#38bdf8';
+    try {
+      await api('/admin/quest/save', buildQuestPayloadFromForm());
+      const d = await api('/admin/quest/test-bot', {});
+      if (d.success) {
+        out.textContent = '✅ ' + (d.message || 'Bot hoạt động tốt!');
+        out.style.color = '#34d399';
+        toast('🤖 Bot Discord kết nối thành công!');
+        loadQuestAdminData();
+      } else {
+        out.textContent = '❌ ' + (d.error || 'Lỗi kiểm tra Bot');
+        out.style.color = '#f87171';
+      }
+    } catch (e) {
+      out.textContent = '❌ ' + (e.message || 'Lỗi');
+      out.style.color = '#f87171';
+    }
+  }
+
+  async function testQuestEmail() {
+    const to = document.getElementById('qTestEmailTo').value.trim();
+    const out = document.getElementById('qEmailTestOut');
+    if (!to) { toast('Vui lòng nhập Gmail nhận thư test!', true); return; }
+    out.textContent = '⏳ Đang lưu & gửi email thử nghiệm...';
+    out.style.color = '#38bdf8';
+    try {
+      await api('/admin/quest/save', buildQuestPayloadFromForm());
+      const d = await api('/admin/quest/test-email', { to_email: to });
+      if (d.success) {
+        out.textContent = '✅ ' + (d.message || 'Đã gửi email thử nghiệm thành công!');
+        out.style.color = '#34d399';
+        toast('📧 Đã gửi Gmail thử nghiệm thành công!');
+        loadQuestAdminData();
+      } else {
+        out.textContent = '❌ ' + (d.error || 'Gửi email thất bại');
+        out.style.color = '#f87171';
+      }
+    } catch (e) {
+      out.textContent = '❌ ' + (e.message || 'Lỗi gửi email');
+      out.style.color = '#f87171';
+    }
+  }
+
+  async function rotateQuestSecret() {
+    if (!confirm('Xoay khóa bí mật Quest sẽ vô hiệu hóa toàn bộ claim_ticket đang tồn tại. Tiếp tục?')) return;
+    try {
+      const d = await api('/admin/quest/rotate-secret', {});
+      if (d.success) toast('🔄 Đã xoay khóa bí mật Quest thành công!');
+    } catch (e) {
+      toast(e.message || 'Lỗi xoay khóa', true);
+    }
+  }
+
+  async function clearQuestLogs() {
+    try {
+      const d = await api('/admin/quest/clear-logs', {});
+      if (d.success) { toast('🗑️ Đã xóa nhật ký Nhiệm Vụ!'); loadQuestAdminData(); }
+    } catch (e) {
+      toast(e.message || 'Lỗi xóa nhật ký', true);
+    }
   }
 
   async function doLogout() {
@@ -9747,6 +10171,1351 @@ async function handleAdminOtaSave(req, env) {
   return json({ success: true, ota, updated_devices_count: updatedCount });
 }
 
+// ============================================================================
+// INVITE QUEST SYSTEM: MỜI BẠN VÀO SERVER DISCORD (+1 GIỜ / NGƯỜI) + GỬI KEY QUA GMAIL
+// BẢO MẬT CHỐNG LỘ API:
+//   1) Toàn bộ Bot Token Discord, Gmail Credentials, logic tạo/cộng key chỉ ở trên CLF.
+//   2) Trần cứng tuyệt đối QUEST_REWARD_PER_CLAIM_MS = 3,600,000 ms (MAX 1 GIỜ / LẦN).
+//   3) Xác thực lượt mời trực tiếp qua Discord Bot API (không tin bất kỳ số liệu nào từ client).
+//   4) 2-Step Server-Signed One-Time Claim Ticket (ký bằng quest_secret chỉ lưu trên CLF)
+//      + Header X-QT-Quest-Proof + Layer 4 X-QT-Proof (khi đã đăng nhập) + Layer 5 Code Seal
+//      + IP Hash binding + Single-use anti-replay + Atomic lock + Cooldown + Daily Cap.
+// ============================================================================
+const QUEST_REWARD_PER_CLAIM_MS = 60 * 60 * 1000; // CỨNG TUYỆT ĐỐI 1 GIỜ / LẦN NHẬN!
+const QUEST_TICKET_TTL_MS = 120 * 1000;           // Claim ticket sống tối đa 120 giây
+const MEM_USED_QUEST_TICKETS = new Map();         // tid -> expMs
+const MEM_QUEST_RL = new Map();                   // ip/mid -> { count, windowStart }
+let MEM_QUEST_SETTINGS = null;
+let MEM_QUEST_SETTINGS_EXP = 0;
+
+const DEFAULT_QUEST_SETTINGS = {
+  enabled: false,
+  discord_bot_token: "",
+  discord_guild_id: "",
+  discord_channel_id: "",
+  server_name_display: "Quoc Thang Community",
+  invite_max_age_sec: 86400,
+  gmail_mode: "gmail_smtp", // gmail_smtp | apps_script | gmail_oauth | resend
+  gmail_user: "",
+  gmail_sender_name: "Quoc Thang Studio",
+  gmail_app_password: "",
+  gmail_apps_script_url: "",
+  gmail_apps_script_secret: "",
+  gmail_oauth_client_id: "",
+  gmail_oauth_client_secret: "",
+  gmail_oauth_refresh_token: "",
+  resend_api_key: "",
+  resend_from_email: "",
+  reward_key_prefix: "QTNV",
+  reward_allowed_features: ["all"],
+  max_claims_per_day: 12,
+  claim_cooldown_sec: 15,
+  max_keys_per_email: 1,
+  quest_description: "Tạo link mời riêng, mời bạn bè vào Server Discord để nhận ngay +1 giờ dùng App cho mỗi người (chưa có Key sẽ nhận Key 1 giờ tự động qua Gmail).",
+  quest_secret: "",
+};
+
+const QUEST_APPS_SCRIPT_TEMPLATE = `function doPost(e) {
+  var SECRET = "THAY_BANG_MA_SECRET_CUA_BAN";
+  try {
+    var d = JSON.parse(e.postData.contents);
+    if (!d || d.secret !== SECRET) {
+      return ContentService.createTextOutput(JSON.stringify({ ok: false, error: "Forbidden" }))
+        .setMimeType(ContentService.MimeType.JSON);
+    }
+    GmailApp.sendEmail(d.to, d.subject, d.text || "License Key", {
+      name: d.fromName || "Quoc Thang Studio",
+      htmlBody: d.html || d.text || ""
+    });
+    return ContentService.createTextOutput(JSON.stringify({ ok: true }))
+      .setMimeType(ContentService.MimeType.JSON);
+  } catch (err) {
+    return ContentService.createTextOutput(JSON.stringify({ ok: false, error: String(err) }))
+      .setMimeType(ContentService.MimeType.JSON);
+  }
+}`;
+
+function maskSecretStr(s) {
+  const clean = String(s || "").trim();
+  if (!clean) return "";
+  if (clean.length <= 8) return "••••";
+  return clean.slice(0, 4) + "••••" + clean.slice(-4);
+}
+
+function maskLicenseKeyStr(k) {
+  const clean = String(k || "").trim();
+  const parts = clean.split("-");
+  if (parts.length >= 4) return `${parts[0]}-•••••-•••••-${parts[parts.length - 1]}`;
+  if (clean.length > 8) return clean.slice(0, 4) + "••••" + clean.slice(-4);
+  return "••••";
+}
+
+function maskEmailStr(email) {
+  const clean = String(email || "").trim().toLowerCase();
+  const at = clean.indexOf("@");
+  if (at <= 0) return clean;
+  const local = clean.slice(0, at);
+  const dom = clean.slice(at + 1);
+  const vis = local.length <= 2 ? local[0] : local.slice(0, 2);
+  return `${vis}***@${dom}`;
+}
+
+function validateAndCanonicalizeGmail(raw) {
+  const clean = String(raw || "").trim().toLowerCase();
+  const m = clean.match(/^([a-z0-9._%+-]{3,64})@(gmail\.com|googlemail\.com)$/);
+  if (!m) return null;
+  let local = m[1];
+  if (local.startsWith(".") || local.endsWith(".") || local.includes("..")) return null;
+  const plusIdx = local.indexOf("+");
+  const baseLocal = (plusIdx >= 0 ? local.slice(0, plusIdx) : local).replace(/\./g, "");
+  if (baseLocal.length < 3) return null;
+  return { email: clean, canonical: `${baseLocal}@gmail.com` };
+}
+
+function normalizeDiscordBotToken(raw) {
+  return String(raw || "").trim().replace(/^Bot\s+/i, "").trim();
+}
+
+function todayUtcDateKey() {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function checkQuestRateLimit(bucketKey, maxPerWindow = 18, windowMs = 60000) {
+  const now = nowMs();
+  if (MEM_QUEST_RL.size > 4000) {
+    for (const [k, v] of MEM_QUEST_RL.entries()) {
+      if (now - v.windowStart > windowMs) MEM_QUEST_RL.delete(k);
+    }
+  }
+  const cur = MEM_QUEST_RL.get(bucketKey);
+  if (!cur || now - cur.windowStart > windowMs) {
+    MEM_QUEST_RL.set(bucketKey, { count: 1, windowStart: now });
+    return true;
+  }
+  if (cur.count >= maxPerWindow) return false;
+  cur.count += 1;
+  return true;
+}
+
+async function getQuestSettings(env, forceReload = false) {
+  const now = nowMs();
+  if (!forceReload && MEM_QUEST_SETTINGS && now < MEM_QUEST_SETTINGS_EXP) {
+    return MEM_QUEST_SETTINGS;
+  }
+  const raw = await sysGetRaw(env, "QUEST:SETTINGS");
+  let parsed = {};
+  try { parsed = raw ? JSON.parse(raw) : {}; } catch { parsed = {}; }
+  const merged = { ...DEFAULT_QUEST_SETTINGS, ...(parsed && typeof parsed === "object" ? parsed : {}) };
+  merged.reward_allowed_features = normalizeAllowedFeatures(merged.reward_allowed_features);
+  merged.max_claims_per_day = Math.min(24, Math.max(1, parseInt(merged.max_claims_per_day, 10) || 12));
+  merged.claim_cooldown_sec = Math.min(600, Math.max(10, parseInt(merged.claim_cooldown_sec, 10) || 15));
+  merged.max_keys_per_email = Math.min(5, Math.max(1, parseInt(merged.max_keys_per_email, 10) || 1));
+  merged.invite_max_age_sec = Math.min(604800, Math.max(3600, parseInt(merged.invite_max_age_sec, 10) || 86400));
+  if (!merged.quest_secret || merged.quest_secret.length < 32) {
+    merged.quest_secret = toHex(crypto.getRandomValues(new Uint8Array(32)));
+    await sysPutRaw(env, "QUEST:SETTINGS", JSON.stringify(merged), { bestEffort: true });
+  }
+  MEM_QUEST_SETTINGS = merged;
+  MEM_QUEST_SETTINGS_EXP = now + 15000;
+  return merged;
+}
+
+async function saveQuestSettings(env, incoming) {
+  const cur = await getQuestSettings(env, true);
+  const next = { ...cur };
+  if (typeof incoming.enabled === "boolean") next.enabled = incoming.enabled;
+  if (typeof incoming.discord_bot_token === "string" && incoming.discord_bot_token.trim()) {
+    next.discord_bot_token = normalizeDiscordBotToken(incoming.discord_bot_token);
+  }
+  if (typeof incoming.discord_guild_id === "string") next.discord_guild_id = incoming.discord_guild_id.trim();
+  if (typeof incoming.discord_channel_id === "string") next.discord_channel_id = incoming.discord_channel_id.trim();
+  if (typeof incoming.server_name_display === "string") next.server_name_display = incoming.server_name_display.trim().slice(0, 80);
+  if (incoming.invite_max_age_sec !== undefined) {
+    next.invite_max_age_sec = Math.min(604800, Math.max(3600, parseInt(incoming.invite_max_age_sec, 10) || 86400));
+  }
+  if (typeof incoming.gmail_mode === "string" && ["gmail_smtp", "apps_script", "gmail_oauth", "resend"].includes(incoming.gmail_mode)) {
+    next.gmail_mode = incoming.gmail_mode;
+  }
+  if (typeof incoming.gmail_user === "string") next.gmail_user = incoming.gmail_user.trim();
+  if (typeof incoming.gmail_sender_name === "string") next.gmail_sender_name = incoming.gmail_sender_name.trim().slice(0, 80) || "Quoc Thang Studio";
+  if (typeof incoming.gmail_app_password === "string" && incoming.gmail_app_password.trim()) {
+    next.gmail_app_password = incoming.gmail_app_password.replace(/\s+/g, "").trim();
+  }
+  if (typeof incoming.gmail_apps_script_url === "string") next.gmail_apps_script_url = incoming.gmail_apps_script_url.trim();
+  if (typeof incoming.gmail_apps_script_secret === "string" && incoming.gmail_apps_script_secret.trim()) {
+    next.gmail_apps_script_secret = incoming.gmail_apps_script_secret.trim();
+  }
+  if (typeof incoming.gmail_oauth_client_id === "string") next.gmail_oauth_client_id = incoming.gmail_oauth_client_id.trim();
+  if (typeof incoming.gmail_oauth_client_secret === "string" && incoming.gmail_oauth_client_secret.trim()) {
+    next.gmail_oauth_client_secret = incoming.gmail_oauth_client_secret.trim();
+  }
+  if (typeof incoming.gmail_oauth_refresh_token === "string" && incoming.gmail_oauth_refresh_token.trim()) {
+    next.gmail_oauth_refresh_token = incoming.gmail_oauth_refresh_token.trim();
+  }
+  if (typeof incoming.resend_api_key === "string" && incoming.resend_api_key.trim()) {
+    next.resend_api_key = incoming.resend_api_key.trim();
+  }
+  if (typeof incoming.resend_from_email === "string") next.resend_from_email = incoming.resend_from_email.trim();
+  if (typeof incoming.reward_key_prefix === "string" && incoming.reward_key_prefix.trim()) {
+    next.reward_key_prefix = incoming.reward_key_prefix.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6) || "QTNV";
+  }
+  if (Array.isArray(incoming.reward_allowed_features)) {
+    next.reward_allowed_features = normalizeAllowedFeatures(incoming.reward_allowed_features);
+  }
+  if (incoming.max_claims_per_day !== undefined) {
+    next.max_claims_per_day = Math.min(24, Math.max(1, parseInt(incoming.max_claims_per_day, 10) || 12));
+  }
+  if (incoming.claim_cooldown_sec !== undefined) {
+    next.claim_cooldown_sec = Math.min(600, Math.max(10, parseInt(incoming.claim_cooldown_sec, 10) || 15));
+  }
+  if (incoming.max_keys_per_email !== undefined) {
+    next.max_keys_per_email = Math.min(5, Math.max(1, parseInt(incoming.max_keys_per_email, 10) || 1));
+  }
+  if (typeof incoming.quest_description === "string") {
+    next.quest_description = incoming.quest_description.trim().slice(0, 300) || DEFAULT_QUEST_SETTINGS.quest_description;
+  }
+  if (incoming._rotate_secret === true || !next.quest_secret) {
+    next.quest_secret = toHex(crypto.getRandomValues(new Uint8Array(32)));
+  }
+  await sysPutRaw(env, "QUEST:SETTINGS", JSON.stringify(next), { bestEffort: false });
+  MEM_QUEST_SETTINGS = next;
+  MEM_QUEST_SETTINGS_EXP = nowMs() + 15000;
+  return next;
+}
+
+async function getQuestRecord(env, machineId) {
+  const mid = String(machineId || "").trim();
+  if (!mid) return null;
+  const db = await ensureD1(env);
+  if (db) {
+    const row = await db.prepare("SELECT data FROM quest_records WHERE machine_id = ?1").bind(mid).first();
+    if (row && row.data) {
+      try { return JSON.parse(row.data); } catch {}
+    }
+  }
+  const raw = await sysGetRaw(env, `QUEST:REC:${mid}`);
+  if (!raw) return null;
+  try { return JSON.parse(raw); } catch { return null; }
+}
+
+async function putQuestRecord(env, machineId, rec) {
+  const mid = String(machineId || "").trim();
+  if (!mid) return;
+  const str = JSON.stringify(rec);
+  const db = await ensureD1(env);
+  if (db) {
+    await db.prepare("INSERT OR REPLACE INTO quest_records (machine_id, data, updated_at) VALUES (?1, ?2, ?3)")
+      .bind(mid, str, nowMs()).run();
+    return;
+  }
+  await sysPutRaw(env, `QUEST:REC:${mid}`, str, { bestEffort: false });
+}
+
+async function getQuestStats(env) {
+  const raw = await sysGetRaw(env, "QUEST:STATS");
+  try {
+    const o = raw ? JSON.parse(raw) : {};
+    return {
+      total_invites: Number(o.total_invites || 0),
+      total_claims: Number(o.total_claims || 0),
+      total_keys_created: Number(o.total_keys_created || 0),
+    };
+  } catch {
+    return { total_invites: 0, total_claims: 0, total_keys_created: 0 };
+  }
+}
+
+async function bumpQuestStats(env, { invites = 0, claims = 0, keysCreated = 0 } = {}) {
+  const st = await getQuestStats(env);
+  st.total_invites += invites;
+  st.total_claims += claims;
+  st.total_keys_created += keysCreated;
+  await sysPutRaw(env, "QUEST:STATS", JSON.stringify(st), { bestEffort: true });
+}
+
+async function getQuestLogs(env) {
+  const raw = await sysGetRaw(env, "QUEST:LOGS");
+  try {
+    const arr = raw ? JSON.parse(raw) : [];
+    return Array.isArray(arr) ? arr : [];
+  } catch {
+    return [];
+  }
+}
+
+async function appendQuestLog(env, entry) {
+  const logs = await getQuestLogs(env);
+  logs.unshift({ ts: nowMs(), ...entry });
+  if (logs.length > 150) logs.length = 150;
+  await sysPutRaw(env, "QUEST:LOGS", JSON.stringify(logs), { bestEffort: true });
+}
+
+async function getQuestEmailKeyCount(env, canonicalEmail) {
+  const h = (await sha256Hex(`QUEST_EMAIL:${canonicalEmail}`)).slice(0, 32);
+  const raw = await sysGetRaw(env, `QUEST:EMAIL:${h}`);
+  return parseInt(raw || "0", 10) || 0;
+}
+
+async function incrementQuestEmailKeyCount(env, canonicalEmail) {
+  const h = (await sha256Hex(`QUEST_EMAIL:${canonicalEmail}`)).slice(0, 32);
+  const cur = await getQuestEmailKeyCount(env, canonicalEmail);
+  await sysPutRaw(env, `QUEST:EMAIL:${h}`, String(cur + 1), { bestEffort: true });
+}
+
+// ---------- Server-Only Discord Bot Invite API Helpers ----------
+async function discordBotFetch(botToken, path, { method = "GET", body = null } = {}) {
+  const cleanTok = normalizeDiscordBotToken(botToken);
+  if (!cleanTok) return { ok: false, status: 0, error: "Chưa cấu hình Discord Bot Token trong Admin." };
+  const headers = {
+    "Authorization": `Bot ${cleanTok}`,
+    "User-Agent": "QuocThangStudioBot/2.0",
+  };
+  let payloadStr = undefined;
+  if (body != null) {
+    headers["Content-Type"] = "application/json";
+    payloadStr = JSON.stringify(body);
+  }
+  try {
+    const resp = await fetch(`https://discord.com/api/v10${path}`, {
+      method,
+      headers,
+      body: payloadStr,
+    });
+    const text = await resp.text();
+    let data = null;
+    try { data = JSON.parse(text); } catch {}
+    if (!resp.ok) {
+      const dMsg = (data && (data.message || data.error)) ? data.message || data.error : `HTTP ${resp.status}`;
+      return { ok: false, status: resp.status, data, error: `Discord API (${resp.status}): ${dMsg}` };
+    }
+    return { ok: true, status: resp.status, data };
+  } catch (err) {
+    return { ok: false, status: 0, error: `Lỗi kết nối Discord API: ${err.message}` };
+  }
+}
+
+async function discordCreateUniqueInvite(cfg) {
+  if (!cfg.discord_bot_token || !cfg.discord_channel_id) {
+    return { ok: false, error: "Admin chưa cài đặt Discord Bot Token hoặc Channel ID." };
+  }
+  const res = await discordBotFetch(cfg.discord_bot_token, `/channels/${cfg.discord_channel_id}/invites`, {
+    method: "POST",
+    body: {
+      max_age: cfg.invite_max_age_sec || 86400,
+      max_uses: 0,
+      temporary: false,
+      unique: true,
+    },
+  });
+  if (!res.ok || !res.data || !res.data.code) {
+    return { ok: false, error: res.error || "Bot Discord không tạo được link mời (kiểm tra quyền Create Instant Invite)." };
+  }
+  const code = String(res.data.code);
+  const guildId = (res.data.guild && res.data.guild.id) || cfg.discord_guild_id || "";
+  const guildName = (res.data.guild && res.data.guild.name) || cfg.server_name_display || "";
+  const expiresAt = res.data.expires_at ? Date.parse(res.data.expires_at) : (nowMs() + (cfg.invite_max_age_sec || 86400) * 1000);
+  return {
+    ok: true,
+    code,
+    invite_url: `https://discord.gg/${code}`,
+    guild_id: guildId,
+    guild_name: guildName,
+    expires_at: isNaN(expiresAt) ? (nowMs() + 86400000) : expiresAt,
+  };
+}
+
+async function discordFetchInviteUses(cfg, inviteCode, guildIdOverride = "", channelIdOverride = "") {
+  const chId = channelIdOverride || cfg.discord_channel_id;
+  const gId = guildIdOverride || cfg.discord_guild_id;
+  let lastErr = "";
+
+  if (chId) {
+    const chRes = await discordBotFetch(cfg.discord_bot_token, `/channels/${chId}/invites`);
+    if (chRes.ok && Array.isArray(chRes.data)) {
+      const hit = chRes.data.find(x => x && x.code === inviteCode);
+      if (hit) {
+        return {
+          ok: true,
+          found: true,
+          uses: Math.max(0, parseInt(hit.uses, 10) || 0),
+          max_uses: parseInt(hit.max_uses, 10) || 0,
+          expires_at: hit.expires_at ? Date.parse(hit.expires_at) : null,
+        };
+      }
+      if (!gId) return { ok: true, found: false, uses: 0 };
+    } else if (!chRes.ok) {
+      lastErr = chRes.error || "";
+    }
+  }
+
+  if (gId) {
+    const gRes = await discordBotFetch(cfg.discord_bot_token, `/guilds/${gId}/invites`);
+    if (gRes.ok && Array.isArray(gRes.data)) {
+      const hit = gRes.data.find(x => x && x.code === inviteCode);
+      if (hit) {
+        return {
+          ok: true,
+          found: true,
+          uses: Math.max(0, parseInt(hit.uses, 10) || 0),
+          max_uses: parseInt(hit.max_uses, 10) || 0,
+          expires_at: hit.expires_at ? Date.parse(hit.expires_at) : null,
+        };
+      }
+      return { ok: true, found: false, uses: 0 };
+    } else if (!gRes.ok) {
+      lastErr = gRes.error || lastErr;
+    }
+  }
+
+  return { ok: false, found: false, uses: 0, error: lastErr || "Bot thiếu quyền Manage Channels hoặc Manage Server để đọc lượt mời." };
+}
+
+// ---------- Server-Only Gmail Delivery Engine (SMTPS TLS 465 / Apps Script / OAuth2 / Resend) ----------
+function wrapBase64Lines(b64, lineLen = 76) {
+  let out = "";
+  for (let i = 0; i < b64.length; i += lineLen) {
+    out += b64.slice(i, i + lineLen) + "\r\n";
+  }
+  return out.replace(/\r\n$/, "");
+}
+
+function encodeMimeHeaderUtf8(str) {
+  return `=?UTF-8?B?${uint8ToBase64(enc.encode(String(str || "")))}?=`;
+}
+
+function buildRfc2822Mime({ fromEmail, fromName, toEmail, subject, textBody, htmlBody }) {
+  const boundary = "QT_MIME_" + toHex(crypto.getRandomValues(new Uint8Array(8)));
+  const safeFromName = encodeMimeHeaderUtf8(fromName || "Quoc Thang Studio");
+  const safeSubject = encodeMimeHeaderUtf8(subject);
+  const textB64 = wrapBase64Lines(uint8ToBase64(enc.encode(textBody)));
+  const htmlB64 = wrapBase64Lines(uint8ToBase64(enc.encode(htmlBody)));
+  const dateHeader = new Date().toUTCString();
+  const msgId = `<${toHex(crypto.getRandomValues(new Uint8Array(10)))}@quocthangstudio.local>`;
+  return [
+    `From: ${safeFromName} <${fromEmail}>`,
+    `To: <${toEmail}>`,
+    `Subject: ${safeSubject}`,
+    `Date: ${dateHeader}`,
+    `Message-ID: ${msgId}`,
+    `MIME-Version: 1.0`,
+    `Content-Type: multipart/alternative; boundary="${boundary}"`,
+    ``,
+    `--${boundary}`,
+    `Content-Type: text/plain; charset="UTF-8"`,
+    `Content-Transfer-Encoding: base64`,
+    ``,
+    textB64,
+    ``,
+    `--${boundary}`,
+    `Content-Type: text/html; charset="UTF-8"`,
+    `Content-Transfer-Encoding: base64`,
+    ``,
+    htmlB64,
+    ``,
+    `--${boundary}--`,
+    ``,
+  ].join("\r\n");
+}
+
+async function sendGmailViaSmtpTls(cfg, { toEmail, subject, textBody, htmlBody }) {
+  const user = String(cfg.gmail_user || "").trim();
+  const pass = String(cfg.gmail_app_password || "").replace(/\s+/g, "").trim();
+  if (!user || !pass) {
+    return { ok: false, error: "Admin chưa nhập Gmail hoặc Mật khẩu ứng dụng (App Password 16 ký tự)." };
+  }
+  let connectFn;
+  try {
+    const mod = await import("cloudflare:sockets");
+    connectFn = mod.connect;
+  } catch {
+    return { ok: false, error: "Môi trường hiện tại không hỗ trợ cloudflare:sockets. Hãy chuyển sang phương thức Google Apps Script Bridge trong Admin!" };
+  }
+
+  let socket = null;
+  let reader = null;
+  let writer = null;
+  try {
+    socket = connectFn({ hostname: "smtp.gmail.com", port: 465 }, { secureTransport: "on" });
+    await socket.opened;
+    reader = socket.readable.getReader();
+    writer = socket.writable.getWriter();
+
+    let buf = "";
+    async function readSmtpReply() {
+      const deadline = nowMs() + 12000;
+      while (nowMs() < deadline) {
+        const lines = buf.split("\r\n");
+        for (let i = 0; i < lines.length - 1; i++) {
+          if (/^\d{3} /.test(lines[i])) {
+            const full = lines.slice(0, i + 1).join("\r\n");
+            buf = lines.slice(i + 1).join("\r\n");
+            return { code: parseInt(lines[i].slice(0, 3), 10), text: full };
+          }
+        }
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        buf += dec.decode(chunk.value, { stream: true });
+      }
+      throw new Error("SMTP timeout / phản hồi không hoàn chỉnh");
+    }
+
+    async function sendCmd(cmd, expectCodes) {
+      await writer.write(enc.encode(cmd + "\r\n"));
+      const r = await readSmtpReply();
+      if (!expectCodes.includes(r.code)) {
+        throw new Error(`SMTP ${r.code}: ${r.text}`);
+      }
+      return r;
+    }
+
+    const greet = await readSmtpReply();
+    if (greet.code !== 220) throw new Error(`SMTP greeting ${greet.code}: ${greet.text}`);
+    await sendCmd("EHLO quocthang.studio", [250]);
+    await sendCmd("AUTH LOGIN", [334]);
+    await sendCmd(uint8ToBase64(enc.encode(user)), [334]);
+    await sendCmd(uint8ToBase64(enc.encode(pass)), [235]);
+    await sendCmd(`MAIL FROM:<${user}>`, [250]);
+    await sendCmd(`RCPT TO:<${toEmail}>`, [250, 251]);
+    await sendCmd("DATA", [354]);
+
+    const mime = buildRfc2822Mime({
+      fromEmail: user,
+      fromName: cfg.gmail_sender_name || "Quoc Thang Studio",
+      toEmail,
+      subject,
+      textBody,
+      htmlBody,
+    }).replace(/^\./gm, "..");
+    await writer.write(enc.encode(mime + "\r\n.\r\n"));
+    const dataRes = await readSmtpReply();
+    if (dataRes.code !== 250) throw new Error(`SMTP DATA ${dataRes.code}: ${dataRes.text}`);
+    try { await sendCmd("QUIT", [221]); } catch {}
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: `Lỗi Gmail SMTP: ${err.message}` };
+  } finally {
+    try { if (reader) await reader.cancel(); } catch {}
+    try { if (writer) await writer.close(); } catch {}
+    try { if (socket) await socket.close(); } catch {}
+  }
+}
+
+async function sendGmailViaAppsScript(cfg, { toEmail, subject, textBody, htmlBody }) {
+  const url = String(cfg.gmail_apps_script_url || "").trim();
+  const secret = String(cfg.gmail_apps_script_secret || "").trim();
+  if (!url) return { ok: false, error: "Admin chưa nhập Google Apps Script Web App URL." };
+  try {
+    const resp = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      redirect: "follow",
+      body: JSON.stringify({
+        secret,
+        to: toEmail,
+        subject,
+        text: textBody,
+        html: htmlBody,
+        fromName: cfg.gmail_sender_name || "Quoc Thang Studio",
+      }),
+    });
+    const txt = await resp.text();
+    let d = null;
+    try { d = JSON.parse(txt); } catch {}
+    if (!resp.ok || (d && d.ok === false)) {
+      return { ok: false, error: (d && d.error) ? `Apps Script: ${d.error}` : `Apps Script HTTP ${resp.status}` };
+    }
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: `Lỗi kết nối Google Apps Script: ${err.message}` };
+  }
+}
+
+async function sendGmailViaOAuth(cfg, { toEmail, subject, textBody, htmlBody }) {
+  if (!cfg.gmail_user || !cfg.gmail_oauth_client_id || !cfg.gmail_oauth_client_secret || !cfg.gmail_oauth_refresh_token) {
+    return { ok: false, error: "Thiếu thông tin Gmail OAuth2 (Gmail / Client ID / Client Secret / Refresh Token)." };
+  }
+  try {
+    const tokResp = await fetch("https://oauth2.googleapis.com/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        client_id: cfg.gmail_oauth_client_id,
+        client_secret: cfg.gmail_oauth_client_secret,
+        refresh_token: cfg.gmail_oauth_refresh_token,
+        grant_type: "refresh_token",
+      }).toString(),
+    });
+    const tokJson = await tokResp.json().catch(() => ({}));
+    if (!tokResp.ok || !tokJson.access_token) {
+      return { ok: false, error: `Gmail OAuth2 lỗi token: ${tokJson.error_description || tokJson.error || tokResp.status}` };
+    }
+    const mime = buildRfc2822Mime({
+      fromEmail: cfg.gmail_user,
+      fromName: cfg.gmail_sender_name || "Quoc Thang Studio",
+      toEmail,
+      subject,
+      textBody,
+      htmlBody,
+    });
+    const rawB64Url = uint8ToBase64(enc.encode(mime)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    const sendResp = await fetch("https://gmail.googleapis.com/gmail/v1/users/me/messages/send", {
+      method: "POST",
+      headers: {
+        "Authorization": `Bearer ${tokJson.access_token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ raw: rawB64Url }),
+    });
+    if (!sendResp.ok) {
+      const errTxt = await sendResp.text();
+      return { ok: false, error: `Gmail API (${sendResp.status}): ${errTxt.slice(0, 180)}` };
+    }
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: `Lỗi Gmail OAuth2: ${err.message}` };
+  }
+}
+
+async function sendGmailViaResend(cfg, { toEmail, subject, textBody, htmlBody }) {
+  if (!cfg.resend_api_key) return { ok: false, error: "Admin chưa nhập Resend API Key." };
+  const fromEmail = cfg.resend_from_email || cfg.gmail_user || "onboarding@resend.dev";
+  const fromName = cfg.gmail_sender_name || "Quoc Thang Studio";
+  try {
+    const resp = await fetch("https://api.resend.com/emails", {
+      method: "POST",
+      headers: {
+        "Authorization": `Bearer ${cfg.resend_api_key}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        from: `${fromName} <${fromEmail}>`,
+        to: [toEmail],
+        subject,
+        text: textBody,
+        html: htmlBody,
+      }),
+    });
+    const d = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      return { ok: false, error: `Resend (${resp.status}): ${d.message || d.error || "Gửi thất bại"}` };
+    }
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: `Lỗi Resend API: ${err.message}` };
+  }
+}
+
+async function sendQuestRewardEmail(cfg, { toEmail, licenseKey, allowedFeaturesLabel, inviteCode, isTest = false }) {
+  const brand = cfg.gmail_sender_name || "Quoc Thang Studio";
+  const subject = isTest
+    ? `[${brand}] Kiểm tra cấu hình Gmail thành công!`
+    : `🎁 Key Miễn Phí 1 Giờ Của Bạn Từ Nhiệm Vụ Mời Bạn — ${brand}`;
+  const textBody = isTest
+    ? `Xin chào,\n\nCấu hình Gmail của ${brand} trên Cloudflare Worker đã hoạt động thành công!\nThời gian kiểm tra: ${new Date().toLocaleString("vi-VN")}`
+    : `Chúc mừng bạn đã hoàn thành nhiệm vụ mời bạn vào server ${cfg.server_name_display || brand}!\n\n`
+      + `🔑 MÃ LICENSE KEY CỦA BẠN: ${licenseKey}\n`
+      + `⏳ Thời hạn: 1 Giờ (tính từ lúc bạn nhập Key kích hoạt trong App)\n`
+      + `🧩 Chức năng: ${allowedFeaturesLabel || "Full Tất Cả Chức Năng"}\n`
+      + `🔗 Mã mời: ${inviteCode || "-"}\n\n`
+      + `Hãy mở App -> dán mã Key trên để kích hoạt ngay.\nMời thêm bạn bè trong App để được cộng trực tiếp +1 giờ mỗi người!\n\n— ${brand}`;
+
+  const htmlBody = isTest
+    ? `<div style="font-family:Segoe UI,Arial,sans-serif;background:#0f172a;color:#f8fafc;padding:24px;border-radius:14px;max-width:520px;margin:auto;">
+        <h2 style="color:#38bdf8;margin-top:0;">✅ Kết Nối Gmail Thành Công!</h2>
+        <p style="color:#cbd5e1;">Hệ thống gửi License Key tự động cho <b>${brand}</b> đã sẵn sàng hoạt động 100% trên Cloudflare Worker.</p>
+      </div>`
+    : `<div style="font-family:Segoe UI,Arial,sans-serif;background:#0b1120;color:#f8fafc;padding:26px;border-radius:16px;max-width:540px;margin:auto;border:1px solid #1e293b;">
+        <div style="text-align:center;margin-bottom:18px;">
+          <div style="display:inline-block;background:linear-gradient(135deg,#38bdf8,#a855f7);color:#fff;font-weight:900;padding:8px 16px;border-radius:999px;font-size:12px;">🎁 PHẦN THƯỞNG NHIỆM VỤ MỜI BẠN</div>
+          <h2 style="color:#ffffff;margin:12px 0 4px;">Chúc Mừng! Key 1 Giờ Của Bạn Đã Sẵn Sàng</h2>
+          <p style="color:#94a3b8;font-size:13px;margin:0;">Cảm ơn bạn đã mời bạn bè tham gia server <b>${cfg.server_name_display || brand}</b></p>
+        </div>
+        <div style="background:#111827;border:1px dashed #38bdf8;border-radius:14px;padding:18px;text-align:center;margin:16px 0;">
+          <div style="color:#94a3b8;font-size:11px;letter-spacing:1.2px;text-transform:uppercase;margin-bottom:6px;">LICENSE KEY CỦA BẠN</div>
+          <div style="font-family:Consolas,Menlo,monospace;font-size:21px;font-weight:900;color:#34d399;letter-spacing:1.2px;user-select:all;">${licenseKey}</div>
+        </div>
+        <div style="background:#0f172a;border-radius:12px;padding:14px;font-size:13px;color:#cbd5e1;line-height:1.7;">
+          <div>⏳ <b>Thời hạn:</b> 1 Giờ (chỉ bắt đầu đếm giờ khi bạn kích hoạt trong App)</div>
+          <div>🧩 <b>Gói chức năng:</b> ${allowedFeaturesLabel || "Full Tất Cả Chức Năng"}</div>
+          <div>💡 <b>Mẹo nhận thêm giờ:</b> Sau khi đăng nhập Key vào App, bạn có thể tiếp tục dùng link mời để được cộng thẳng <b>+1 giờ / người</b> vào chính Key này!</div>
+        </div>
+        <p style="color:#64748b;font-size:11px;text-align:center;margin-top:18px;">Email tự động từ ${brand} • Không chia sẻ Key này cho người khác.</p>
+      </div>`;
+
+  const mode = cfg.gmail_mode || "gmail_smtp";
+  if (mode === "apps_script") return await sendGmailViaAppsScript(cfg, { toEmail, subject, textBody, htmlBody });
+  if (mode === "gmail_oauth") return await sendGmailViaOAuth(cfg, { toEmail, subject, textBody, htmlBody });
+  if (mode === "resend") return await sendGmailViaResend(cfg, { toEmail, subject, textBody, htmlBody });
+  return await sendGmailViaSmtpTls(cfg, { toEmail, subject, textBody, htmlBody });
+}
+
+// ---------- Anti-Leak Cryptographic Claim Ticket (Server-Only Secret!) ----------
+async function computeQuestIpHash(req, questSecret) {
+  const ip = getClientIP(req);
+  return (await sha256Hex(`QT_QIP:${ip}:${questSecret}`)).slice(0, 16);
+}
+
+async function issueQuestClaimTicket(req, cfg, { machineId, inviteCode, targetClaimIndex, mode, licenseKey }) {
+  const ipHash = await computeQuestIpHash(req, cfg.quest_secret);
+  const tid = toHex(crypto.getRandomValues(new Uint8Array(12)));
+  const ticketObj = {
+    v: 1,
+    tid,
+    mid: machineId,
+    code: inviteCode,
+    idx: targetClaimIndex,
+    mode,
+    key: licenseKey || "",
+    iph: ipHash,
+    exp: nowMs() + QUEST_TICKET_TTL_MS,
+  };
+  const bodyB64 = uint8ToBase64(enc.encode(JSON.stringify(ticketObj)));
+  const sig = await hmacSign(`QT_QUEST_TICKET_V1:${bodyB64}`, cfg.quest_secret);
+  const claimTicket = `${bodyB64}.${sig}`;
+  const claimProofKey = await hmacSign(`QT_QUEST_PROOF_KEY:${claimTicket}:${machineId}`, cfg.quest_secret);
+  return { claimTicket, claimProofKey, expiresAt: ticketObj.exp };
+}
+
+async function verifyQuestClaimTicketAndProof(req, cfg, { claimTicket, machineId, nonce, ts }) {
+  const raw = String(claimTicket || "").trim();
+  const parts = raw.split(".");
+  if (parts.length !== 2) return { ok: false, error: "Chứng chỉ nhận thưởng (claim_ticket) không hợp lệ." };
+  const [bodyB64, sig] = parts;
+  const expectedSig = await hmacSign(`QT_QUEST_TICKET_V1:${bodyB64}`, cfg.quest_secret);
+  if (!(await timingSafeEqualStr(sig.toLowerCase(), expectedSig.toLowerCase()))) {
+    return { ok: false, cracked: true, error: "Chữ ký chứng chỉ nhiệm vụ bị giả mạo hoặc khóa bảo mật đã được xoay!" };
+  }
+  let obj;
+  try {
+    obj = JSON.parse(dec.decode(base64ToUint8(bodyB64)));
+  } catch {
+    return { ok: false, error: "Định dạng chứng chỉ nhiệm vụ không hợp lệ." };
+  }
+  if (!obj || obj.v !== 1 || !obj.tid || !obj.mid || !obj.code || !obj.idx) {
+    return { ok: false, error: "Chứng chỉ nhiệm vụ thiếu dữ liệu xác thực." };
+  }
+  if (nowMs() > obj.exp) {
+    return { ok: false, error: "Phiên nhận thưởng đã hết hạn (quá 2 phút), vui lòng bấm Kiểm tra lại." };
+  }
+  if (obj.mid !== machineId) {
+    return { ok: false, cracked: true, error: "Chứng chỉ nhiệm vụ không khớp thiết bị!" };
+  }
+  const curIpHash = await computeQuestIpHash(req, cfg.quest_secret);
+  if (obj.iph && obj.iph !== curIpHash) {
+    return { ok: false, error: "Địa chỉ mạng đã thay đổi, vui lòng bấm Kiểm tra lượt mời lại trước khi nhận thưởng." };
+  }
+  // Chống Replay trong RAM Isolate
+  const usedExp = MEM_USED_QUEST_TICKETS.get(obj.tid);
+  if (usedExp && nowMs() < usedExp) {
+    return { ok: false, cracked: true, error: "Chứng chỉ nhận thưởng đã được sử dụng!" };
+  }
+  // Xác thực Header X-QT-Quest-Proof bắt buộc
+  const clientProof = String(req.headers.get("X-QT-Quest-Proof") || "").trim();
+  if (!clientProof) {
+    return { ok: false, cracked: true, error: "Thiếu chữ ký động X-QT-Quest-Proof!" };
+  }
+  const expectedProofKey = await hmacSign(`QT_QUEST_PROOF_KEY:${raw}:${machineId}`, cfg.quest_secret);
+  const expectedProof = await hmacSign(`/quest/claim:${nonce}:${ts}:${machineId}:${obj.code}`, expectedProofKey);
+  if (!(await timingSafeEqualStr(clientProof.toLowerCase(), expectedProof.toLowerCase()))) {
+    return { ok: false, cracked: true, error: "Chữ ký động X-QT-Quest-Proof không hợp lệ!" };
+  }
+  return { ok: true, ticket: obj };
+}
+
+async function resolveLoggedInQuestLicense(req, env, body, nonce, ts) {
+  const rawKey = String(body.license_key || "").trim().toUpperCase();
+  if (!rawKey) return { loggedIn: false, key: "", lic: null };
+
+  const mid = String(body.machine_id || "").trim();
+  const l4 = await verifyAppLayer4Proof(req, env, body, nonce, ts, SERVER_MASTER_SECRET);
+  if (!l4.ok) {
+    return { loggedIn: true, error: l4.error || "Phiên đăng nhập không hợp lệ.", cracked: !!l4.cracked };
+  }
+  const lic = await getLicense(env, rawKey);
+  if (!lic) {
+    return { loggedIn: true, error: "License key không tồn tại." };
+  }
+  if (lic.disabled) {
+    return { loggedIn: true, error: "License key này đã bị khóa, không thể cộng thời gian.", cracked: !!lic.auto_locked };
+  }
+  const mids = Array.isArray(lic.machine_ids) ? lic.machine_ids : (lic.machine_id ? [lic.machine_id] : []);
+  if (!mids.includes(mid)) {
+    return { loggedIn: true, error: "Thiết bị hiện tại chưa được gắn với License Key này!", cracked: true };
+  }
+  return { loggedIn: true, key: rawKey, lic };
+}
+
+// ---------- Encrypted App Quest Endpoints (/quest/status, /quest/create-invite, /quest/claim) ----------
+async function handleQuestStatus(req, env) {
+  return handleEncryptedAppEndpoint(req, env, async (body, nonce, ts) => {
+    const ip = getClientIP(req);
+    const machineId = String(body.machine_id || "").trim();
+    if (!machineId || machineId.length < 8) {
+      return { valid: false, error: "Thiếu định danh thiết bị." };
+    }
+    if (!checkQuestRateLimit(`qs:${ip}`, 30, 60000) || !checkQuestRateLimit(`qsm:${machineId}`, 20, 60000)) {
+      return { valid: false, error: "Bạn thao tác quá nhanh, vui lòng chờ vài giây rồi thử lại." };
+    }
+
+    const integrity = await verifyAppIntegrity(req, env, body);
+    if (!integrity.ok) {
+      return { valid: false, cracked: !!integrity.cracked, error: integrity.error };
+    }
+
+    const cfg = await getQuestSettings(env);
+    if (!cfg.enabled) {
+      return {
+        valid: true,
+        enabled: false,
+        error: "Chức năng Nhiệm Vụ Mời Bạn hiện đang tạm tắt bởi Admin.",
+      };
+    }
+
+    const auth = await resolveLoggedInQuestLicense(req, env, body, nonce, ts);
+    if (auth.error) {
+      return { valid: false, cracked: !!auth.cracked, error: auth.error };
+    }
+
+    let rec = await getQuestRecord(env, machineId);
+    const today = todayUtcDateKey();
+    const dailyUsed = (rec && rec.daily_claims && rec.daily_claims.date === today) ? (rec.daily_claims.count || 0) : 0;
+    const dailyRemaining = Math.max(0, cfg.max_claims_per_day - dailyUsed);
+
+    let inviteCode = rec ? (rec.invite_code || "") : "";
+    let inviteUrl = rec ? (rec.invite_url || "") : "";
+    let inviteExpiresAt = rec ? (rec.invite_expires_at || null) : null;
+    let liveUses = 0;
+    let claimedUses = rec ? Math.max(0, parseInt(rec.claimed_uses, 10) || 0) : 0;
+    let inviteActive = false;
+    let discordWarning = null;
+
+    if (inviteCode) {
+      const check = await discordFetchInviteUses(cfg, inviteCode, rec.guild_id, rec.channel_id);
+      if (check.ok && check.found) {
+        inviteActive = true;
+        liveUses = check.uses;
+        if (check.expires_at) inviteExpiresAt = check.expires_at;
+      } else if (check.ok && !check.found) {
+        inviteActive = false;
+        inviteCode = "";
+        inviteUrl = "";
+      } else {
+        inviteActive = true;
+        discordWarning = check.error || "Không kiểm tra được Discord tạm thời.";
+      }
+    }
+
+    const availableClaims = inviteActive ? Math.max(0, liveUses - claimedUses) : 0;
+    const hasIssuedKey = !!(rec && rec.issued_key);
+    const needsEmailForNewKey = !auth.loggedIn && !hasIssuedKey;
+    const cooldownLeftSec = rec && rec.last_claim_at
+      ? Math.max(0, Math.ceil(((rec.last_claim_at + cfg.claim_cooldown_sec * 1000) - nowMs()) / 1000))
+      : 0;
+
+    let claimTicket = null;
+    let claimProofKey = null;
+    if (inviteActive && availableClaims >= 1 && dailyRemaining > 0 && cooldownLeftSec === 0) {
+      const mode = auth.loggedIn ? "extend_key" : (hasIssuedKey ? "extend_issued" : "create_key");
+      const targetKey = auth.loggedIn ? auth.key : (rec.issued_key || "");
+      const issued = await issueQuestClaimTicket(req, cfg, {
+        machineId,
+        inviteCode,
+        targetClaimIndex: claimedUses + 1,
+        mode,
+        licenseKey: targetKey,
+      });
+      claimTicket = issued.claimTicket;
+      claimProofKey = issued.claimProofKey;
+    }
+
+    return {
+      valid: true,
+      enabled: true,
+      server_name: cfg.server_name_display || "Discord Server",
+      description: cfg.quest_description || DEFAULT_QUEST_SETTINGS.quest_description,
+      reward_hours_per_claim: 1,
+      logged_in_mode: auth.loggedIn,
+      invite_active: inviteActive,
+      invite_code: inviteCode || null,
+      invite_url: inviteUrl || null,
+      invite_expires_at: inviteExpiresAt,
+      total_uses: liveUses,
+      claimed_uses: claimedUses,
+      available_claims: availableClaims,
+      total_claimed_all_time: rec ? (rec.total_claimed || 0) : 0,
+      daily_used: dailyUsed,
+      daily_limit: cfg.max_claims_per_day,
+      cooldown_left_sec: cooldownLeftSec,
+      needs_email_for_new_key: needsEmailForNewKey,
+      has_issued_key: hasIssuedKey,
+      issued_key_masked: hasIssuedKey ? maskLicenseKeyStr(rec.issued_key) : null,
+      email_masked: (rec && rec.email) ? maskEmailStr(rec.email) : null,
+      claim_ticket: claimTicket,
+      claim_proof_key: claimProofKey,
+      warning: discordWarning,
+    };
+  });
+}
+
+async function handleQuestCreateInvite(req, env) {
+  return handleEncryptedAppEndpoint(req, env, async (body, nonce, ts) => {
+    const ip = getClientIP(req);
+    const machineId = String(body.machine_id || "").trim();
+    if (!machineId || machineId.length < 8) {
+      return { valid: false, error: "Thiếu định danh thiết bị." };
+    }
+    if (!checkQuestRateLimit(`qc:${ip}`, 8, 60000) || !checkQuestRateLimit(`qcm:${machineId}`, 5, 60000)) {
+      return { valid: false, error: "Bạn tạo link quá nhanh, vui lòng thử lại sau 1 phút." };
+    }
+
+    const integrity = await verifyAppIntegrity(req, env, body);
+    if (!integrity.ok) {
+      return { valid: false, cracked: !!integrity.cracked, error: integrity.error };
+    }
+
+    const cfg = await getQuestSettings(env);
+    if (!cfg.enabled) {
+      return { valid: false, error: "Chức năng Nhiệm Vụ Mời Bạn hiện đang tạm tắt." };
+    }
+    if (!cfg.discord_bot_token || !cfg.discord_channel_id) {
+      return { valid: false, error: "Admin chưa cấu hình Bot Discord hoặc Channel ID cho nhiệm vụ." };
+    }
+
+    const auth = await resolveLoggedInQuestLicense(req, env, body, nonce, ts);
+    if (auth.error) {
+      return { valid: false, cracked: !!auth.cracked, error: auth.error };
+    }
+
+    const existing = (await getQuestRecord(env, machineId)) || {
+      machine_id: machineId,
+      claimed_uses: 0,
+      total_claimed: 0,
+      issued_key: null,
+      email: "",
+      last_claim_at: 0,
+      daily_claims: { date: todayUtcDateKey(), count: 0 },
+      used_ticket_ids: [],
+    };
+
+    // Nếu đã có link mời còn hiệu lực trên Discord -> trả lại luôn, chống spam tạo link!
+    if (existing.invite_code) {
+      const check = await discordFetchInviteUses(cfg, existing.invite_code, existing.guild_id, existing.channel_id);
+      if (check.ok && check.found) {
+        return {
+          valid: true,
+          reused: true,
+          invite_code: existing.invite_code,
+          invite_url: existing.invite_url,
+          invite_expires_at: check.expires_at || existing.invite_expires_at || null,
+          server_name: existing.guild_name || cfg.server_name_display || "Discord Server",
+        };
+      }
+    }
+
+    // Tạo link mời mới duy nhất gắn với machine_id thông qua Bot Discord của Admin
+    const created = await discordCreateUniqueInvite(cfg);
+    if (!created.ok) {
+      return { valid: false, error: created.error };
+    }
+
+    existing.invite_code = created.code;
+    existing.invite_url = created.invite_url;
+    existing.guild_id = created.guild_id || cfg.discord_guild_id;
+    existing.channel_id = cfg.discord_channel_id;
+    existing.guild_name = created.guild_name || cfg.server_name_display;
+    existing.invite_created_at = nowMs();
+    existing.invite_expires_at = created.expires_at;
+    existing.claimed_uses = 0; // Link mới bắt đầu từ 0 lượt mời (vẫn giữ nguyên daily_claims, issued_key, email!)
+    await putQuestRecord(env, machineId, existing);
+    await bumpQuestStats(env, { invites: 1 });
+
+    return {
+      valid: true,
+      reused: false,
+      invite_code: existing.invite_code,
+      invite_url: existing.invite_url,
+      invite_expires_at: existing.invite_expires_at,
+      server_name: existing.guild_name || cfg.server_name_display || "Discord Server",
+    };
+  });
+}
+
+async function handleQuestClaim(req, env) {
+  return handleEncryptedAppEndpoint(req, env, async (body, nonce, ts) => {
+    const ip = getClientIP(req);
+    const machineId = String(body.machine_id || "").trim();
+    if (!machineId || machineId.length < 8) {
+      return { valid: false, error: "Thiếu định danh thiết bị." };
+    }
+    if (!checkQuestRateLimit(`qcl:${ip}`, 10, 60000) || !checkQuestRateLimit(`qclm:${machineId}`, 6, 60000)) {
+      return { valid: false, error: "Thao tác nhận thưởng quá nhanh, vui lòng chờ một lát." };
+    }
+
+    const integrity = await verifyAppIntegrity(req, env, body);
+    if (!integrity.ok) {
+      return { valid: false, cracked: !!integrity.cracked, error: integrity.error };
+    }
+
+    const cfg = await getQuestSettings(env);
+    if (!cfg.enabled) {
+      return { valid: false, error: "Chức năng Nhiệm Vụ Mời Bạn đang tạm tắt." };
+    }
+
+    // 1. Xác thực Server-Signed One-Time Claim Ticket + X-QT-Quest-Proof
+    const tkCheck = await verifyQuestClaimTicketAndProof(req, cfg, {
+      claimTicket: body.claim_ticket,
+      machineId,
+      nonce,
+      ts,
+    });
+    if (!tkCheck.ok) {
+      await logSecurityAlert(env, req, `Chặn yêu cầu /quest/claim bất hợp lệ: ${tkCheck.error}`, { mid: machineId });
+      return { valid: false, cracked: !!tkCheck.cracked, error: tkCheck.error };
+    }
+    const ticket = tkCheck.ticket;
+
+    // 2. Nạp bản ghi Quest của chính thiết bị này
+    const rec = await getQuestRecord(env, machineId);
+    if (!rec || !rec.invite_code || rec.invite_code !== ticket.code) {
+      return { valid: false, error: "Link mời không khớp với thiết bị này." };
+    }
+    const usedIds = Array.isArray(rec.used_ticket_ids) ? rec.used_ticket_ids : [];
+    if (usedIds.includes(ticket.tid)) {
+      await logSecurityAlert(env, req, "Phát hiện Replay claim_ticket nhiệm vụ", { mid: machineId, tid: ticket.tid });
+      return { valid: false, cracked: true, error: "Chứng chỉ nhận thưởng này đã được sử dụng!" };
+    }
+
+    const expectedNextIdx = Math.max(0, parseInt(rec.claimed_uses, 10) || 0) + 1;
+    if (ticket.idx !== expectedNextIdx) {
+      return { valid: false, error: "Trạng thái lượt mời đã thay đổi, vui lòng bấm Kiểm tra lại." };
+    }
+
+    const now = nowMs();
+    if (rec.claim_lock_until && now < rec.claim_lock_until) {
+      return { valid: false, error: "Hệ thống đang xử lý lượt nhận thưởng trước đó, vui lòng chờ vài giây." };
+    }
+    if (rec.last_claim_at && (now - rec.last_claim_at) < cfg.claim_cooldown_sec * 1000) {
+      const waitSec = Math.ceil(((rec.last_claim_at + cfg.claim_cooldown_sec * 1000) - now) / 1000);
+      return { valid: false, error: `Vui lòng đợi ${waitSec} giây trước khi nhận lượt +1 giờ tiếp theo.` };
+    }
+
+    const today = todayUtcDateKey();
+    const dailyObj = (rec.daily_claims && rec.daily_claims.date === today)
+      ? { date: today, count: Number(rec.daily_claims.count || 0) }
+      : { date: today, count: 0 };
+    if (dailyObj.count >= cfg.max_claims_per_day) {
+      return { valid: false, error: `Thiết bị đã đạt giới hạn tối đa ${cfg.max_claims_per_day} giờ thưởng trong hôm nay.` };
+    }
+
+    // 3. Nếu ở chế độ đã đăng nhập (cộng thẳng vào Key): BẮT BUỘC Layer 4 Proof + sở hữu HWID!
+    let loggedInAuth = null;
+    if (ticket.mode === "extend_key") {
+      const reqKey = String(body.license_key || "").trim().toUpperCase();
+      if (!reqKey || reqKey !== ticket.key) {
+        return { valid: false, cracked: true, error: "License Key không khớp với chứng chỉ nhận thưởng!" };
+      }
+      loggedInAuth = await resolveLoggedInQuestLicense(req, env, body, nonce, ts);
+      if (loggedInAuth.error || !loggedInAuth.lic) {
+        return { valid: false, cracked: !!loggedInAuth.cracked, error: loggedInAuth.error || "Không xác thực được Key." };
+      }
+    }
+
+    // 4. Kiểm tra lại TRỰC TIẾP trên Discord API xem lượt mời thật có >= ticket.idx không!
+    const live = await discordFetchInviteUses(cfg, rec.invite_code, rec.guild_id, rec.channel_id);
+    if (!live.ok) {
+      return { valid: false, error: live.error || "Không xác minh được lượt mời từ Discord." };
+    }
+    if (!live.found || live.uses < ticket.idx) {
+      return { valid: false, error: "Chưa có thêm người mới tham gia server qua link mời của bạn." };
+    }
+
+    // 5. Đặt khóa xử lý + đánh dấu ticket chống Race Condition & Replay
+    MEM_USED_QUEST_TICKETS.set(ticket.tid, now + 300000);
+    rec.claim_lock_until = now + 20000;
+    await putQuestRecord(env, machineId, rec);
+
+    try {
+      // TRẦN CỨNG TUYỆT ĐỐI: MỌI NHÁNH CHỈ CẤP / CỘNG ĐÚNG QUEST_REWARD_PER_CLAIM_MS = 1 GIỜ!
+      if (ticket.mode === "extend_key") {
+        const lic = loggedInAuth.lic;
+        if (lic.start_on_activate && !lic.activated_at && !lic.expires_at) {
+          lic.duration_ms = (lic.duration_ms || 0) + QUEST_REWARD_PER_CLAIM_MS;
+        } else {
+          const base = Math.max(now, lic.expires_at || now);
+          lic.expires_at = base + QUEST_REWARD_PER_CLAIM_MS;
+        }
+        lic.quest_extended_hours = (lic.quest_extended_hours || 0) + 1;
+        await putLicense(env, loggedInAuth.key, lic);
+
+        rec.claimed_uses = ticket.idx;
+        rec.total_claimed = (rec.total_claimed || 0) + 1;
+        rec.last_claim_at = now;
+        rec.claim_lock_until = 0;
+        rec.daily_claims = { date: today, count: dailyObj.count + 1 };
+        rec.used_ticket_ids = [ticket.tid, ...usedIds].slice(0, 30);
+        await putQuestRecord(env, machineId, rec);
+        await bumpQuestStats(env, { claims: 1 });
+        await appendQuestLog(env, {
+          mode: "extended_key",
+          license_key: loggedInAuth.key,
+          invite_code: rec.invite_code,
+          claim_index: ticket.idx,
+          added_hours: 1,
+          machine_id: machineId.slice(0, 16),
+          ip,
+        });
+
+        return {
+          valid: true,
+          mode: "extended_key",
+          added_hours: 1,
+          expires_at: lic.expires_at,
+          duration_ms: lic.duration_ms,
+          remaining_claims: Math.max(0, live.uses - rec.claimed_uses),
+          message: "🎉 Đã cộng trực tiếp +1 giờ vào License Key của bạn!",
+        };
+      }
+
+      if (ticket.mode === "create_key" && !rec.issued_key) {
+        const parsedEmail = validateAndCanonicalizeGmail(body.email);
+        if (!parsedEmail) {
+          rec.claim_lock_until = 0;
+          await putQuestRecord(env, machineId, rec);
+          return { valid: false, error: "Vui lòng nhập địa chỉ Gmail hợp lệ (kết thúc bằng @gmail.com)." };
+        }
+        const emailCount = await getQuestEmailKeyCount(env, parsedEmail.canonical);
+        if (emailCount >= cfg.max_keys_per_email) {
+          rec.claim_lock_until = 0;
+          await putQuestRecord(env, machineId, rec);
+          return { valid: false, error: "Địa chỉ Gmail này đã nhận đủ số lượng Key nhiệm vụ cho phép." };
+        }
+
+        const newKey = makeKey(cfg.reward_key_prefix || "QTNV");
+        const af = normalizeAllowedFeatures(cfg.reward_allowed_features);
+        const afLabel = formatAllowedFeaturesSummary(af);
+        const licData = {
+          email: parsedEmail.email,
+          created_at: now,
+          duration_ms: QUEST_REWARD_PER_CLAIM_MS, // CỨNG ĐÚNG 1 GIỜ
+          start_on_activate: true,
+          activated_at: null,
+          expires_at: null,
+          max_devices: 1,
+          machine_ids: [],
+          machine_id: null,
+          disabled: false,
+          allowed_features: af,
+          violation_strikes: 0,
+          lock_reason: "",
+          quest_created: true,
+          quest_machine_id: machineId,
+          quest_extended_hours: 1,
+        };
+
+        // Gửi Gmail TRƯỚC — chỉ lưu Key & trừ lượt nếu gửi Gmail THÀNH CÔNG!
+        const mailRes = await sendQuestRewardEmail(cfg, {
+          toEmail: parsedEmail.email,
+          licenseKey: newKey,
+          allowedFeaturesLabel: afLabel,
+          inviteCode: rec.invite_code,
+        });
+        if (!mailRes.ok) {
+          rec.claim_lock_until = 0;
+          await putQuestRecord(env, machineId, rec);
+          return { valid: false, error: `Không thể gửi Gmail tự động (${mailRes.error}). Lượt mời của bạn vẫn được giữ nguyên!` };
+        }
+
+        await putLicense(env, newKey, licData);
+        await incrementQuestEmailKeyCount(env, parsedEmail.canonical);
+
+        rec.issued_key = newKey;
+        rec.email = parsedEmail.email;
+        rec.claimed_uses = ticket.idx;
+        rec.total_claimed = (rec.total_claimed || 0) + 1;
+        rec.last_claim_at = now;
+        rec.claim_lock_until = 0;
+        rec.daily_claims = { date: today, count: dailyObj.count + 1 };
+        rec.used_ticket_ids = [ticket.tid, ...usedIds].slice(0, 30);
+        await putQuestRecord(env, machineId, rec);
+        await bumpQuestStats(env, { claims: 1, keysCreated: 1 });
+        await appendQuestLog(env, {
+          mode: "emailed_new_key",
+          license_key: newKey,
+          email: maskEmailStr(parsedEmail.email),
+          invite_code: rec.invite_code,
+          claim_index: ticket.idx,
+          added_hours: 1,
+          machine_id: machineId.slice(0, 16),
+          ip,
+        });
+
+        // KHÔNG trả mã Key thô ra response — bắt buộc mở đúng Gmail của mình để lấy Key (chống farm bằng Gmail giả!)
+        return {
+          valid: true,
+          mode: "emailed_new_key",
+          added_hours: 1,
+          key_masked: maskLicenseKeyStr(newKey),
+          email_masked: maskEmailStr(parsedEmail.email),
+          remaining_claims: Math.max(0, live.uses - rec.claimed_uses),
+          message: `✅ Đã gửi Key 1 giờ tới ${maskEmailStr(parsedEmail.email)}! Hãy mở Gmail (kiểm tra cả mục Thư rác/Spam) để copy Key và nhập vào App.`,
+        };
+      }
+
+      // Trường hợp khách ngoài màn hình khóa đã nhận Key qua Gmail từ lượt mời #1, nay mời tiếp bạn #2+ -> cộng +1h thẳng vào Key đã gửi Gmail!
+      if (rec.issued_key) {
+        const lic = await getLicense(env, rec.issued_key);
+        if (!lic || lic.disabled) {
+          rec.claim_lock_until = 0;
+          await putQuestRecord(env, machineId, rec);
+          return { valid: false, error: "Key nhiệm vụ trước đó không còn hợp lệ hoặc đã bị khóa." };
+        }
+        if (lic.start_on_activate && !lic.activated_at && !lic.expires_at) {
+          lic.duration_ms = (lic.duration_ms || 0) + QUEST_REWARD_PER_CLAIM_MS;
+        } else {
+          const base = Math.max(now, lic.expires_at || now);
+          lic.expires_at = base + QUEST_REWARD_PER_CLAIM_MS;
+        }
+        lic.quest_extended_hours = (lic.quest_extended_hours || 0) + 1;
+        await putLicense(env, rec.issued_key, lic);
+
+        rec.claimed_uses = ticket.idx;
+        rec.total_claimed = (rec.total_claimed || 0) + 1;
+        rec.last_claim_at = now;
+        rec.claim_lock_until = 0;
+        rec.daily_claims = { date: today, count: dailyObj.count + 1 };
+        rec.used_ticket_ids = [ticket.tid, ...usedIds].slice(0, 30);
+        await putQuestRecord(env, machineId, rec);
+        await bumpQuestStats(env, { claims: 1 });
+        await appendQuestLog(env, {
+          mode: "extended_issued_key",
+          license_key: rec.issued_key,
+          email: rec.email ? maskEmailStr(rec.email) : "",
+          invite_code: rec.invite_code,
+          claim_index: ticket.idx,
+          added_hours: 1,
+          machine_id: machineId.slice(0, 16),
+          ip,
+        });
+
+        return {
+          valid: true,
+          mode: "extended_issued_key",
+          added_hours: 1,
+          key_masked: maskLicenseKeyStr(rec.issued_key),
+          email_masked: rec.email ? maskEmailStr(rec.email) : null,
+          expires_at: lic.expires_at,
+          duration_ms: lic.duration_ms,
+          remaining_claims: Math.max(0, live.uses - rec.claimed_uses),
+          message: `🎉 Đã cộng thêm +1 giờ vào Key (${maskLicenseKeyStr(rec.issued_key)}) đã gửi về Gmail ${maskEmailStr(rec.email || "")}!`,
+        };
+      }
+
+      rec.claim_lock_until = 0;
+      await putQuestRecord(env, machineId, rec);
+      return { valid: false, error: "Không xác định được chế độ nhận thưởng." };
+    } catch (err) {
+      rec.claim_lock_until = 0;
+      await putQuestRecord(env, machineId, rec);
+      throw err;
+    }
+  });
+}
+
+// ---------- Admin Quest API Endpoints ----------
+async function handleAdminQuestGet(req, env) {
+  const guard = await requireAdmin(req, env);
+  if (guard.res) return guard.res;
+  const cfg = await getQuestSettings(env, true);
+  const stats = await getQuestStats(env);
+  const logs = await getQuestLogs(env);
+  return json({
+    success: true,
+    config: {
+      enabled: !!cfg.enabled,
+      bot_token_set: !!cfg.discord_bot_token,
+      bot_token_mask: maskSecretStr(cfg.discord_bot_token),
+      discord_guild_id: cfg.discord_guild_id || "",
+      discord_channel_id: cfg.discord_channel_id || "",
+      server_name_display: cfg.server_name_display || "",
+      invite_max_age_sec: cfg.invite_max_age_sec || 86400,
+      gmail_mode: cfg.gmail_mode || "gmail_smtp",
+      gmail_user: cfg.gmail_user || "",
+      gmail_sender_name: cfg.gmail_sender_name || "Quoc Thang Studio",
+      gmail_app_password_set: !!cfg.gmail_app_password,
+      gmail_apps_script_url: cfg.gmail_apps_script_url || "",
+      gmail_apps_script_secret_set: !!cfg.gmail_apps_script_secret,
+      gmail_oauth_client_id: cfg.gmail_oauth_client_id || "",
+      gmail_oauth_client_secret_set: !!cfg.gmail_oauth_client_secret,
+      gmail_oauth_refresh_token_set: !!cfg.gmail_oauth_refresh_token,
+      resend_api_key_set: !!cfg.resend_api_key,
+      resend_from_email: cfg.resend_from_email || "",
+      reward_key_prefix: cfg.reward_key_prefix || "QTNV",
+      reward_allowed_features: normalizeAllowedFeatures(cfg.reward_allowed_features),
+      max_claims_per_day: cfg.max_claims_per_day,
+      claim_cooldown_sec: cfg.claim_cooldown_sec,
+      max_keys_per_email: cfg.max_keys_per_email,
+      quest_description: cfg.quest_description || DEFAULT_QUEST_SETTINGS.quest_description,
+    },
+    stats,
+    logs,
+    apps_script_template: QUEST_APPS_SCRIPT_TEMPLATE,
+  });
+}
+
+async function handleAdminQuestSave(req, env) {
+  const guard = await requireAdmin(req, env);
+  if (guard.res) return guard.res;
+  const body = await req.json().catch(() => ({}));
+  await saveQuestSettings(env, body);
+  return json({ success: true });
+}
+
+async function handleAdminQuestTestBot(req, env) {
+  const guard = await requireAdmin(req, env);
+  if (guard.res) return guard.res;
+  const cfg = await getQuestSettings(env, true);
+  if (!cfg.discord_bot_token) return json({ success: false, error: "Chưa nhập Discord Bot Token!" }, 400);
+  const me = await discordBotFetch(cfg.discord_bot_token, "/users/@me");
+  if (!me.ok || !me.data) return json({ success: false, error: me.error || "Bot Token không hợp lệ." }, 400);
+  let detail = `Bot: ${me.data.username}#${me.data.discriminator || "0"}`;
+  if (cfg.discord_channel_id) {
+    const invs = await discordBotFetch(cfg.discord_bot_token, `/channels/${cfg.discord_channel_id}/invites`);
+    if (invs.ok && Array.isArray(invs.data)) {
+      detail += ` • Đọc được ${invs.data.length} link mời trên kênh ${cfg.discord_channel_id}`;
+    } else {
+      return json({ success: false, error: `${detail} nhưng không đọc được invite kênh ${cfg.discord_channel_id}: ${invs.error} (hãy cấp quyền Manage Channels + Create Instant Invite cho Bot!)` }, 400);
+    }
+  }
+  return json({ success: true, message: `${detail} — Hoạt động hoàn hảo!` });
+}
+
+async function handleAdminQuestTestEmail(req, env) {
+  const guard = await requireAdmin(req, env);
+  if (guard.res) return guard.res;
+  const body = await req.json().catch(() => ({}));
+  const toEmail = String(body.to_email || "").trim();
+  if (!toEmail || !toEmail.includes("@")) return json({ success: false, error: "Vui lòng nhập email nhận test hợp lệ." }, 400);
+  const cfg = await getQuestSettings(env, true);
+  const res = await sendQuestRewardEmail(cfg, { toEmail, licenseKey: "QTNV-TEST-00001-00001", isTest: true });
+  if (!res.ok) return json({ success: false, error: res.error }, 400);
+  return json({ success: true, message: `Đã gửi email test tới ${toEmail} (chế độ ${cfg.gmail_mode})!` });
+}
+
+async function handleAdminQuestRotateSecret(req, env) {
+  const guard = await requireAdmin(req, env);
+  if (guard.res) return guard.res;
+  await saveQuestSettings(env, { _rotate_secret: true });
+  MEM_USED_QUEST_TICKETS.clear();
+  return json({ success: true });
+}
+
+async function handleAdminQuestClearLogs(req, env) {
+  const guard = await requireAdmin(req, env);
+  if (guard.res) return guard.res;
+  await sysPutRaw(env, "QUEST:LOGS", "[]", { bestEffort: true });
+  return json({ success: true });
+}
+
 // ---------- Router ----------
 export default {
   async fetch(req, env, ctx) {
@@ -9800,6 +11569,13 @@ export default {
         case "/admin/support/save_ai_settings": return await handleAdminSupportSaveAiSettings(req, env);
         case "/admin/support/close_ticket": return await handleAdminSupportCloseTicket(req, env);
         case "/admin/support/update_perms": return await handleAdminSupportUpdatePerms(req, env);
+        // Admin Invite Quest Management (Discord Bot + Gmail + Anti-Leak Secret)
+        case "/admin/quest/get":            return await handleAdminQuestGet(req, env);
+        case "/admin/quest/save":           return await handleAdminQuestSave(req, env);
+        case "/admin/quest/test-bot":       return await handleAdminQuestTestBot(req, env);
+        case "/admin/quest/test-email":     return await handleAdminQuestTestEmail(req, env);
+        case "/admin/quest/rotate-secret":  return await handleAdminQuestRotateSecret(req, env);
+        case "/admin/quest/clear-logs":     return await handleAdminQuestClearLogs(req, env);
         // Main User App Endpoints
         case "/activate":                   return await handleActivate(req, env);
         case "/validate":                   return await handleConfig(req, env);
@@ -9810,6 +11586,10 @@ export default {
         case "/app-update/check":           return await handleAppUpdateCheck(req, env);
         case "/app-update/apply":           return await handleAppUpdateApply(req, env);
         case "/ui-bundle":                  return await handleUserUiBundle(req, env);
+        // Invite Quest Endpoints (Encrypted AES-256-GCM + Integrity + Anti-Leak Ticket)
+        case "/quest/status":               return await handleQuestStatus(req, env);
+        case "/quest/create-invite":        return await handleQuestCreateInvite(req, env);
+        case "/quest/claim":                return await handleQuestClaim(req, env);
         // User Live Support Chat Endpoints (Cloudflare Encrypted Envelope + Layer 4)
         case "/support/user/key-status":    return await handleUserSupportKeyStatus(req, env);
         case "/support/user/state":         return await handleUserSupportState(req, env);

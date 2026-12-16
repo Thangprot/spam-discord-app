@@ -1044,6 +1044,7 @@ struct LockView: View {
         case cameraQR
         case photoQR
         case adminInfo
+        case inviteQuest
         var id: String { rawValue }
     }
 
@@ -1214,6 +1215,44 @@ struct LockView: View {
                     .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).stroke(Color.white.opacity(0.10), lineWidth: 1))
                     .padding(.horizontal, 22)
 
+                    Button {
+                        isKeyFocused = false
+                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                        activeSheet = .inviteQuest
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "gift.fill")
+                                .font(.system(size: 18, weight: .bold))
+                                .foregroundColor(.yellow)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Chưa có Key? Làm nhiệm vụ nhận Key 1 giờ")
+                                    .font(.system(size: 13.5, weight: .heavy, design: .rounded))
+                                    .foregroundColor(.white)
+                                Text("Mời 1 bạn vào Server Discord • Tự động gửi Key qua Gmail")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundColor(.white.opacity(0.75))
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption.bold())
+                                .foregroundColor(.cyan)
+                        }
+                        .padding(14)
+                        .background(
+                            LinearGradient(
+                                colors: [Color.cyan.opacity(0.22), Color.purple.opacity(0.24)],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            ),
+                            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .stroke(Color.cyan.opacity(0.45), lineWidth: 1)
+                        )
+                    }
+                    .padding(.horizontal, 22)
+
                     if case .expired(let d) = license.status {
                         HStack(spacing: 6) {
                             Image(systemName: "clock.fill")
@@ -1290,6 +1329,8 @@ struct LockView: View {
                 }
             case .adminInfo:
                 LicenseAdminInfoView().environmentObject(license)
+            case .inviteQuest:
+                InviteQuestSheetView(isLoggedIn: false)
             }
         }
     }
@@ -1408,6 +1449,7 @@ struct AboutView: View {
     @ObservedObject private var uiVault = RemoteUIBundleVault.shared
     @State private var showFullKey = false
     @State private var copiedAdmin = false
+    @State private var showInviteQuestSheet = false
 
     private func legendColor(_ name: String) -> Color {
         switch name.lowercased() {
@@ -1449,6 +1491,7 @@ struct AboutView: View {
 
                     ScrollView(showsIndicators: false) {
                         VStack(spacing: 16) {
+                            inviteQuestStudioCard
                             liveUpdateStudioCard
                             nowPlayingStudioCard
                             licenseCard
@@ -1462,7 +1505,52 @@ struct AboutView: View {
                 }
             }
             .toolbar(.hidden, for: .navigationBar)
+            .sheet(isPresented: $showInviteQuestSheet) {
+                InviteQuestSheetView(isLoggedIn: true)
+            }
         }
+    }
+
+    private var inviteQuestStudioCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .fill(LinearGradient(colors: [.green, .cyan], startPoint: .topLeading, endPoint: .bottomTrailing))
+                        .frame(width: 36, height: 36)
+                    Image(systemName: "gift.fill")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundColor(.white)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Nhiệm Vụ Mời Bạn (+1 Giờ / Người)")
+                        .font(.system(size: 15, weight: .bold, design: .rounded))
+                    Text("Mời bạn vào Server Discord để cộng trực tiếp +1 giờ vào Key đang dùng")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+
+            Button {
+                showInviteQuestSheet = true
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "person.badge.plus")
+                    Text("TẠO LINK MỜI & NHẬN +1 GIỜ NGAY")
+                        .font(.system(size: 13, weight: .black, design: .rounded))
+                }
+                .foregroundColor(.white)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 12)
+                .background(
+                    LinearGradient(colors: [.green, .teal, .cyan], startPoint: .leading, endPoint: .trailing),
+                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                )
+            }
+            .buttonStyle(.plain)
+        }
+        .studioCard()
     }
 
     private var liveUpdateStudioCard: some View {

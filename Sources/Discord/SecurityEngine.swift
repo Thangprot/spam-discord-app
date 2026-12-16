@@ -261,6 +261,60 @@ struct RemoteUIBundleResponseDTO: Codable {
     let session_expired: Bool?
 }
 
+struct InviteQuestStatusResponse: Codable {
+    let valid: Bool?
+    let enabled: Bool?
+    let server_name: String?
+    let description: String?
+    let reward_hours_per_claim: Int?
+    let logged_in_mode: Bool?
+    let invite_active: Bool?
+    let invite_code: String?
+    let invite_url: String?
+    let invite_expires_at: Double?
+    let total_uses: Int?
+    let claimed_uses: Int?
+    let available_claims: Int?
+    let total_claimed_all_time: Int?
+    let daily_used: Int?
+    let daily_limit: Int?
+    let cooldown_left_sec: Int?
+    let needs_email_for_new_key: Bool?
+    let has_issued_key: Bool?
+    let issued_key_masked: String?
+    let email_masked: String?
+    let claim_ticket: String?
+    let claim_proof_key: String?
+    let warning: String?
+    let error: String?
+    let cracked: Bool?
+}
+
+struct InviteQuestCreateResponse: Codable {
+    let valid: Bool?
+    let reused: Bool?
+    let invite_code: String?
+    let invite_url: String?
+    let invite_expires_at: Double?
+    let server_name: String?
+    let error: String?
+    let cracked: Bool?
+}
+
+struct InviteQuestClaimResponse: Codable {
+    let valid: Bool?
+    let mode: String?
+    let added_hours: Int?
+    let expires_at: Double?
+    let duration_ms: Double?
+    let key_masked: String?
+    let email_masked: String?
+    let remaining_claims: Int?
+    let message: String?
+    let error: String?
+    let cracked: Bool?
+}
+
 struct RemoteConfigDTO: Codable {
     let api_base: String?
     let gateway_url: String?

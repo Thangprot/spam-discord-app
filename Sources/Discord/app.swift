@@ -317,7 +317,12 @@ final class SecureAPIClient {
         return SymmetricKey(data: hash)
     }
 
-    func sendEncryptedRequest<T: Decodable>(endpoint: String, bodyDict: [String: Any], requireLayer4Proof: Bool = false) async throws -> T {
+    func sendEncryptedRequest<T: Decodable>(
+        endpoint: String,
+        bodyDict: [String: Any],
+        requireLayer4Proof: Bool = false,
+        extraHeadersBuilder: ((String, String) -> [String: String])? = nil
+    ) async throws -> T {
         let ts = String(Int(Date().timeIntervalSince1970))
         let nonce = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
 
@@ -359,6 +364,11 @@ final class SecureAPIClient {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if let proof = layer4HeaderProof {
             req.setValue(proof, forHTTPHeaderField: "X-QT-Proof")
+        }
+        if let extraBuilder = extraHeadersBuilder {
+            for (hk, hv) in extraBuilder(nonce, ts) {
+                req.setValue(hv, forHTTPHeaderField: hk)
+            }
         }
         req.httpBody = try JSONSerialization.data(withJSONObject: envelope)
 

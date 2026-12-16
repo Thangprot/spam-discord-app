@@ -409,7 +409,8 @@ object SecureAPIClient {
         endpoint: String,
         bodyMap: Map<String, Any>,
         clazz: Class<T>,
-        requireLayer4Proof: Boolean = false
+        requireLayer4Proof: Boolean = false,
+        extraHeadersBuilder: ((nonce: String, ts: String) -> Map<String, String>)? = null
     ): T = withContext(Dispatchers.IO) {
         val ts = (System.currentTimeMillis() / 1000L).toString()
         val nonce = UUID.randomUUID().toString().replace("-", "").lowercase()
@@ -444,6 +445,11 @@ object SecureAPIClient {
             .header("Content-Type", "application/json")
         if (layer4Proof != null) {
             reqBuilder.header("X-QT-Proof", layer4Proof)
+        }
+        if (extraHeadersBuilder != null) {
+            for ((hk, hv) in extraHeadersBuilder(nonce, ts)) {
+                reqBuilder.header(hk, hv)
+            }
         }
 
         client.newCall(reqBuilder.build()).execute().use { resp ->

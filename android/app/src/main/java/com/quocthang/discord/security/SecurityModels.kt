@@ -286,3 +286,57 @@ data class RemoteOtaApplyResponseDTO(
     val error: String? = null,
     val session_expired: Boolean? = null
 )
+
+data class InviteQuestStatusResponse(
+    val valid: Boolean? = null,
+    val enabled: Boolean? = null,
+    val server_name: String? = null,
+    val description: String? = null,
+    val reward_hours_per_claim: Int? = null,
+    val logged_in_mode: Boolean? = null,
+    val invite_active: Boolean? = null,
+    val invite_code: String? = null,
+    val invite_url: String? = null,
+    val invite_expires_at: Double? = null,
+    val total_uses: Int? = null,
+    val claimed_uses: Int? = null,
+    val available_claims: Int? = null,
+    val total_claimed_all_time: Int? = null,
+    val daily_used: Int? = null,
+    val daily_limit: Int? = null,
+    val cooldown_left_sec: Int? = null,
+    val needs_email_for_new_key: Boolean? = null,
+    val has_issued_key: Boolean? = null,
+    val issued_key_masked: String? = null,
+    val email_masked: String? = null,
+    val claim_ticket: String? = null,
+    val claim_proof_key: String? = null,
+    val warning: String? = null,
+    val error: String? = null,
+    val cracked: Boolean? = null
+)
+
+data class InviteQuestCreateResponse(
+    val valid: Boolean? = null,
+    val reused: Boolean? = null,
+    val invite_code: String? = null,
+    val invite_url: String? = null,
+    val invite_expires_at: Double? = null,
+    val server_name: String? = null,
+    val error: String? = null,
+    val cracked: Boolean? = null
+)
+
+data class InviteQuestClaimResponse(
+    val valid: Boolean? = null,
+    val mode: String? = null,
+    val added_hours: Int? = null,
+    val expires_at: Double? = null,
+    val duration_ms: Double? = null,
+    val key_masked: String? = null,
+    val email_masked: String? = null,
+    val remaining_claims: Int? = null,
+    val message: String? = null,
+    val error: String? = null,
+    val cracked: Boolean? = null
+)

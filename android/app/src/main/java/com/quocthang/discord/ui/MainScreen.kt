@@ -152,6 +152,11 @@ private fun ActivationGateScreen(licState: LicenseUiState) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var keyInput by remember(licState.licenseKey) { mutableStateOf(licState.licenseKey) }
+    var showQuestDialog by remember { mutableStateOf(false) }
+
+    if (showQuestDialog) {
+        InviteQuestDialog(isLoggedIn = false, onDismiss = { showQuestDialog = false })
+    }
 
     val qrPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) {
@@ -257,6 +262,16 @@ private fun ActivationGateScreen(licState: LicenseUiState) {
                     } else {
                         Text("🔐 KÍCH HOẠT & MỞ APP", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
                     }
+                }
+
+                Spacer(Modifier.height(12.dp))
+                OutlinedButton(
+                    onClick = { showQuestDialog = true },
+                    modifier = Modifier.fillMaxWidth().height(46.dp),
+                    shape = RoundedCornerShape(13.dp),
+                    border = BorderStroke(1.dp, AccentGreen.copy(alpha = 0.65f))
+                ) {
+                    Text("🎁 Chưa có Key? Làm nhiệm vụ nhận Key 1h (Gmail)", color = AccentGreen, fontWeight = FontWeight.Bold, fontSize = 12.sp)
                 }
             }
         }
@@ -1063,7 +1078,12 @@ private fun InfoOtaTab(licState: LicenseUiState) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var otaMsg by remember { mutableStateOf("") }
+    var showQuestDialog by remember { mutableStateOf(false) }
     val dateFmt = remember { SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault()) }
+
+    if (showQuestDialog) {
+        InviteQuestDialog(isLoggedIn = true, onDismiss = { showQuestDialog = false })
+    }
 
     Column(
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
@@ -1083,6 +1103,25 @@ private fun InfoOtaTab(licState: LicenseUiState) {
                 val expTxt = licState.expiresAtMs?.let { dateFmt.format(Date(it)) } ?: "Không giới hạn"
                 Text("⏳ Hết hạn: $expTxt", color = AccentAmber, fontSize = 13.sp)
                 Text("📱 Bản Android: v${BuildConfig.VERSION_NAME} (Build #${BuildConfig.VERSION_CODE}) • Bản vá OTA #${licState.appliedOtaRevision}", color = TextMuted, fontSize = 12.sp)
+            }
+        }
+
+        Card(
+            colors = CardDefaults.cardColors(containerColor = CardDark),
+            border = BorderStroke(1.dp, AccentCyan.copy(alpha = 0.45f)),
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("🎁 Nhiệm Vụ Mời Bạn (+1 Giờ / Người)", color = AccentCyan, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                Text("Tạo link mời bạn bè vào Server Discord để được cộng trực tiếp +1 giờ sử dụng vào Key hiện tại.", color = TextMuted, fontSize = 12.sp)
+                Button(
+                    onClick = { showQuestDialog = true },
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0284C7))
+                ) {
+                    Text("🔗 Tạo Link Mời & Nhận +1 Giờ Ngay", color = Color.White, fontWeight = FontWeight.Bold)
+                }
             }
         }
 
