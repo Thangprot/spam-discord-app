@@ -345,6 +345,16 @@ fun InviteQuestDialog(
                         Text("⚠️ ${q.errorMessage}", color = Color(0xFFFCA5A5), fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(12.dp))
                     }
                 }
+                if (!q.warningMessage.isNullOrEmpty()) {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = Color(0xFF271A06)),
+                        border = BorderStroke(1.dp, Color(0xFFF59E0B)),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(q.warningMessage ?: "", color = Color(0xFFFCD34D), fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(12.dp))
+                    }
+                }
             }
         }
     }

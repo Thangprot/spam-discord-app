@@ -957,6 +957,7 @@ async function ensureD1(env) {
       db.prepare("CREATE TABLE IF NOT EXISTS support_messages (msg_id TEXT PRIMARY KEY, ticket_id TEXT NOT NULL, seq INTEGER DEFAULT 0, created_at INTEGER DEFAULT 0, data TEXT NOT NULL)"),
       db.prepare("CREATE TABLE IF NOT EXISTS ota_ipa_chunks (upload_id TEXT NOT NULL, chunk_idx INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (upload_id, chunk_idx))"),
       db.prepare("CREATE TABLE IF NOT EXISTS quest_records (machine_id TEXT PRIMARY KEY, data TEXT NOT NULL, updated_at INTEGER DEFAULT 0)"),
+      db.prepare("CREATE TABLE IF NOT EXISTS quest_known_members (user_id TEXT PRIMARY KEY, username TEXT DEFAULT '', first_joined_at INTEGER DEFAULT 0, last_joined_at INTEGER DEFAULT 0, first_seen_at INTEGER DEFAULT 0, rejoin_count INTEGER DEFAULT 0, credited INTEGER DEFAULT 0, credited_at INTEGER DEFAULT 0, credited_machine_id TEXT DEFAULT '', credited_invite_code TEXT DEFAULT '')"),
     ]);
     D1_INIT_SET.add(db);
   }
@@ -2896,10 +2897,13 @@ function renderAdminDashboardPage(csrfToken) {
           </div>
         </div>
         <div style="font-size:11.5px;color:var(--muted);margin-bottom:10px;">
-          💡 Bot cần 2 quyền trong kênh/server: <b>Create Instant Invite</b> (Tạo link mời) và <b>Manage Channels / Manage Server</b> (Đọc chính xác số lượt mời thật <code>uses</code>).
+          💡 Bot cần 2 quyền trong kênh/server: <b>Create Instant Invite</b> + <b>Manage Channels / Manage Server</b>, và bật <b>SERVER MEMBERS INTENT</b> trong <i>Discord Developer Portal → Bot → Privileged Gateway Intents</i> để chống 1 acc out rồi join lại spam!
         </div>
-        <button class="btn-sm btn-blue" onclick="testQuestBot()">🧪 Kiểm Tra Bot Discord &amp; Quyền Kênh</button>
-        <span id="qBotTestOut" style="font-size:12px;margin-left:8px;"></span>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+          <button class="btn-sm btn-blue" onclick="testQuestBot()">🧪 Kiểm Tra Bot, Quyền Kênh &amp; Server Members Intent</button>
+          <button class="btn-sm btn-slate" onclick="syncQuestMembersNow()">👥 Đồng Bộ DS Thành Viên Cũ (Chống Out/Join)</button>
+        </div>
+        <div id="qBotTestOut" style="font-size:12px;margin-top:6px;"></div>
       </div>
 
       <div style="padding:14px;border-radius:14px;background:rgba(15,23,42,0.58);border:1px solid rgba(16,185,129,0.3);margin-bottom:14px;">
@@ -3011,6 +3015,21 @@ function renderAdminDashboardPage(csrfToken) {
         <div style="margin-bottom:10px;">
           <label>Mô Tả / Hướng Dẫn Nhiệm Vụ Hiển Thị Trong App</label>
           <input type="text" id="qDesc" placeholder="Mời 1 người bạn vào Server Discord để nhận ngay +1 giờ sử dụng App miễn phí!">
+        </div>
+
+        <div class="grid-2" style="margin-bottom:10px;">
+          <div class="toggle-row" style="margin:0;">
+            <div>
+              <div style="font-size:12.5px;font-weight:700;">🚫 Chống 1 Acc Out Rồi Join Lại Spam (Khuyên BẬT)</div>
+              <div style="font-size:11px;color:var(--muted);">Bắt buộc xác minh ID thành viên mới đang ở trong Server và CHƯA TỪNG vào/nhận thưởng trước đó (cần bật Server Members Intent cho Bot).</div>
+            </div>
+            <input type="checkbox" id="qAntiRejoin" checked>
+          </div>
+          <div>
+            <label>Tuổi Tối Thiểu Acc Discord (Ngày • 0 = Tắt, khuyên 3–7)</label>
+            <input type="number" id="qMinAccDays" value="0" min="0" max="365">
+            <div style="font-size:10.5px;color:var(--muted);margin-top:3px;">Chặn acc clone vừa mới tạo để spam nhiệm vụ.</div>
+          </div>
         </div>
 
         <div class="toggle-row" style="margin-bottom:8px;">
@@ -5139,6 +5158,8 @@ function renderAdminDashboardPage(csrfToken) {
       document.getElementById('qCooldown').value = cfg.claim_cooldown_sec || 15;
       document.getElementById('qMaxEmailKeys').value = cfg.max_keys_per_email || 1;
       document.getElementById('qDesc').value = cfg.quest_description || '';
+      document.getElementById('qAntiRejoin').checked = cfg.anti_rejoin_strict !== false;
+      document.getElementById('qMinAccDays').value = cfg.min_account_age_days || 0;
 
       const af = Array.isArray(cfg.reward_allowed_features) ? cfg.reward_allowed_features : ['all'];
       const isFull = af.includes('all');
@@ -5161,6 +5182,7 @@ function renderAdminDashboardPage(csrfToken) {
           return '<div style="padding:8px;border-bottom:1px solid rgba(148,163,184,0.12);display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;">'
             + '<div>' + tag + ' • <span class="mono" style="color:#38bdf8;">' + escHtml(item.license_key || '') + '</span>'
             + (item.email ? ' • Gmail: <b>' + escHtml(item.email) + '</b>' : '')
+            + (item.discord_user_id ? ' • Acc mới: <b>' + escHtml(item.discord_username || item.discord_user_id) + '</b> (<span class="mono">' + escHtml(item.discord_user_id) + '</span>)' : '')
             + ' • Invite: <span class="mono">' + escHtml(item.invite_code || '') + '</span> (Lượt #' + (item.claim_index || 1) + ')</div>'
             + '<div style="color:var(--muted);font-size:11px;">' + escHtml(dt) + ' • IP: ' + escHtml(item.ip || '') + '</div>'
             + '</div>';
@@ -5199,6 +5221,8 @@ function renderAdminDashboardPage(csrfToken) {
       claim_cooldown_sec: parseInt(document.getElementById('qCooldown').value, 10) || 15,
       max_keys_per_email: parseInt(document.getElementById('qMaxEmailKeys').value, 10) || 1,
       quest_description: document.getElementById('qDesc').value.trim(),
+      anti_rejoin_strict: document.getElementById('qAntiRejoin').checked,
+      min_account_age_days: parseInt(document.getElementById('qMinAccDays').value, 10) || 0,
       reward_allowed_features: reward_allowed_features.length ? reward_allowed_features : ['all'],
     };
   }
@@ -5231,6 +5255,27 @@ function renderAdminDashboardPage(csrfToken) {
         loadQuestAdminData();
       } else {
         out.textContent = '❌ ' + (d.error || 'Lỗi kiểm tra Bot');
+        out.style.color = '#f87171';
+      }
+    } catch (e) {
+      out.textContent = '❌ ' + (e.message || 'Lỗi');
+      out.style.color = '#f87171';
+    }
+  }
+
+  async function syncQuestMembersNow() {
+    const out = document.getElementById('qBotTestOut');
+    out.textContent = '⏳ Đang quét & khóa danh sách thành viên hiện có trong Server...';
+    out.style.color = '#38bdf8';
+    try {
+      await api('/admin/quest/save', buildQuestPayloadFromForm());
+      const d = await api('/admin/quest/sync-members', {});
+      if (d.success) {
+        out.textContent = '✅ ' + (d.message || 'Đã đồng bộ danh sách thành viên!');
+        out.style.color = '#34d399';
+        toast('👥 ' + (d.message || 'Đã đồng bộ thành viên!'));
+      } else {
+        out.textContent = '❌ ' + (d.error || 'Lỗi đồng bộ thành viên');
         out.style.color = '#f87171';
       }
     } catch (e) {
@@ -10211,9 +10256,14 @@ const DEFAULT_QUEST_SETTINGS = {
   max_claims_per_day: 12,
   claim_cooldown_sec: 15,
   max_keys_per_email: 1,
+  anti_rejoin_strict: true,
+  min_account_age_days: 0,
   quest_description: "Tạo link mời riêng, mời bạn bè vào Server Discord để nhận ngay +1 giờ dùng App cho mỗi người (chưa có Key sẽ nhận Key 1 giờ tự động qua Gmail).",
   quest_secret: "",
 };
+
+let MEM_QUEST_KNOWN_MEMBERS = null; // Map<userId, memberObj> (KV fallback cache)
+let MEM_GUILD_MEMBERS_CACHE = { guildId: "", fetchedAt: 0, members: [] };
 
 const QUEST_APPS_SCRIPT_TEMPLATE = `function doPost(e) {
   var SECRET = "THAY_BANG_MA_SECRET_CUA_BAN";
@@ -10311,6 +10361,8 @@ async function getQuestSettings(env, forceReload = false) {
   merged.claim_cooldown_sec = Math.min(600, Math.max(10, parseInt(merged.claim_cooldown_sec, 10) || 15));
   merged.max_keys_per_email = Math.min(5, Math.max(1, parseInt(merged.max_keys_per_email, 10) || 1));
   merged.invite_max_age_sec = Math.min(604800, Math.max(3600, parseInt(merged.invite_max_age_sec, 10) || 86400));
+  merged.anti_rejoin_strict = merged.anti_rejoin_strict !== false;
+  merged.min_account_age_days = Math.min(365, Math.max(0, parseInt(merged.min_account_age_days, 10) || 0));
   if (!merged.quest_secret || merged.quest_secret.length < 32) {
     merged.quest_secret = toHex(crypto.getRandomValues(new Uint8Array(32)));
     await sysPutRaw(env, "QUEST:SETTINGS", JSON.stringify(merged), { bestEffort: true });
@@ -10373,6 +10425,12 @@ async function saveQuestSettings(env, incoming) {
   }
   if (typeof incoming.quest_description === "string") {
     next.quest_description = incoming.quest_description.trim().slice(0, 300) || DEFAULT_QUEST_SETTINGS.quest_description;
+  }
+  if (typeof incoming.anti_rejoin_strict === "boolean") {
+    next.anti_rejoin_strict = incoming.anti_rejoin_strict;
+  }
+  if (incoming.min_account_age_days !== undefined) {
+    next.min_account_age_days = Math.min(365, Math.max(0, parseInt(incoming.min_account_age_days, 10) || 0));
   }
   if (incoming._rotate_secret === true || !next.quest_secret) {
     next.quest_secret = toHex(crypto.getRandomValues(new Uint8Array(32)));
@@ -10568,6 +10626,288 @@ async function discordFetchInviteUses(cfg, inviteCode, guildIdOverride = "", cha
   }
 
   return { ok: false, found: false, uses: 0, error: lastErr || "Bot thiếu quyền Manage Channels hoặc Manage Server để đọc lượt mời." };
+}
+
+// ---------- Anti Out/Join Spam Engine: Unique Discord Member ID Registry ----------
+function getDiscordAccountCreatedAtMs(userId) {
+  try {
+    const idBig = BigInt(String(userId || "0").trim());
+    if (idBig <= 0n) return 0;
+    return Number((idBig >> 22n) + 1420070400000n);
+  } catch {
+    return 0;
+  }
+}
+
+async function discordFetchAllGuildMembers(botToken, guildId, { bypassCache = false } = {}) {
+  const gId = String(guildId || "").trim();
+  if (!gId) return { ok: false, status: 0, needsIntent: false, error: "Chưa cấu hình Discord Server (Guild ID)." };
+  const now = nowMs();
+  if (!bypassCache && MEM_GUILD_MEMBERS_CACHE.guildId === gId && (now - MEM_GUILD_MEMBERS_CACHE.fetchedAt) < 5000 && MEM_GUILD_MEMBERS_CACHE.members.length >= 0) {
+    return { ok: true, members: MEM_GUILD_MEMBERS_CACHE.members };
+  }
+
+  const out = [];
+  let after = "0";
+  for (let page = 0; page < 10; page++) {
+    const qs = after !== "0" ? `?limit=1000&after=${after}` : `?limit=1000`;
+    const res = await discordBotFetch(botToken, `/guilds/${gId}/members${qs}`);
+    if (!res.ok || !Array.isArray(res.data)) {
+      const needsIntent = res.status === 403;
+      const errMsg = needsIntent
+        ? "Bot chưa bật 'SERVER MEMBERS INTENT' trong Discord Developer Portal (Bot -> Privileged Gateway Intents -> Server Members Intent) nên không thể kiểm tra chống out/join spam!"
+        : (res.error || "Không lấy được danh sách thành viên Server Discord.");
+      return { ok: false, status: res.status || 0, needsIntent, error: errMsg };
+    }
+    const batch = res.data;
+    for (const m of batch) {
+      const u = m && m.user;
+      if (!u || !u.id || u.bot) continue;
+      const uid = String(u.id);
+      const joinedMs = m.joined_at ? Date.parse(m.joined_at) : 0;
+      const uname = u.global_name || u.username || uid;
+      out.push({
+        user_id: uid,
+        username: String(uname).slice(0, 64),
+        joined_at_ms: isNaN(joinedMs) ? 0 : joinedMs,
+      });
+    }
+    if (batch.length < 1000) break;
+    const last = batch[batch.length - 1];
+    if (!last || !last.user || !last.user.id) break;
+    after = String(last.user.id);
+  }
+
+  MEM_GUILD_MEMBERS_CACHE = { guildId: gId, fetchedAt: now, members: out };
+  return { ok: true, members: out };
+}
+
+async function loadQuestKnownMembers(env) {
+  const db = await ensureD1(env);
+  const map = new Map();
+  if (db) {
+    const { results } = await db.prepare("SELECT * FROM quest_known_members").all();
+    for (const r of (results || [])) {
+      if (r && r.user_id) {
+        map.set(String(r.user_id), {
+          user_id: String(r.user_id),
+          username: String(r.username || ""),
+          first_joined_at: Number(r.first_joined_at || 0),
+          last_joined_at: Number(r.last_joined_at || 0),
+          first_seen_at: Number(r.first_seen_at || 0),
+          rejoin_count: Number(r.rejoin_count || 0),
+          credited: Number(r.credited || 0) ? 1 : 0,
+          credited_at: Number(r.credited_at || 0),
+          credited_machine_id: String(r.credited_machine_id || ""),
+          credited_invite_code: String(r.credited_invite_code || ""),
+        });
+      }
+    }
+    return map;
+  }
+
+  if (MEM_QUEST_KNOWN_MEMBERS instanceof Map) return MEM_QUEST_KNOWN_MEMBERS;
+  const raw = await sysGetRaw(env, "QUEST:KNOWN_MEMBERS");
+  let obj = {};
+  try { obj = raw ? JSON.parse(raw) : {}; } catch { obj = {}; }
+  if (obj && typeof obj === "object") {
+    for (const [uid, v] of Object.entries(obj)) {
+      if (!v || typeof v !== "object") continue;
+      map.set(uid, {
+        user_id: uid,
+        username: String(v.u || ""),
+        first_joined_at: Number(v.fj || 0),
+        last_joined_at: Number(v.lj || 0),
+        first_seen_at: Number(v.fs || 0),
+        rejoin_count: Number(v.rc || 0),
+        credited: Number(v.c || 0) ? 1 : 0,
+        credited_at: Number(v.ca || 0),
+        credited_machine_id: String(v.cm || ""),
+        credited_invite_code: String(v.ci || ""),
+      });
+    }
+  }
+  MEM_QUEST_KNOWN_MEMBERS = map;
+  return map;
+}
+
+async function saveQuestKnownMembers(env, fullMap, dirtyList) {
+  if (!Array.isArray(dirtyList) || dirtyList.length === 0) return;
+  const db = await ensureD1(env);
+  if (db) {
+    // Batch upserts in chunks of 50 statements
+    for (let i = 0; i < dirtyList.length; i += 50) {
+      const chunk = dirtyList.slice(i, i + 50);
+      const stmts = chunk.map(m =>
+        db.prepare("INSERT OR REPLACE INTO quest_known_members (user_id, username, first_joined_at, last_joined_at, first_seen_at, rejoin_count, credited, credited_at, credited_machine_id, credited_invite_code) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)")
+          .bind(m.user_id, m.username || "", m.first_joined_at || 0, m.last_joined_at || 0, m.first_seen_at || 0, m.rejoin_count || 0, m.credited ? 1 : 0, m.credited_at || 0, m.credited_machine_id || "", m.credited_invite_code || "")
+      );
+      await db.batch(stmts);
+    }
+    return;
+  }
+
+  MEM_QUEST_KNOWN_MEMBERS = fullMap;
+  const compact = {};
+  for (const [uid, m] of fullMap.entries()) {
+    compact[uid] = {
+      u: m.username || "",
+      fj: m.first_joined_at || 0,
+      lj: m.last_joined_at || 0,
+      fs: m.first_seen_at || 0,
+      rc: m.rejoin_count || 0,
+      c: m.credited ? 1 : 0,
+      ca: m.credited_at || 0,
+      cm: m.credited_machine_id || "",
+      ci: m.credited_invite_code || "",
+    };
+  }
+  await sysPutRaw(env, "QUEST:KNOWN_MEMBERS", JSON.stringify(compact), { bestEffort: false });
+}
+
+async function syncAndEvaluateGuildMembers(env, cfg, guildId, rec = null, { bypassCache = false, markUnseenAsBaseline = false } = {}) {
+  const gId = String(guildId || cfg.discord_guild_id || "").trim();
+  const fetched = await discordFetchAllGuildMembers(cfg.discord_bot_token, gId, { bypassCache });
+  if (!fetched.ok) return fetched;
+
+  const now = nowMs();
+  const knownMap = await loadQuestKnownMembers(env);
+  const dirty = [];
+  let newRejoinEvents = 0;
+
+  for (const m of fetched.members) {
+    const existing = knownMap.get(m.user_id);
+    if (!existing) {
+      const joinedMs = m.joined_at_ms || now;
+      const entry = {
+        user_id: m.user_id,
+        username: m.username,
+        first_joined_at: markUnseenAsBaseline ? Math.min(joinedMs, now - 60000) : joinedMs,
+        last_joined_at: joinedMs,
+        first_seen_at: markUnseenAsBaseline ? (now - 60000) : now,
+        rejoin_count: 0,
+        credited: 0,
+        credited_at: 0,
+        credited_machine_id: "",
+        credited_invite_code: "",
+      };
+      knownMap.set(m.user_id, entry);
+      dirty.push(entry);
+    } else {
+      let changed = false;
+      if (m.username && m.username !== existing.username) {
+        existing.username = m.username;
+        changed = true;
+      }
+      // PHÁT HIỆN CHÍNH XÁC ACC OUT RỒI JOIN LẠI: joined_at mới lớn hơn last_joined_at trước đó (>5s)
+      if (m.joined_at_ms > 0 && existing.last_joined_at > 0 && m.joined_at_ms > existing.last_joined_at + 5000) {
+        existing.rejoin_count = (existing.rejoin_count || 0) + 1;
+        existing.last_joined_at = m.joined_at_ms;
+        newRejoinEvents += 1;
+        changed = true;
+      } else if (m.joined_at_ms > 0 && existing.last_joined_at === 0) {
+        existing.last_joined_at = m.joined_at_ms;
+        changed = true;
+      }
+      if (changed) dirty.push(existing);
+    }
+  }
+
+  if (dirty.length > 0) {
+    await saveQuestKnownMembers(env, knownMap, dirty);
+  }
+
+  if (!rec) {
+    return {
+      ok: true,
+      members: fetched.members,
+      totalMembers: fetched.members.length,
+      knownCount: knownMap.size,
+      newRejoinEvents,
+      eligibleMembers: [],
+      blockedRejoinOrExistingCount: 0,
+      blockedTooYoungCount: 0,
+      knownMap,
+    };
+  }
+
+  const inviteCreatedAt = Number(rec.invite_created_at || 0);
+  const baselineIds = new Set(Array.isArray(rec.baseline_member_ids) ? rec.baseline_member_ids : []);
+  const minAgeMs = Math.max(0, Number(cfg.min_account_age_days || 0)) * 86400 * 1000;
+  const eligibleMembers = [];
+  let blockedRejoinOrExistingCount = 0;
+  let blockedTooYoungCount = 0;
+
+  for (const m of fetched.members) {
+    const known = knownMap.get(m.user_id);
+    if (!known) continue;
+    const joinedAfterInvite = m.joined_at_ms >= (inviteCreatedAt - 15000);
+    if (!joinedAfterInvite) continue;
+
+    // 1. Đã từng được tính thưởng (bất kỳ máy/link nào), hoặc đã out rồi join lại, hoặc đã có mặt trước khi tạo link!
+    const isAlreadyCredited = known.credited === 1;
+    const isRejoiner = (known.rejoin_count || 0) > 0;
+    const isInBaseline = baselineIds.has(m.user_id);
+    const joinedOriginallyBeforeInvite = known.first_joined_at > 0 && known.first_joined_at < (inviteCreatedAt - 15000);
+
+    if (isAlreadyCredited || isRejoiner || isInBaseline || joinedOriginallyBeforeInvite) {
+      blockedRejoinOrExistingCount += 1;
+      continue;
+    }
+
+    // 2. Kiểm tra tuổi tài khoản Discord (chống acc clone mới tạo)
+    if (minAgeMs > 0) {
+      const createdAtMs = getDiscordAccountCreatedAtMs(m.user_id);
+      if (createdAtMs > 0 && (now - createdAtMs) < minAgeMs) {
+        blockedTooYoungCount += 1;
+        continue;
+      }
+    }
+
+    eligibleMembers.push({
+      user_id: m.user_id,
+      username: m.username,
+      joined_at_ms: m.joined_at_ms,
+      first_joined_at: known.first_joined_at,
+    });
+  }
+
+  eligibleMembers.sort((a, b) => (a.first_joined_at || 0) - (b.first_joined_at || 0));
+  return {
+    ok: true,
+    members: fetched.members,
+    totalMembers: fetched.members.length,
+    knownCount: knownMap.size,
+    newRejoinEvents,
+    eligibleMembers,
+    blockedRejoinOrExistingCount,
+    blockedTooYoungCount,
+    knownMap,
+  };
+}
+
+async function markQuestMemberCredited(env, knownMap, memberObj, machineId, inviteCode) {
+  if (!memberObj || !memberObj.user_id) return;
+  const uid = String(memberObj.user_id);
+  const now = nowMs();
+  const entry = knownMap.get(uid) || {
+    user_id: uid,
+    username: memberObj.username || "",
+    first_joined_at: memberObj.joined_at_ms || now,
+    last_joined_at: memberObj.joined_at_ms || now,
+    first_seen_at: now,
+    rejoin_count: 0,
+    credited: 0,
+    credited_at: 0,
+    credited_machine_id: "",
+    credited_invite_code: "",
+  };
+  entry.credited = 1;
+  entry.credited_at = now;
+  entry.credited_machine_id = String(machineId || "").slice(0, 64);
+  entry.credited_invite_code = String(inviteCode || "").slice(0, 32);
+  knownMap.set(uid, entry);
+  await saveQuestKnownMembers(env, knownMap, [entry]);
 }
 
 // ---------- Server-Only Gmail Delivery Engine (SMTPS TLS 465 / Apps Script / OAuth2 / Resend) ----------
@@ -10855,7 +11195,7 @@ async function computeQuestIpHash(req, questSecret) {
   return (await sha256Hex(`QT_QIP:${ip}:${questSecret}`)).slice(0, 16);
 }
 
-async function issueQuestClaimTicket(req, cfg, { machineId, inviteCode, targetClaimIndex, mode, licenseKey }) {
+async function issueQuestClaimTicket(req, cfg, { machineId, inviteCode, targetClaimIndex, mode, licenseKey, memberUserId = "" }) {
   const ipHash = await computeQuestIpHash(req, cfg.quest_secret);
   const tid = toHex(crypto.getRandomValues(new Uint8Array(12)));
   const ticketObj = {
@@ -10866,6 +11206,7 @@ async function issueQuestClaimTicket(req, cfg, { machineId, inviteCode, targetCl
     idx: targetClaimIndex,
     mode,
     key: licenseKey || "",
+    m_uid: memberUserId || "",
     iph: ipHash,
     exp: nowMs() + QUEST_TICKET_TTL_MS,
   };
@@ -10986,6 +11327,7 @@ async function handleQuestStatus(req, env) {
     let inviteExpiresAt = rec ? (rec.invite_expires_at || null) : null;
     let liveUses = 0;
     let claimedUses = rec ? Math.max(0, parseInt(rec.claimed_uses, 10) || 0) : 0;
+    let burnedUses = rec ? Math.max(0, parseInt(rec.burned_uses, 10) || 0) : 0;
     let inviteActive = false;
     let discordWarning = null;
 
@@ -11005,7 +11347,45 @@ async function handleQuestStatus(req, env) {
       }
     }
 
-    const availableClaims = inviteActive ? Math.max(0, liveUses - claimedUses) : 0;
+    let usesDelta = inviteActive ? Math.max(0, liveUses - claimedUses - burnedUses) : 0;
+    let availableClaims = usesDelta;
+    let targetMemberId = "";
+
+    // CHỐNG 1 ACC OUT RỒI JOIN LẠI SPAM: Xác minh trực tiếp ID thành viên mới đang ở trong Server!
+    if (inviteActive && cfg.anti_rejoin_strict !== false) {
+      const gId = (rec && rec.guild_id) || cfg.discord_guild_id;
+      // Khi usesDelta > 0 (vừa có người join), LUÔN bỏ qua cache để lấy danh sách thành viên LIVE tức thì!
+      const memEval = await syncAndEvaluateGuildMembers(env, cfg, gId, rec, { bypassCache: usesDelta > 0 });
+      if (!memEval.ok) {
+        availableClaims = 0;
+        discordWarning = memEval.error;
+      } else if (usesDelta > 0) {
+        if (memEval.eligibleMembers.length === 0) {
+          availableClaims = 0;
+          if (memEval.newRejoinEvents > 0 || (memEval.blockedRejoinOrExistingCount > 0 && memEval.blockedTooYoungCount === 0)) {
+            // Đốt vĩnh viễn lượt uses giả do 1 acc out rồi join lại!
+            rec.burned_uses = burnedUses + usesDelta;
+            rec.rejoin_blocked_total = (rec.rejoin_blocked_total || 0) + usesDelta;
+            burnedUses = rec.burned_uses;
+            usesDelta = 0;
+            await putQuestRecord(env, machineId, rec);
+            await logSecurityAlert(env, req, "Chặn spam nhiệm vụ: Phát hiện acc Discord cũ out rồi join lại server", {
+              mid: machineId,
+              invite_code: inviteCode,
+            });
+            discordWarning = "🚫 Phát hiện tài khoản cũ thoát ra vào lại (hoặc đã từng nhận thưởng). Lượt mời gian lận đã bị hủy — mỗi tài khoản Discord mới chỉ được tính +1 giờ DUY NHẤT 1 lần!";
+          } else if (memEval.blockedTooYoungCount > 0) {
+            discordWarning = `⚠️ Tài khoản vừa vào Server mới lập chưa đủ ${cfg.min_account_age_days} ngày tuổi nên không hợp lệ.`;
+          } else {
+            discordWarning = "⚠️ Người bạn mời đã rời khỏi Server trước khi nhận thưởng. Tài khoản mới phải ở lại trong Server mới nhận được +1 giờ!";
+          }
+        } else {
+          availableClaims = Math.min(usesDelta, memEval.eligibleMembers.length);
+          targetMemberId = memEval.eligibleMembers[0].user_id;
+        }
+      }
+    }
+
     const hasIssuedKey = !!(rec && rec.issued_key);
     const needsEmailForNewKey = !auth.loggedIn && !hasIssuedKey;
     const cooldownLeftSec = rec && rec.last_claim_at
@@ -11020,9 +11400,10 @@ async function handleQuestStatus(req, env) {
       const issued = await issueQuestClaimTicket(req, cfg, {
         machineId,
         inviteCode,
-        targetClaimIndex: claimedUses + 1,
+        targetClaimIndex: claimedUses + burnedUses + 1,
         mode,
         licenseKey: targetKey,
+        memberUserId: targetMemberId,
       });
       claimTicket = issued.claimTicket;
       claimProofKey = issued.claimProofKey;
@@ -11039,7 +11420,7 @@ async function handleQuestStatus(req, env) {
       invite_code: inviteCode || null,
       invite_url: inviteUrl || null,
       invite_expires_at: inviteExpiresAt,
-      total_uses: liveUses,
+      total_uses: Math.max(claimedUses, liveUses - burnedUses),
       claimed_uses: claimedUses,
       available_claims: availableClaims,
       total_claimed_all_time: rec ? (rec.total_claimed || 0) : 0,
@@ -11126,6 +11507,17 @@ async function handleQuestCreateInvite(req, env) {
     existing.invite_created_at = nowMs();
     existing.invite_expires_at = created.expires_at;
     existing.claimed_uses = 0; // Link mới bắt đầu từ 0 lượt mời (vẫn giữ nguyên daily_claims, issued_key, email!)
+    existing.burned_uses = 0;
+    existing.baseline_member_ids = [];
+
+    // Chụp ảnh danh sách toàn bộ thành viên đã có sẵn trong Server ngay lúc tạo link để chặn thành viên cũ out rồi join lại!
+    if (cfg.anti_rejoin_strict !== false && existing.guild_id) {
+      const snap = await syncAndEvaluateGuildMembers(env, cfg, existing.guild_id, null, { bypassCache: true });
+      if (snap.ok && Array.isArray(snap.members)) {
+        existing.baseline_member_ids = snap.members.map(m => m.user_id).slice(0, 5000);
+      }
+    }
+
     await putQuestRecord(env, machineId, existing);
     await bumpQuestStats(env, { invites: 1 });
 
@@ -11185,7 +11577,9 @@ async function handleQuestClaim(req, env) {
       return { valid: false, cracked: true, error: "Chứng chỉ nhận thưởng này đã được sử dụng!" };
     }
 
-    const expectedNextIdx = Math.max(0, parseInt(rec.claimed_uses, 10) || 0) + 1;
+    const curClaimedUses = Math.max(0, parseInt(rec.claimed_uses, 10) || 0);
+    const curBurnedUses = Math.max(0, parseInt(rec.burned_uses, 10) || 0);
+    const expectedNextIdx = curClaimedUses + curBurnedUses + 1;
     if (ticket.idx !== expectedNextIdx) {
       return { valid: false, error: "Trạng thái lượt mời đã thay đổi, vui lòng bấm Kiểm tra lại." };
     }
@@ -11229,6 +11623,45 @@ async function handleQuestClaim(req, env) {
       return { valid: false, error: "Chưa có thêm người mới tham gia server qua link mời của bạn." };
     }
 
+    // 4B. CHỐNG 1 ACC OUT RỒI JOIN LẠI SPAM (Xác minh LIVE danh sách thành viên Server!)
+    let targetMemberObj = null;
+    let memberKnownMap = null;
+    let eligibleAfterThisClaim = 0;
+    if (cfg.anti_rejoin_strict !== false) {
+      const gId = rec.guild_id || cfg.discord_guild_id;
+      const memEval = await syncAndEvaluateGuildMembers(env, cfg, gId, rec, { bypassCache: true });
+      if (!memEval.ok) {
+        return { valid: false, error: memEval.error };
+      }
+      memberKnownMap = memEval.knownMap;
+      targetMemberObj = ticket.m_uid
+        ? memEval.eligibleMembers.find(m => m.user_id === ticket.m_uid)
+        : memEval.eligibleMembers[0];
+
+      if (!targetMemberObj) {
+        // Nếu phát hiện acc cũ out rồi join lại -> đốt luôn lượt uses giả!
+        const fakeDelta = Math.max(0, live.uses - curClaimedUses - curBurnedUses);
+        if (fakeDelta > 0 && (memEval.blockedRejoinOrExistingCount > 0 || memEval.newRejoinEvents > 0)) {
+          rec.burned_uses = curBurnedUses + fakeDelta;
+          rec.rejoin_blocked_total = (rec.rejoin_blocked_total || 0) + fakeDelta;
+          await putQuestRecord(env, machineId, rec);
+          await logSecurityAlert(env, req, "Chặn /quest/claim gian lận: 1 acc Discord out rồi join lại spam", {
+            mid: machineId,
+            invite_code: rec.invite_code,
+          });
+          return {
+            valid: false,
+            error: "🚫 Từ chối nhận thưởng: Phát hiện tài khoản cũ thoát ra vào lại hoặc đã từng nhận thưởng! Mỗi tài khoản Discord mới chỉ được tính +1 giờ DUY NHẤT 1 lần.",
+          };
+        }
+        return {
+          valid: false,
+          error: "⚠️ Tài khoản mới mời đã rời khỏi Server hoặc không đủ điều kiện. Hãy giữ người được mời ở lại Server và bấm Kiểm tra lại!",
+        };
+      }
+      eligibleAfterThisClaim = Math.max(0, memEval.eligibleMembers.length - 1);
+    }
+
     // 5. Đặt khóa xử lý + đánh dấu ticket chống Race Condition & Replay
     MEM_USED_QUEST_TICKETS.set(ticket.tid, now + 300000);
     rec.claim_lock_until = now + 20000;
@@ -11237,6 +11670,11 @@ async function handleQuestClaim(req, env) {
     try {
       // TRẦN CỨNG TUYỆT ĐỐI: MỌI NHÁNH CHỈ CẤP / CỘNG ĐÚNG QUEST_REWARD_PER_CLAIM_MS = 1 GIỜ!
       if (ticket.mode === "extend_key") {
+        // Đánh dấu vĩnh viễn Discord User ID này đã được tính thưởng trước khi cộng giờ!
+        if (targetMemberObj && memberKnownMap) {
+          await markQuestMemberCredited(env, memberKnownMap, targetMemberObj, machineId, rec.invite_code);
+        }
+
         const lic = loggedInAuth.lic;
         if (lic.start_on_activate && !lic.activated_at && !lic.expires_at) {
           lic.duration_ms = (lic.duration_ms || 0) + QUEST_REWARD_PER_CLAIM_MS;
@@ -11247,7 +11685,7 @@ async function handleQuestClaim(req, env) {
         lic.quest_extended_hours = (lic.quest_extended_hours || 0) + 1;
         await putLicense(env, loggedInAuth.key, lic);
 
-        rec.claimed_uses = ticket.idx;
+        rec.claimed_uses = curClaimedUses + 1;
         rec.total_claimed = (rec.total_claimed || 0) + 1;
         rec.last_claim_at = now;
         rec.claim_lock_until = 0;
@@ -11261,17 +11699,20 @@ async function handleQuestClaim(req, env) {
           invite_code: rec.invite_code,
           claim_index: ticket.idx,
           added_hours: 1,
+          discord_user_id: targetMemberObj ? targetMemberObj.user_id : "",
+          discord_username: targetMemberObj ? targetMemberObj.username : "",
           machine_id: machineId.slice(0, 16),
           ip,
         });
 
+        const remRaw = Math.max(0, live.uses - (rec.claimed_uses + curBurnedUses));
         return {
           valid: true,
           mode: "extended_key",
           added_hours: 1,
           expires_at: lic.expires_at,
           duration_ms: lic.duration_ms,
-          remaining_claims: Math.max(0, live.uses - rec.claimed_uses),
+          remaining_claims: cfg.anti_rejoin_strict !== false ? Math.min(remRaw, eligibleAfterThisClaim) : remRaw,
           message: "🎉 Đã cộng trực tiếp +1 giờ vào License Key của bạn!",
         };
       }
@@ -11312,7 +11753,7 @@ async function handleQuestClaim(req, env) {
           quest_extended_hours: 1,
         };
 
-        // Gửi Gmail TRƯỚC — chỉ lưu Key & trừ lượt nếu gửi Gmail THÀNH CÔNG!
+        // Gửi Gmail TRƯỚC — chỉ lưu Key, khóa Discord ID & trừ lượt nếu gửi Gmail THÀNH CÔNG!
         const mailRes = await sendQuestRewardEmail(cfg, {
           toEmail: parsedEmail.email,
           licenseKey: newKey,
@@ -11325,12 +11766,15 @@ async function handleQuestClaim(req, env) {
           return { valid: false, error: `Không thể gửi Gmail tự động (${mailRes.error}). Lượt mời của bạn vẫn được giữ nguyên!` };
         }
 
+        if (targetMemberObj && memberKnownMap) {
+          await markQuestMemberCredited(env, memberKnownMap, targetMemberObj, machineId, rec.invite_code);
+        }
         await putLicense(env, newKey, licData);
         await incrementQuestEmailKeyCount(env, parsedEmail.canonical);
 
         rec.issued_key = newKey;
         rec.email = parsedEmail.email;
-        rec.claimed_uses = ticket.idx;
+        rec.claimed_uses = curClaimedUses + 1;
         rec.total_claimed = (rec.total_claimed || 0) + 1;
         rec.last_claim_at = now;
         rec.claim_lock_until = 0;
@@ -11345,18 +11789,20 @@ async function handleQuestClaim(req, env) {
           invite_code: rec.invite_code,
           claim_index: ticket.idx,
           added_hours: 1,
+          discord_user_id: targetMemberObj ? targetMemberObj.user_id : "",
+          discord_username: targetMemberObj ? targetMemberObj.username : "",
           machine_id: machineId.slice(0, 16),
           ip,
         });
 
-        // KHÔNG trả mã Key thô ra response — bắt buộc mở đúng Gmail của mình để lấy Key (chống farm bằng Gmail giả!)
+        const remRaw = Math.max(0, live.uses - (rec.claimed_uses + curBurnedUses));
         return {
           valid: true,
           mode: "emailed_new_key",
           added_hours: 1,
           key_masked: maskLicenseKeyStr(newKey),
           email_masked: maskEmailStr(parsedEmail.email),
-          remaining_claims: Math.max(0, live.uses - rec.claimed_uses),
+          remaining_claims: cfg.anti_rejoin_strict !== false ? Math.min(remRaw, eligibleAfterThisClaim) : remRaw,
           message: `✅ Đã gửi Key 1 giờ tới ${maskEmailStr(parsedEmail.email)}! Hãy mở Gmail (kiểm tra cả mục Thư rác/Spam) để copy Key và nhập vào App.`,
         };
       }
@@ -11369,6 +11815,9 @@ async function handleQuestClaim(req, env) {
           await putQuestRecord(env, machineId, rec);
           return { valid: false, error: "Key nhiệm vụ trước đó không còn hợp lệ hoặc đã bị khóa." };
         }
+        if (targetMemberObj && memberKnownMap) {
+          await markQuestMemberCredited(env, memberKnownMap, targetMemberObj, machineId, rec.invite_code);
+        }
         if (lic.start_on_activate && !lic.activated_at && !lic.expires_at) {
           lic.duration_ms = (lic.duration_ms || 0) + QUEST_REWARD_PER_CLAIM_MS;
         } else {
@@ -11378,7 +11827,7 @@ async function handleQuestClaim(req, env) {
         lic.quest_extended_hours = (lic.quest_extended_hours || 0) + 1;
         await putLicense(env, rec.issued_key, lic);
 
-        rec.claimed_uses = ticket.idx;
+        rec.claimed_uses = curClaimedUses + 1;
         rec.total_claimed = (rec.total_claimed || 0) + 1;
         rec.last_claim_at = now;
         rec.claim_lock_until = 0;
@@ -11393,10 +11842,13 @@ async function handleQuestClaim(req, env) {
           invite_code: rec.invite_code,
           claim_index: ticket.idx,
           added_hours: 1,
+          discord_user_id: targetMemberObj ? targetMemberObj.user_id : "",
+          discord_username: targetMemberObj ? targetMemberObj.username : "",
           machine_id: machineId.slice(0, 16),
           ip,
         });
 
+        const remRaw = Math.max(0, live.uses - (rec.claimed_uses + curBurnedUses));
         return {
           valid: true,
           mode: "extended_issued_key",
@@ -11405,7 +11857,7 @@ async function handleQuestClaim(req, env) {
           email_masked: rec.email ? maskEmailStr(rec.email) : null,
           expires_at: lic.expires_at,
           duration_ms: lic.duration_ms,
-          remaining_claims: Math.max(0, live.uses - rec.claimed_uses),
+          remaining_claims: cfg.anti_rejoin_strict !== false ? Math.min(remRaw, eligibleAfterThisClaim) : remRaw,
           message: `🎉 Đã cộng thêm +1 giờ vào Key (${maskLicenseKeyStr(rec.issued_key)}) đã gửi về Gmail ${maskEmailStr(rec.email || "")}!`,
         };
       }
@@ -11454,6 +11906,8 @@ async function handleAdminQuestGet(req, env) {
       max_claims_per_day: cfg.max_claims_per_day,
       claim_cooldown_sec: cfg.claim_cooldown_sec,
       max_keys_per_email: cfg.max_keys_per_email,
+      anti_rejoin_strict: cfg.anti_rejoin_strict !== false,
+      min_account_age_days: cfg.min_account_age_days || 0,
       quest_description: cfg.quest_description || DEFAULT_QUEST_SETTINGS.quest_description,
     },
     stats,
@@ -11481,12 +11935,37 @@ async function handleAdminQuestTestBot(req, env) {
   if (cfg.discord_channel_id) {
     const invs = await discordBotFetch(cfg.discord_bot_token, `/channels/${cfg.discord_channel_id}/invites`);
     if (invs.ok && Array.isArray(invs.data)) {
-      detail += ` • Đọc được ${invs.data.length} link mời trên kênh ${cfg.discord_channel_id}`;
+      detail += ` • Đọc được ${invs.data.length} link mời`;
     } else {
       return json({ success: false, error: `${detail} nhưng không đọc được invite kênh ${cfg.discord_channel_id}: ${invs.error} (hãy cấp quyền Manage Channels + Create Instant Invite cho Bot!)` }, 400);
     }
   }
+  if (cfg.discord_guild_id) {
+    const memSync = await syncAndEvaluateGuildMembers(env, cfg, cfg.discord_guild_id, null, { bypassCache: true, markUnseenAsBaseline: true });
+    if (memSync.ok) {
+      detail += ` • 🛡️ Chống Out/Join OK (đã đồng bộ ${memSync.totalMembers} thành viên hiện tại)`;
+    } else {
+      return json({ success: false, error: `${detail} — ⚠️ ${memSync.error}` }, 400);
+    }
+  }
   return json({ success: true, message: `${detail} — Hoạt động hoàn hảo!` });
+}
+
+async function handleAdminQuestSyncMembers(req, env) {
+  const guard = await requireAdmin(req, env);
+  if (guard.res) return guard.res;
+  const cfg = await getQuestSettings(env, true);
+  if (!cfg.discord_bot_token || !cfg.discord_guild_id) {
+    return json({ success: false, error: "Vui lòng nhập Bot Token và Discord Server (Guild ID) trước!" }, 400);
+  }
+  const memSync = await syncAndEvaluateGuildMembers(env, cfg, cfg.discord_guild_id, null, { bypassCache: true, markUnseenAsBaseline: true });
+  if (!memSync.ok) return json({ success: false, error: memSync.error }, 400);
+  return json({
+    success: true,
+    total_members: memSync.totalMembers,
+    known_count: memSync.knownCount,
+    message: `Đã khóa danh sách ${memSync.totalMembers} thành viên hiện có (tổng ${memSync.knownCount} ID đã lưu). Các tài khoản này không thể out ra join lại để spam!`,
+  });
 }
 
 async function handleAdminQuestTestEmail(req, env) {
@@ -11573,6 +12052,7 @@ export default {
         case "/admin/quest/get":            return await handleAdminQuestGet(req, env);
         case "/admin/quest/save":           return await handleAdminQuestSave(req, env);
         case "/admin/quest/test-bot":       return await handleAdminQuestTestBot(req, env);
+        case "/admin/quest/sync-members":   return await handleAdminQuestSyncMembers(req, env);
         case "/admin/quest/test-email":     return await handleAdminQuestTestEmail(req, env);
         case "/admin/quest/rotate-secret":  return await handleAdminQuestRotateSecret(req, env);
         case "/admin/quest/clear-logs":     return await handleAdminQuestClearLogs(req, env);
