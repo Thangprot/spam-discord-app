@@ -5639,9 +5639,9 @@ function renderAdminDashboardPage(csrfToken) {
           + '<div style="font-size:11px;color:var(--muted);margin-top:2px;">' + escHtml(g.note || '') + ' • Chức năng: ' + escHtml(g.allowed_features_label || 'Full') + ' • Hạn nhập: ' + escHtml(expTxt)
           + (g.bound_email ? (' • Dành riêng: ' + escHtml(g.bound_email)) : '') + '</div></div>'
           + '<div style="display:flex;gap:6px;">'
-          + '<button class="btn-sm btn-slate" onclick="copyOne(\'' + escHtml(g.code) + '\')">📋 Copy</button>'
-          + '<button class="btn-sm ' + (g.disabled ? 'btn-green' : 'btn-orange') + '" onclick="toggleAdminGiftcode(\'' + escHtml(g.code) + '\')">' + (g.disabled ? 'Mở' : 'Khóa') + '</button>'
-          + '<button class="btn-sm btn-red" onclick="deleteAdminGiftcode(\'' + escHtml(g.code) + '\')">🗑️</button>'
+          + '<button class="btn-sm btn-slate" onclick="copyOne(\\'' + escHtml(g.code) + '\\')">📋 Copy</button>'
+          + '<button class="btn-sm ' + (g.disabled ? 'btn-green' : 'btn-orange') + '" onclick="toggleAdminGiftcode(\\'' + escHtml(g.code) + '\\')">' + (g.disabled ? 'Mở' : 'Khóa') + '</button>'
+          + '<button class="btn-sm btn-red" onclick="deleteAdminGiftcode(\\'' + escHtml(g.code) + '\\')">🗑️</button>'
           + '</div></div>';
       }).join('');
     } catch (e) {
