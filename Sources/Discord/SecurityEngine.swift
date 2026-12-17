@@ -315,6 +315,63 @@ struct InviteQuestClaimResponse: Codable {
     let cracked: Bool?
 }
 
+struct WeeklyPrizeItemDTO: Codable, Identifiable {
+    let rank: Int
+    let label: String?
+    let duration_label: String?
+    let features_label: String?
+    var id: Int { rank }
+}
+
+struct WeeklyLeaderboardRowDTO: Codable, Identifiable {
+    let rank: Int
+    let display_name: String?
+    let valid_invites: Int?
+    let email_masked: String?
+    let is_me: Bool?
+    let awarded: Bool?
+    var id: Int { rank }
+}
+
+struct WeeklyLeaderboardResponse: Codable {
+    let valid: Bool?
+    let enabled: Bool?
+    let week_key: String?
+    let week_label: String?
+    let week_end_ms: Double?
+    let min_invites_for_prize: Int?
+    let prizes: [WeeklyPrizeItemDTO]?
+    let leaderboard: [WeeklyLeaderboardRowDTO]?
+    let my_rank: Int?
+    let my_invites: Int?
+    let my_display_name: String?
+    let my_email_masked: String?
+    let has_prize_email: Bool?
+    let error: String?
+    let cracked: Bool?
+}
+
+struct QuestSetProfileResponse: Codable {
+    let valid: Bool?
+    let display_name: String?
+    let email_masked: String?
+    let message: String?
+    let error: String?
+}
+
+struct GiftcodeRedeemResponse: Codable {
+    let valid: Bool?
+    let mode: String?
+    let code: String?
+    let created_key: String?
+    let duration_label: String?
+    let expires_at: Double?
+    let allowed_features: [String]?
+    let message: String?
+    let error: String?
+    let cracked: Bool?
+}
+
 struct RemoteConfigDTO: Codable {
     let api_base: String?
     let gateway_url: String?

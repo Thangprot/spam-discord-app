@@ -1045,6 +1045,8 @@ struct LockView: View {
         case photoQR
         case adminInfo
         case inviteQuest
+        case weeklyTop
+        case giftcode
         var id: String { rawValue }
     }
 
@@ -1253,6 +1255,43 @@ struct LockView: View {
                     }
                     .padding(.horizontal, 22)
 
+                    HStack(spacing: 10) {
+                        Button {
+                            isKeyFocused = false
+                            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                            activeSheet = .weeklyTop
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "trophy.fill").foregroundColor(.yellow)
+                                Text("Top Mời Tuần")
+                                    .font(.system(size: 12.5, weight: .heavy, design: .rounded))
+                                    .foregroundColor(.white)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                            .background(Color.yellow.opacity(0.16), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).stroke(Color.yellow.opacity(0.4), lineWidth: 1))
+                        }
+
+                        Button {
+                            isKeyFocused = false
+                            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                            activeSheet = .giftcode
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "ticket.fill").foregroundColor(.orange)
+                                Text("Nhập Giftcode")
+                                    .font(.system(size: 12.5, weight: .heavy, design: .rounded))
+                                    .foregroundColor(.white)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                            .background(Color.orange.opacity(0.18), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).stroke(Color.orange.opacity(0.45), lineWidth: 1))
+                        }
+                    }
+                    .padding(.horizontal, 22)
+
                     if case .expired(let d) = license.status {
                         HStack(spacing: 6) {
                             Image(systemName: "clock.fill")
@@ -1330,7 +1369,11 @@ struct LockView: View {
             case .adminInfo:
                 LicenseAdminInfoView().environmentObject(license)
             case .inviteQuest:
-                InviteQuestSheetView(isLoggedIn: false)
+                InviteQuestSheetView(isLoggedIn: false, initialTab: 0)
+            case .weeklyTop:
+                InviteQuestSheetView(isLoggedIn: false, initialTab: 1)
+            case .giftcode:
+                InviteQuestSheetView(isLoggedIn: false, initialTab: 2)
             }
         }
     }
@@ -1450,6 +1493,7 @@ struct AboutView: View {
     @State private var showFullKey = false
     @State private var copiedAdmin = false
     @State private var showInviteQuestSheet = false
+    @State private var inviteQuestInitialTab = 0
 
     private func legendColor(_ name: String) -> Color {
         switch name.lowercased() {
@@ -1506,7 +1550,7 @@ struct AboutView: View {
             }
             .toolbar(.hidden, for: .navigationBar)
             .sheet(isPresented: $showInviteQuestSheet) {
-                InviteQuestSheetView(isLoggedIn: true)
+                InviteQuestSheetView(isLoggedIn: true, initialTab: inviteQuestInitialTab)
             }
         }
     }
@@ -1523,9 +1567,9 @@ struct AboutView: View {
                         .foregroundColor(.white)
                 }
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Nhiệm Vụ Mời Bạn (+1 Giờ / Người)")
+                    Text("Nhiệm Vụ, Top Tuần & Giftcode")
                         .font(.system(size: 15, weight: .bold, design: .rounded))
-                    Text("Mời bạn vào Server Discord để cộng trực tiếp +1 giờ vào Key đang dùng")
+                    Text("Mời bạn +1h/người • Đua Top 1–2–3 tuần nhận Giftcode qua Gmail")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -1533,6 +1577,7 @@ struct AboutView: View {
             }
 
             Button {
+                inviteQuestInitialTab = 0
                 showInviteQuestSheet = true
             } label: {
                 HStack(spacing: 8) {
@@ -1549,6 +1594,40 @@ struct AboutView: View {
                 )
             }
             .buttonStyle(.plain)
+
+            HStack(spacing: 8) {
+                Button {
+                    inviteQuestInitialTab = 1
+                    showInviteQuestSheet = true
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "trophy.fill").foregroundColor(.yellow)
+                        Text("Top Mời Tuần")
+                            .font(.system(size: 12, weight: .bold, design: .rounded))
+                            .foregroundColor(.primary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                    .background(Color.yellow.opacity(0.16), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    inviteQuestInitialTab = 2
+                    showInviteQuestSheet = true
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "ticket.fill").foregroundColor(.orange)
+                        Text("Nhập Giftcode")
+                            .font(.system(size: 12, weight: .bold, design: .rounded))
+                            .foregroundColor(.primary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                    .background(Color.orange.opacity(0.16), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
         }
         .studioCard()
     }

@@ -340,3 +340,58 @@ data class InviteQuestClaimResponse(
     val error: String? = null,
     val cracked: Boolean? = null
 )
+
+data class WeeklyPrizeItemDTO(
+    val rank: Int = 1,
+    val label: String? = null,
+    val duration_label: String? = null,
+    val features_label: String? = null
+)
+
+data class WeeklyLeaderboardRowDTO(
+    val rank: Int = 0,
+    val display_name: String? = null,
+    val valid_invites: Int? = null,
+    val email_masked: String? = null,
+    val is_me: Boolean? = null,
+    val awarded: Boolean? = null
+)
+
+data class WeeklyLeaderboardResponse(
+    val valid: Boolean? = null,
+    val enabled: Boolean? = null,
+    val week_key: String? = null,
+    val week_label: String? = null,
+    val week_end_ms: Double? = null,
+    val min_invites_for_prize: Int? = null,
+    val prizes: List<WeeklyPrizeItemDTO>? = null,
+    val leaderboard: List<WeeklyLeaderboardRowDTO>? = null,
+    val my_rank: Int? = null,
+    val my_invites: Int? = null,
+    val my_display_name: String? = null,
+    val my_email_masked: String? = null,
+    val has_prize_email: Boolean? = null,
+    val error: String? = null,
+    val cracked: Boolean? = null
+)
+
+data class QuestSetProfileResponse(
+    val valid: Boolean? = null,
+    val display_name: String? = null,
+    val email_masked: String? = null,
+    val message: String? = null,
+    val error: String? = null
+)
+
+data class GiftcodeRedeemResponse(
+    val valid: Boolean? = null,
+    val mode: String? = null,
+    val code: String? = null,
+    val created_key: String? = null,
+    val duration_label: String? = null,
+    val expires_at: Double? = null,
+    val allowed_features: List<String>? = null,
+    val message: String? = null,
+    val error: String? = null,
+    val cracked: Boolean? = null
+)

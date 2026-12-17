@@ -152,10 +152,15 @@ private fun ActivationGateScreen(licState: LicenseUiState) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var keyInput by remember(licState.licenseKey) { mutableStateOf(licState.licenseKey) }
-    var showQuestDialog by remember { mutableStateOf(false) }
+    var questDialogTab by remember { mutableStateOf<Int?>(null) }
 
-    if (showQuestDialog) {
-        InviteQuestDialog(isLoggedIn = false, onDismiss = { showQuestDialog = false })
+    val openTab = questDialogTab
+    if (openTab != null) {
+        InviteQuestDialog(
+            isLoggedIn = false,
+            initialTab = openTab,
+            onDismiss = { questDialogTab = null }
+        )
     }
 
     val qrPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
@@ -175,6 +180,8 @@ private fun ActivationGateScreen(licState: LicenseUiState) {
         modifier = Modifier
             .fillMaxSize()
             .background(Brush.verticalGradient(listOf(Color(0xFF090D16), Color(0xFF0F172A), Color(0xFF090D16))))
+            .imePadding()
+            .verticalScroll(rememberScrollState())
             .padding(22.dp),
         contentAlignment = Alignment.Center
     ) {
@@ -266,12 +273,32 @@ private fun ActivationGateScreen(licState: LicenseUiState) {
 
                 Spacer(Modifier.height(12.dp))
                 OutlinedButton(
-                    onClick = { showQuestDialog = true },
-                    modifier = Modifier.fillMaxWidth().height(46.dp),
+                    onClick = { questDialogTab = 0 },
+                    modifier = Modifier.fillMaxWidth().height(44.dp),
                     shape = RoundedCornerShape(13.dp),
                     border = BorderStroke(1.dp, AccentGreen.copy(alpha = 0.65f))
                 ) {
-                    Text("🎁 Chưa có Key? Làm nhiệm vụ nhận Key 1h (Gmail)", color = AccentGreen, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    Text("🎁 Chưa có Key? Làm nhiệm vụ nhận Key 1h (Gmail)", color = AccentGreen, fontWeight = FontWeight.Bold, fontSize = 11.8.sp)
+                }
+
+                Spacer(Modifier.height(8.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = { questDialogTab = 1 },
+                        modifier = Modifier.weight(1f).height(42.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, AccentAmber.copy(alpha = 0.65f))
+                    ) {
+                        Text("🏆 Top Mời Tuần", color = AccentAmber, fontWeight = FontWeight.Bold, fontSize = 11.5.sp, maxLines = 1)
+                    }
+                    OutlinedButton(
+                        onClick = { questDialogTab = 2 },
+                        modifier = Modifier.weight(1f).height(42.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, AccentPurple.copy(alpha = 0.65f))
+                    ) {
+                        Text("🎟️ Nhập Giftcode", color = AccentPurple, fontWeight = FontWeight.Bold, fontSize = 11.5.sp, maxLines = 1)
+                    }
                 }
             }
         }
@@ -1078,11 +1105,16 @@ private fun InfoOtaTab(licState: LicenseUiState) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var otaMsg by remember { mutableStateOf("") }
-    var showQuestDialog by remember { mutableStateOf(false) }
+    var questDialogTab by remember { mutableStateOf<Int?>(null) }
     val dateFmt = remember { SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault()) }
 
-    if (showQuestDialog) {
-        InviteQuestDialog(isLoggedIn = true, onDismiss = { showQuestDialog = false })
+    val openTab = questDialogTab
+    if (openTab != null) {
+        InviteQuestDialog(
+            isLoggedIn = true,
+            initialTab = openTab,
+            onDismiss = { questDialogTab = null }
+        )
     }
 
     Column(
@@ -1113,14 +1145,30 @@ private fun InfoOtaTab(licState: LicenseUiState) {
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("🎁 Nhiệm Vụ Mời Bạn (+1 Giờ / Người)", color = AccentCyan, fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                Text("Tạo link mời bạn bè vào Server Discord để được cộng trực tiếp +1 giờ sử dụng vào Key hiện tại.", color = TextMuted, fontSize = 12.sp)
+                Text("🎁 Nhiệm Vụ Mời Bạn • Top Tuần • Giftcode", color = AccentCyan, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                Text("Mời bạn nhận +1 giờ/người, đua Top 1-2-3 tuần nhận Giftcode qua Gmail hoặc nhập Giftcode cộng thẳng vào Key hiện tại.", color = TextMuted, fontSize = 12.sp)
                 Button(
-                    onClick = { showQuestDialog = true },
+                    onClick = { questDialogTab = 0 },
                     modifier = Modifier.fillMaxWidth(),
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0284C7))
                 ) {
                     Text("🔗 Tạo Link Mời & Nhận +1 Giờ Ngay", color = Color.White, fontWeight = FontWeight.Bold)
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = { questDialogTab = 1 },
+                        modifier = Modifier.weight(1f),
+                        border = BorderStroke(1.dp, AccentAmber.copy(alpha = 0.65f))
+                    ) {
+                        Text("🏆 Top Mời Tuần", color = AccentAmber, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    }
+                    OutlinedButton(
+                        onClick = { questDialogTab = 2 },
+                        modifier = Modifier.weight(1f),
+                        border = BorderStroke(1.dp, AccentPurple.copy(alpha = 0.65f))
+                    ) {
+                        Text("🎟️ Nhập Giftcode", color = AccentPurple, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    }
                 }
             }
         }

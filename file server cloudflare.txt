@@ -958,6 +958,8 @@ async function ensureD1(env) {
       db.prepare("CREATE TABLE IF NOT EXISTS ota_ipa_chunks (upload_id TEXT NOT NULL, chunk_idx INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (upload_id, chunk_idx))"),
       db.prepare("CREATE TABLE IF NOT EXISTS quest_records (machine_id TEXT PRIMARY KEY, data TEXT NOT NULL, updated_at INTEGER DEFAULT 0)"),
       db.prepare("CREATE TABLE IF NOT EXISTS quest_known_members (user_id TEXT PRIMARY KEY, username TEXT DEFAULT '', first_joined_at INTEGER DEFAULT 0, last_joined_at INTEGER DEFAULT 0, first_seen_at INTEGER DEFAULT 0, rejoin_count INTEGER DEFAULT 0, credited INTEGER DEFAULT 0, credited_at INTEGER DEFAULT 0, credited_machine_id TEXT DEFAULT '', credited_invite_code TEXT DEFAULT '')"),
+      db.prepare("CREATE TABLE IF NOT EXISTS quest_weekly_scores (week_key TEXT NOT NULL, machine_id TEXT NOT NULL, valid_invites INTEGER DEFAULT 0, last_invite_at INTEGER DEFAULT 0, display_name TEXT DEFAULT '', email TEXT DEFAULT '', license_key TEXT DEFAULT '', PRIMARY KEY (week_key, machine_id))"),
+      db.prepare("CREATE TABLE IF NOT EXISTS giftcodes (code TEXT PRIMARY KEY, data TEXT NOT NULL, created_at INTEGER DEFAULT 0)"),
     ]);
     D1_INIT_SET.add(db);
   }
@@ -2125,6 +2127,7 @@ function renderAdminDashboardPage(csrfToken) {
     <button class="tab" id="tManage" onclick="switchTab('manage')">🔑 Quản Lý Key</button>
     <button class="tab" id="tSup" onclick="switchTab('sup')">🎧 Đội Support & Key Support</button>
     <button class="tab" id="tQuest" onclick="switchTab('quest')">🎁 Nhiệm Vụ Mời Bạn</button>
+    <button class="tab" id="tGift" onclick="switchTab('gift')">🏆 Top Tuần &amp; Giftcode</button>
     <button class="tab" id="tOta" onclick="switchTab('ota')">🚀 Cập Nhật OTA & Hotfix</button>
     <button class="tab" id="tTok" onclick="switchTab('tok')">📊 Trạng Thái Token</button>
     <button class="tab" id="tSec" onclick="switchTab('sec')">🛡️ Anti-Crack & Hash</button>
@@ -3071,6 +3074,169 @@ function renderAdminDashboardPage(csrfToken) {
       </div>
     </div>
   </div>
+
+  <!-- TAB 8: TOP MỜI BẠN TUẦN (TOP 1-2-3 TRAO GIFTCODE QUA GMAIL) & QUẢN LÝ GIFTCODE -->
+  <div id="pGift" style="display:none;">
+    <div class="card">
+      <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:10px;">
+        <div>
+          <h2 style="margin:0;">🏆 Bảng Xếp Hạng Top Mời Bạn Tuần &amp; Trao Giftcode Qua Gmail</h2>
+          <p class="desc" style="margin:4px 0 0;">Chỉnh phần thưởng Top 1 / Top 2 / Top 3 theo ý muốn. Khi chốt tuần, Cloudflare tự sinh Giftcode độc quyền và gửi tự động về Gmail của người thắng giải.</p>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <select id="wkSelect" onchange="loadGiftAdminData()" style="padding:8px 12px;border-radius:10px;border:1px solid var(--border);background:rgba(2,6,23,0.7);color:#e2e8f0;font-size:12.5px;font-weight:700;">
+            <option value="current">📅 Tuần Hiện Tại</option>
+            <option value="previous">⏮️ Tuần Trước (Chốt Giải)</option>
+          </select>
+          <button class="btn-sm btn-blue" onclick="loadGiftAdminData()">🔄 Làm Mới</button>
+        </div>
+      </div>
+
+      <div class="stats" style="margin:10px 0 14px;">
+        <div class="stat"><div class="k">Tuần Đang Xem</div><div class="v" id="wkLabelVal" style="font-size:15px;color:#38bdf8;">--</div></div>
+        <div class="stat"><div class="k">Người Tham Gia</div><div class="v" id="wkPartVal">0</div></div>
+        <div class="stat"><div class="k">Tổng Mời Hợp Lệ Tuần</div><div class="v" id="wkInvSumVal" style="color:#34d399;">0</div></div>
+        <div class="stat"><div class="k">Giải Top Đã Trao</div><div class="v" id="wkAwardedVal" style="color:#fbbf24;">0 / 3</div></div>
+      </div>
+
+      <!-- CẤU HÌNH PHẦN THƯỞNG TOP 1 - 2 - 3 -->
+      <div style="padding:14px;border-radius:14px;background:rgba(15,23,42,0.58);border:1px solid rgba(251,191,36,0.32);margin-bottom:14px;">
+        <div style="font-size:13.5px;font-weight:800;color:#fbbf24;margin-bottom:10px;">⚙️ 1. Chỉnh Phần Thưởng Top 1 • Top 2 • Top 3 Tuần</div>
+        <div class="grid-3" style="margin-bottom:10px;">
+          <div class="toggle-row" style="margin:0;">
+            <div>
+              <div style="font-size:12.5px;font-weight:700;">🟢 Bật BXH Top Tuần Trên App</div>
+              <div style="font-size:10.5px;color:var(--muted);">Hiển thị bảng xếp hạng &amp; ô nhập Gmail nhận giải trong App.</div>
+            </div>
+            <input type="checkbox" id="wkEnabled" checked>
+          </div>
+          <div>
+            <label>Số Lượt Mời Tối Thiểu Để Nhận Giải Top</label>
+            <input type="number" id="wkMinInvites" value="1" min="1" max="500">
+          </div>
+          <div>
+            <label>Hạn Nhập Giftcode Giải Top (Ngày)</label>
+            <input type="number" id="wkCodeTtlDays" value="14" min="1" max="365">
+          </div>
+        </div>
+
+        <div class="grid-3" style="gap:10px;margin-bottom:10px;">
+          <!-- TOP 1 -->
+          <div style="padding:12px;border-radius:12px;background:rgba(251,191,36,0.08);border:1px solid rgba(251,191,36,0.35);">
+            <div style="font-weight:800;color:#fbbf24;margin-bottom:8px;">🥇 TOP 1 TUẦN</div>
+            <div class="grid-3" style="gap:6px;margin-bottom:6px;">
+              <div><label>Ngày</label><input type="number" id="wkT1Days" value="7" min="0" max="3650"></div>
+              <div><label>Giờ</label><input type="number" id="wkT1Hours" value="0" min="0" max="8760"></div>
+              <div><label>Phút</label><input type="number" id="wkT1Mins" value="0" min="0" max="59"></div>
+            </div>
+            <label>Tên / Mô Tả Giải Top 1</label>
+            <input type="text" id="wkT1Label" placeholder="VD: Giftcode 7 Ngày Full VIP" style="margin-bottom:6px;">
+            <label>Gói Chức Năng (all hoặc voice,music,...)</label>
+            <input type="text" id="wkT1Feats" value="all" placeholder="all">
+          </div>
+
+          <!-- TOP 2 -->
+          <div style="padding:12px;border-radius:12px;background:rgba(148,163,184,0.10);border:1px solid rgba(148,163,184,0.35);">
+            <div style="font-weight:800;color:#e2e8f0;margin-bottom:8px;">🥈 TOP 2 TUẦN</div>
+            <div class="grid-3" style="gap:6px;margin-bottom:6px;">
+              <div><label>Ngày</label><input type="number" id="wkT2Days" value="3" min="0" max="3650"></div>
+              <div><label>Giờ</label><input type="number" id="wkT2Hours" value="0" min="0" max="8760"></div>
+              <div><label>Phút</label><input type="number" id="wkT2Mins" value="0" min="0" max="59"></div>
+            </div>
+            <label>Tên / Mô Tả Giải Top 2</label>
+            <input type="text" id="wkT2Label" placeholder="VD: Giftcode 3 Ngày Full" style="margin-bottom:6px;">
+            <label>Gói Chức Năng (all hoặc voice,music,...)</label>
+            <input type="text" id="wkT2Feats" value="all" placeholder="all">
+          </div>
+
+          <!-- TOP 3 -->
+          <div style="padding:12px;border-radius:12px;background:rgba(217,119,6,0.10);border:1px solid rgba(217,119,6,0.35);">
+            <div style="font-weight:800;color:#fb923c;margin-bottom:8px;">🥉 TOP 3 TUẦN</div>
+            <div class="grid-3" style="gap:6px;margin-bottom:6px;">
+              <div><label>Ngày</label><input type="number" id="wkT3Days" value="1" min="0" max="3650"></div>
+              <div><label>Giờ</label><input type="number" id="wkT3Hours" value="0" min="0" max="8760"></div>
+              <div><label>Phút</label><input type="number" id="wkT3Mins" value="0" min="0" max="59"></div>
+            </div>
+            <label>Tên / Mô Tả Giải Top 3</label>
+            <input type="text" id="wkT3Label" placeholder="VD: Giftcode 1 Ngày Full" style="margin-bottom:6px;">
+            <label>Gói Chức Năng (all hoặc voice,music,...)</label>
+            <input type="text" id="wkT3Feats" value="all" placeholder="all">
+          </div>
+        </div>
+
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+          <button class="btn-sm btn-green" style="padding:10px 16px;" onclick="saveWeeklyPrizes()">💾 Lưu Phần Thưởng Top 1–2–3</button>
+          <button class="btn-sm btn-orange" style="padding:10px 16px;font-weight:800;" onclick="awardWeeklyTop(0)">🏆 Chốt Tuần Đang Xem &amp; Gửi Giftcode Top 1–2–3 Qua Gmail</button>
+        </div>
+        <div id="wkAwardOut" style="font-size:12px;margin-top:8px;"></div>
+      </div>
+
+      <!-- BẢNG XẾP HẠNG TUẦN -->
+      <div style="margin-bottom:18px;">
+        <div style="font-size:13.5px;font-weight:800;color:#e2e8f0;margin-bottom:8px;">📊 2. Danh Sách Top Mời Bạn Trong Tuần (<span id="wkKeyBadge" class="mono" style="color:#38bdf8;"></span>)</div>
+        <div id="wkLeaderboardBox" style="max-height:360px;overflow-y:auto;border:1px solid var(--border);border-radius:12px;padding:10px;background:rgba(2,6,23,0.55);font-size:12.5px;">
+          <p style="color:var(--muted);text-align:center;">Đang tải bảng xếp hạng...</p>
+        </div>
+      </div>
+    </div>
+
+    <!-- QUẢN LÝ & TẠO GIFTCODE -->
+    <div class="card">
+      <h2>🎟️ Quản Lý &amp; Tạo Mã Giftcode (Dùng Cả Ngoài Màn Hình Khóa &amp; Trong App)</h2>
+      <p class="desc">Người chưa có Key nhập Giftcode sẽ tự tạo Key mới &amp; mở App luôn. Người đã có Key nhập Giftcode sẽ được cộng thẳng thời gian vào Key hiện tại!</p>
+
+      <div style="padding:14px;border-radius:14px;background:rgba(15,23,42,0.58);border:1px solid rgba(56,189,248,0.3);margin-bottom:14px;">
+        <div class="grid-4" style="margin-bottom:10px;">
+          <div>
+            <label>Mã Giftcode (Để trống = Tự sinh)</label>
+            <input type="text" id="gcCodeIn" placeholder="VD: TET2026 hoặc để trống" maxlength="32">
+          </div>
+          <div>
+            <label>Ngày Thưởng</label>
+            <input type="number" id="gcDays" value="1" min="0" max="3650">
+          </div>
+          <div>
+            <label>Giờ Thưởng</label>
+            <input type="number" id="gcHours" value="0" min="0" max="8760">
+          </div>
+          <div>
+            <label>Phút Thưởng</label>
+            <input type="number" id="gcMins" value="0" min="0" max="59">
+          </div>
+        </div>
+        <div class="grid-4" style="margin-bottom:10px;">
+          <div>
+            <label>Tổng Lượt Nhập Tối Đa</label>
+            <input type="number" id="gcMaxUses" value="1" min="1" max="10000">
+          </div>
+          <div>
+            <label>Hạn Nhập Mã (Ngày • 0 = Vĩnh viễn)</label>
+            <input type="number" id="gcExpDays" value="14" min="0" max="3650">
+          </div>
+          <div>
+            <label>Gói Chức Năng (all / voice,music...)</label>
+            <input type="text" id="gcFeats" value="all" placeholder="all">
+          </div>
+          <div>
+            <label>Ghi Chú / Sự Kiện</label>
+            <input type="text" id="gcNote" placeholder="VD: Quà sự kiện cuối tuần">
+          </div>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <button class="btn-sm btn-green" style="padding:10px 18px;font-size:13px;" onclick="createAdminGiftcode()">🎟️ Tạo Giftcode Ngay</button>
+          <span id="gcCreateOut" class="mono" style="font-size:13px;color:#34d399;font-weight:800;"></span>
+        </div>
+      </div>
+
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+        <div style="font-size:13.5px;font-weight:800;color:#e2e8f0;">📋 Danh Sách Giftcode (<span id="gcCountTxt">0</span>)</div>
+        <button class="btn-sm btn-blue" onclick="loadGiftcodesOnly()">🔄 Tải Lại DS Giftcode</button>
+      </div>
+      <div id="gcListBox" style="max-height:420px;overflow-y:auto;border:1px solid var(--border);border-radius:12px;padding:10px;background:rgba(2,6,23,0.55);font-size:12px;">
+        <p style="color:var(--muted);text-align:center;">Đang tải danh sách Giftcode...</p>
+      </div>
+    </div>
+  </div>
 </div>
 
 <div id="supCreatedKeysModal" class="qr-modal-backdrop" style="z-index:95;" onclick="if(event.target===this)closeSupCreatedKeysModal()">
@@ -3500,7 +3666,7 @@ function renderAdminDashboardPage(csrfToken) {
 
   let hasClearedAutofillOnce = false;
   function switchTab(t) {
-    ['gen','manage','sup','quest','ota','tok','sec'].forEach(id => {
+    ['gen','manage','sup','quest','gift','ota','tok','sec'].forEach(id => {
       document.getElementById('p' + id[0].toUpperCase() + id.slice(1)).style.display = (id === t) ? 'block' : 'none';
       document.getElementById('t' + id[0].toUpperCase() + id.slice(1)).className = (id === t) ? 'tab active' : 'tab';
     });
@@ -3513,6 +3679,7 @@ function renderAdminDashboardPage(csrfToken) {
     }
     if (t === 'sup') loadSupportAdminData();
     if (t === 'quest') loadQuestAdminData();
+    if (t === 'gift') loadGiftAdminData();
     if (t === 'ota') loadOtaAdminData();
     if (t === 'tok') loadTokenStatusList();
     if (t === 'sec') loadSecData();
@@ -5325,6 +5492,202 @@ function renderAdminDashboardPage(csrfToken) {
     } catch (e) {
       toast(e.message || 'Lỗi xóa nhật ký', true);
     }
+  }
+
+  let __currentViewedWeekKey = '';
+  async function loadGiftAdminData() {
+    await Promise.all([loadWeeklyAdminOnly(), loadGiftcodesOnly()]);
+  }
+
+  async function loadWeeklyAdminOnly() {
+    try {
+      const which = document.getElementById('wkSelect').value || 'current';
+      const d = await api('/admin/quest/weekly/get', { week_selector: which });
+      __currentViewedWeekKey = d.week_key || '';
+      document.getElementById('wkLabelVal').textContent = d.week_label || d.week_key || '--';
+      document.getElementById('wkKeyBadge').textContent = d.week_key || '';
+      const entries = Array.isArray(d.entries) ? d.entries : [];
+      const awards = d.awards || {};
+      const awardedCount = ['1','2','3'].filter(r => awards[r] && awards[r].giftcode).length;
+      document.getElementById('wkPartVal').textContent = entries.length;
+      document.getElementById('wkInvSumVal').textContent = entries.reduce((s, x) => s + (x.valid_invites || 0), 0);
+      document.getElementById('wkAwardedVal').textContent = awardedCount + ' / 3';
+
+      const p = d.prizes || {};
+      document.getElementById('wkEnabled').checked = p.enabled !== false;
+      document.getElementById('wkMinInvites').value = p.min_invites || 1;
+      document.getElementById('wkCodeTtlDays').value = p.code_expire_days || 14;
+      const fillRank = (idx, obj) => {
+        const o = obj || {};
+        document.getElementById('wkT' + idx + 'Days').value = o.days || 0;
+        document.getElementById('wkT' + idx + 'Hours').value = o.hours || 0;
+        document.getElementById('wkT' + idx + 'Mins').value = o.minutes || 0;
+        document.getElementById('wkT' + idx + 'Label').value = o.label || '';
+        document.getElementById('wkT' + idx + 'Feats').value = Array.isArray(o.allowed_features) ? o.allowed_features.join(',') : (o.allowed_features || 'all');
+      };
+      fillRank(1, p.top1);
+      fillRank(2, p.top2);
+      fillRank(3, p.top3);
+
+      const box = document.getElementById('wkLeaderboardBox');
+      if (!entries.length) {
+        box.innerHTML = '<p style="color:var(--muted);text-align:center;padding:16px;">Chưa có người nào hoàn thành lượt mời hợp lệ trong tuần này.</p>';
+      } else {
+        box.innerHTML = entries.map((item, i) => {
+          const rank = i + 1;
+          const medal = rank === 1 ? '🥇 #1' : (rank === 2 ? '🥈 #2' : (rank === 3 ? '🥉 #3' : ('#' + rank)));
+          const aw = awards[String(rank)];
+          let rightHtml = '';
+          if (rank <= 3) {
+            if (aw && aw.giftcode) {
+              rightHtml = '<span style="color:#34d399;font-weight:700;">✅ Đã trao: <span class="mono">' + escHtml(aw.giftcode) + '</span> → ' + escHtml(aw.email || '') + '</span>';
+            } else {
+              rightHtml = '<button class="btn-sm btn-orange" onclick="awardWeeklyTop(' + rank + ')">📧 Trao Giải Top ' + rank + '</button>';
+            }
+          }
+          return '<div style="padding:10px;border-bottom:1px solid rgba(148,163,184,0.14);display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">'
+            + '<div><b style="color:' + (rank===1?'#fbbf24':rank===2?'#e2e8f0':rank===3?'#fb923c':'#94a3b8') + ';">' + medal + '</b> '
+            + '<b style="color:#fff;">' + escHtml(item.display_name || 'Người chơi') + '</b>'
+            + ' • <span style="color:#34d399;font-weight:800;">' + (item.valid_invites || 0) + ' lượt mời</span>'
+            + '<div style="font-size:11px;color:var(--muted);margin-top:2px;">Gmail nhận giải: <b style="color:' + (item.email ? '#38bdf8' : '#f87171') + ';">' + escHtml(item.email || 'Chưa cập nhật Gmail') + '</b>'
+            + (item.license_key ? (' • Key: <span class="mono">' + escHtml(item.license_key) + '</span>') : '') + '</div></div>'
+            + '<div>' + rightHtml + '</div></div>';
+        }).join('');
+      }
+    } catch (e) {
+      if (e.message !== 'Unauthorized') toast(e.message || 'Lỗi tải BXH Top Tuần', true);
+    }
+  }
+
+  async function saveWeeklyPrizes() {
+    try {
+      const readRank = (idx) => ({
+        days: parseInt(document.getElementById('wkT' + idx + 'Days').value, 10) || 0,
+        hours: parseInt(document.getElementById('wkT' + idx + 'Hours').value, 10) || 0,
+        minutes: parseInt(document.getElementById('wkT' + idx + 'Mins').value, 10) || 0,
+        label: document.getElementById('wkT' + idx + 'Label').value.trim(),
+        allowed_features: document.getElementById('wkT' + idx + 'Feats').value.trim() || 'all',
+      });
+      const d = await api('/admin/quest/weekly/save-prizes', {
+        enabled: document.getElementById('wkEnabled').checked,
+        min_invites: parseInt(document.getElementById('wkMinInvites').value, 10) || 1,
+        code_expire_days: parseInt(document.getElementById('wkCodeTtlDays').value, 10) || 14,
+        top1: readRank(1),
+        top2: readRank(2),
+        top3: readRank(3),
+      });
+      if (d.success) {
+        toast('🏆 Đã lưu cấu hình phần thưởng Top 1–2–3 Tuần!');
+        loadWeeklyAdminOnly();
+      } else {
+        toast(d.error || 'Lỗi lưu giải thưởng', true);
+      }
+    } catch (e) {
+      toast(e.message || 'Lỗi lưu giải thưởng', true);
+    }
+  }
+
+  async function awardWeeklyTop(onlyRank) {
+    const label = onlyRank ? ('Top ' + onlyRank) : 'Top 1, 2, 3';
+    if (!confirm('Xác nhận sinh Giftcode và gửi tự động qua Gmail cho ' + label + ' của tuần ' + __currentViewedWeekKey + '?')) return;
+    const out = document.getElementById('wkAwardOut');
+    out.textContent = '⏳ Đang tạo Giftcode & gửi Gmail trao giải ' + label + '...';
+    out.style.color = '#38bdf8';
+    try {
+      const d = await api('/admin/quest/weekly/award', {
+        week_key: __currentViewedWeekKey,
+        only_rank: onlyRank || 0,
+      });
+      if (d.success) {
+        const lines = (d.results || []).map(r => 'Top #' + r.rank + ': ' + r.status + (r.giftcode ? (' (' + r.giftcode + ')') : '') + (r.reason ? (' — ' + r.reason) : ''));
+        out.textContent = '✅ Hoàn tất: ' + (lines.join(' | ') || d.message || 'OK');
+        out.style.color = '#34d399';
+        toast('🏆 Đã xử lý trao giải tuần!');
+        loadGiftAdminData();
+      } else {
+        out.textContent = '❌ ' + (d.error || 'Trao giải thất bại');
+        out.style.color = '#f87171';
+      }
+    } catch (e) {
+      out.textContent = '❌ ' + (e.message || 'Lỗi trao giải');
+      out.style.color = '#f87171';
+    }
+  }
+
+  async function loadGiftcodesOnly() {
+    try {
+      const d = await api('/admin/giftcode/list', {});
+      const list = Array.isArray(d.giftcodes) ? d.giftcodes : [];
+      document.getElementById('gcCountTxt').textContent = list.length;
+      const box = document.getElementById('gcListBox');
+      if (!list.length) {
+        box.innerHTML = '<p style="color:var(--muted);text-align:center;padding:16px;">Chưa có mã Giftcode nào.</p>';
+        return;
+      }
+      box.innerHTML = list.map(g => {
+        const expTxt = g.expires_at ? new Date(g.expires_at).toLocaleString('vi-VN') : 'Không hết hạn';
+        const isExp = g.expires_at && Date.now() > g.expires_at;
+        const isFull = (g.used_count || 0) >= (g.max_uses || 1);
+        const stBadge = g.disabled ? '<span style="color:#f87171;">🔴 Đã khóa</span>'
+          : isFull ? '<span style="color:#fbbf24;">🟠 Đã hết lượt</span>'
+          : isExp ? '<span style="color:#f97316;">🟠 Hết hạn</span>'
+          : '<span style="color:#34d399;">🟢 Hoạt động</span>';
+        return '<div style="padding:10px;border-bottom:1px solid rgba(148,163,184,0.14);display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">'
+          + '<div><span class="mono" style="font-size:13.5px;font-weight:800;color:#38bdf8;">' + escHtml(g.code) + '</span> ' + stBadge
+          + ' • <b style="color:#a78bfa;">+' + escHtml(g.duration_label || '') + '</b>'
+          + ' • Lượt: <b>' + (g.used_count || 0) + '/' + (g.max_uses || 1) + '</b>'
+          + '<div style="font-size:11px;color:var(--muted);margin-top:2px;">' + escHtml(g.note || '') + ' • Chức năng: ' + escHtml(g.allowed_features_label || 'Full') + ' • Hạn nhập: ' + escHtml(expTxt)
+          + (g.bound_email ? (' • Dành riêng: ' + escHtml(g.bound_email)) : '') + '</div></div>'
+          + '<div style="display:flex;gap:6px;">'
+          + '<button class="btn-sm btn-slate" onclick="copyOne(\'' + escHtml(g.code) + '\')">📋 Copy</button>'
+          + '<button class="btn-sm ' + (g.disabled ? 'btn-green' : 'btn-orange') + '" onclick="toggleAdminGiftcode(\'' + escHtml(g.code) + '\')">' + (g.disabled ? 'Mở' : 'Khóa') + '</button>'
+          + '<button class="btn-sm btn-red" onclick="deleteAdminGiftcode(\'' + escHtml(g.code) + '\')">🗑️</button>'
+          + '</div></div>';
+      }).join('');
+    } catch (e) {
+      if (e.message !== 'Unauthorized') toast(e.message || 'Lỗi tải Giftcode', true);
+    }
+  }
+
+  async function createAdminGiftcode() {
+    try {
+      const payload = {
+        code: document.getElementById('gcCodeIn').value.trim(),
+        days: parseInt(document.getElementById('gcDays').value, 10) || 0,
+        hours: parseInt(document.getElementById('gcHours').value, 10) || 0,
+        minutes: parseInt(document.getElementById('gcMins').value, 10) || 0,
+        max_uses: parseInt(document.getElementById('gcMaxUses').value, 10) || 1,
+        expire_days: parseInt(document.getElementById('gcExpDays').value, 10) || 0,
+        allowed_features: document.getElementById('gcFeats').value.trim() || 'all',
+        note: document.getElementById('gcNote').value.trim(),
+      };
+      const d = await api('/admin/giftcode/create', payload);
+      if (d.success && d.giftcode) {
+        document.getElementById('gcCreateOut').textContent = '✅ Đã tạo: ' + d.giftcode.code;
+        document.getElementById('gcCodeIn').value = '';
+        toast('🎟️ Đã tạo Giftcode ' + d.giftcode.code + '!');
+        loadGiftcodesOnly();
+      } else {
+        toast(d.error || 'Lỗi tạo Giftcode', true);
+      }
+    } catch (e) {
+      toast(e.message || 'Lỗi tạo Giftcode', true);
+    }
+  }
+
+  async function toggleAdminGiftcode(code) {
+    try {
+      const d = await api('/admin/giftcode/toggle', { code });
+      if (d.success) { toast('Đã đổi trạng thái Giftcode ' + code); loadGiftcodesOnly(); }
+    } catch (e) { toast(e.message || 'Lỗi', true); }
+  }
+
+  async function deleteAdminGiftcode(code) {
+    if (!confirm('Xóa vĩnh viễn Giftcode ' + code + '?')) return;
+    try {
+      const d = await api('/admin/giftcode/delete', { code });
+      if (d.success) { toast('🗑️ Đã xóa Giftcode ' + code); loadGiftcodesOnly(); }
+    } catch (e) { toast(e.message || 'Lỗi', true); }
   }
 
   async function doLogout() {
@@ -11693,6 +12056,13 @@ async function handleQuestClaim(req, env) {
         rec.used_ticket_ids = [ticket.tid, ...usedIds].slice(0, 30);
         await putQuestRecord(env, machineId, rec);
         await bumpQuestStats(env, { claims: 1 });
+        await recordWeeklyQuestInvite(env, {
+          machineId,
+          displayName: rec.display_name || "",
+          email: rec.email || (lic.email && lic.email.includes("@") ? lic.email : ""),
+          licenseKey: loggedInAuth.key,
+          now,
+        });
         await appendQuestLog(env, {
           mode: "extended_key",
           license_key: loggedInAuth.key,
@@ -11782,6 +12152,13 @@ async function handleQuestClaim(req, env) {
         rec.used_ticket_ids = [ticket.tid, ...usedIds].slice(0, 30);
         await putQuestRecord(env, machineId, rec);
         await bumpQuestStats(env, { claims: 1, keysCreated: 1 });
+        await recordWeeklyQuestInvite(env, {
+          machineId,
+          displayName: rec.display_name || "",
+          email: parsedEmail.email,
+          licenseKey: newKey,
+          now,
+        });
         await appendQuestLog(env, {
           mode: "emailed_new_key",
           license_key: newKey,
@@ -11835,6 +12212,13 @@ async function handleQuestClaim(req, env) {
         rec.used_ticket_ids = [ticket.tid, ...usedIds].slice(0, 30);
         await putQuestRecord(env, machineId, rec);
         await bumpQuestStats(env, { claims: 1 });
+        await recordWeeklyQuestInvite(env, {
+          machineId,
+          displayName: rec.display_name || "",
+          email: rec.email || "",
+          licenseKey: rec.issued_key,
+          now,
+        });
         await appendQuestLog(env, {
           mode: "extended_issued_key",
           license_key: rec.issued_key,
@@ -11995,6 +12379,773 @@ async function handleAdminQuestClearLogs(req, env) {
   return json({ success: true });
 }
 
+// ============================================================================
+// WEEKLY INVITE LEADERBOARD (TOP 1-2-3 TUẦN) + GIFTCODE ENGINE (100% SERVER-SIDE)
+// ============================================================================
+const VN_TZ_OFFSET_MS = 7 * 3600 * 1000;
+const MEM_GC_BRUTE_RL = new Map(); // ip/mid -> { fails, lockedUntil }
+const MEM_GC_LOCK = new Set();     // in-flight giftcode lock
+
+const DEFAULT_WEEKLY_PRIZES = {
+  enabled: true,
+  min_invites: 1,
+  code_expire_days: 14,
+  top1: { days: 7, hours: 0, minutes: 0, label: "🥇 Quán Quân Tuần — Giftcode 7 Ngày Full VIP", allowed_features: ["all"] },
+  top2: { days: 3, hours: 0, minutes: 0, label: "🥈 Á Quân Tuần — Giftcode 3 Ngày Full", allowed_features: ["all"] },
+  top3: { days: 1, hours: 0, minutes: 0, label: "🥉 Hạng 3 Tuần — Giftcode 1 Ngày Full", allowed_features: ["all"] },
+};
+
+function formatDurationViLabel(days, hours, minutes) {
+  const parts = [];
+  if (days > 0) parts.push(`${days} ngày`);
+  if (hours > 0) parts.push(`${hours} giờ`);
+  if (minutes > 0) parts.push(`${minutes} phút`);
+  return parts.length ? parts.join(" ") : "1 giờ";
+}
+
+function durationMsFromParts(days, hours, minutes) {
+  const d = Math.max(0, parseInt(days, 10) || 0);
+  const h = Math.max(0, parseInt(hours, 10) || 0);
+  const m = Math.max(0, parseInt(minutes, 10) || 0);
+  return ((d * 24 + h) * 60 + m) * 60 * 1000;
+}
+
+function getVnWeekInfo(tsMs = nowMs()) {
+  // Shift timestamp to VN local (UTC+7) so week runs Monday 00:00 VN -> Sunday 23:59:59 VN
+  const vnDate = new Date(tsMs + VN_TZ_OFFSET_MS);
+  const dayOfWeek = (vnDate.getUTCDay() + 6) % 7; // Mon=0..Sun=6
+  const mondayVnUtc = Date.UTC(vnDate.getUTCFullYear(), vnDate.getUTCMonth(), vnDate.getUTCDate() - dayOfWeek, 0, 0, 0, 0);
+  const weekStartMs = mondayVnUtc - VN_TZ_OFFSET_MS;
+  const weekEndMs = weekStartMs + 7 * 86400 * 1000 - 1;
+
+  // ISO Week Number calculation using Thursday of this week
+  const thu = new Date(mondayVnUtc + 3 * 86400 * 1000);
+  const isoYear = thu.getUTCFullYear();
+  const jan4 = Date.UTC(isoYear, 0, 4);
+  const jan4Dow = (new Date(jan4).getUTCDay() + 6) % 7;
+  const firstMon = jan4 - jan4Dow * 86400 * 1000;
+  const weekNum = Math.floor((mondayVnUtc - firstMon) / (7 * 86400 * 1000)) + 1;
+  const weekKey = `${isoYear}-W${String(weekNum).padStart(2, "0")}`;
+
+  const sD = new Date(mondayVnUtc);
+  const eD = new Date(mondayVnUtc + 6 * 86400 * 1000);
+  const pad2 = n => String(n).padStart(2, "0");
+  const weekLabel = `${pad2(sD.getUTCDate())}/${pad2(sD.getUTCMonth() + 1)} – ${pad2(eD.getUTCDate())}/${pad2(eD.getUTCMonth() + 1)}/${eD.getUTCFullYear()}`;
+  return { week_key: weekKey, week_label: weekLabel, week_start_ms: weekStartMs, week_end_ms: weekEndMs };
+}
+
+function normalizePrizeRank(raw, fallback) {
+  const src = (raw && typeof raw === "object") ? raw : {};
+  const days = Math.min(3650, Math.max(0, parseInt(src.days ?? fallback.days, 10) || 0));
+  const hours = Math.min(8760, Math.max(0, parseInt(src.hours ?? fallback.hours, 10) || 0));
+  const minutes = Math.min(59, Math.max(0, parseInt(src.minutes ?? fallback.minutes, 10) || 0));
+  let durMs = durationMsFromParts(days, hours, minutes);
+  const finalDays = durMs > 0 ? days : fallback.days;
+  const finalHours = durMs > 0 ? hours : fallback.hours;
+  const finalMins = durMs > 0 ? minutes : fallback.minutes;
+  durMs = Math.max(60000, durationMsFromParts(finalDays, finalHours, finalMins));
+  const af = normalizeAllowedFeatures(src.allowed_features ?? fallback.allowed_features);
+  const durLabel = formatDurationViLabel(finalDays, finalHours, finalMins);
+  const label = String(src.label || "").trim().slice(0, 120) || `Giftcode ${durLabel} (${formatAllowedFeaturesSummary(af)})`;
+  return {
+    days: finalDays,
+    hours: finalHours,
+    minutes: finalMins,
+    duration_ms: durMs,
+    duration_label: durLabel,
+    allowed_features: af,
+    allowed_features_label: formatAllowedFeaturesSummary(af),
+    label,
+  };
+}
+
+async function getWeeklyPrizeConfig(env) {
+  const raw = await sysGetRaw(env, "QUEST:WEEKLY_PRIZES");
+  let parsed = {};
+  try { parsed = raw ? JSON.parse(raw) : {}; } catch { parsed = {}; }
+  return {
+    enabled: parsed.enabled !== false,
+    min_invites: Math.min(500, Math.max(1, parseInt(parsed.min_invites, 10) || 1)),
+    code_expire_days: Math.min(365, Math.max(1, parseInt(parsed.code_expire_days, 10) || 14)),
+    top1: normalizePrizeRank(parsed.top1, DEFAULT_WEEKLY_PRIZES.top1),
+    top2: normalizePrizeRank(parsed.top2, DEFAULT_WEEKLY_PRIZES.top2),
+    top3: normalizePrizeRank(parsed.top3, DEFAULT_WEEKLY_PRIZES.top3),
+  };
+}
+
+async function saveWeeklyPrizeConfig(env, incoming) {
+  const cur = await getWeeklyPrizeConfig(env);
+  const next = {
+    enabled: typeof incoming.enabled === "boolean" ? incoming.enabled : cur.enabled,
+    min_invites: incoming.min_invites !== undefined ? Math.min(500, Math.max(1, parseInt(incoming.min_invites, 10) || 1)) : cur.min_invites,
+    code_expire_days: incoming.code_expire_days !== undefined ? Math.min(365, Math.max(1, parseInt(incoming.code_expire_days, 10) || 14)) : cur.code_expire_days,
+    top1: normalizePrizeRank(incoming.top1 || cur.top1, DEFAULT_WEEKLY_PRIZES.top1),
+    top2: normalizePrizeRank(incoming.top2 || cur.top2, DEFAULT_WEEKLY_PRIZES.top2),
+    top3: normalizePrizeRank(incoming.top3 || cur.top3, DEFAULT_WEEKLY_PRIZES.top3),
+  };
+  await sysPutRaw(env, "QUEST:WEEKLY_PRIZES", JSON.stringify(next), { bestEffort: false });
+  return next;
+}
+
+async function loadWeeklyScores(env, weekKey) {
+  const db = await ensureD1(env);
+  let arr = [];
+  if (db) {
+    const { results } = await db.prepare("SELECT * FROM quest_weekly_scores WHERE week_key = ?1 ORDER BY valid_invites DESC, last_invite_at ASC LIMIT 200")
+      .bind(weekKey).all();
+    arr = (results || []).map(r => ({
+      week_key: String(r.week_key),
+      machine_id: String(r.machine_id),
+      valid_invites: Number(r.valid_invites || 0),
+      last_invite_at: Number(r.last_invite_at || 0),
+      display_name: String(r.display_name || ""),
+      email: String(r.email || ""),
+      license_key: String(r.license_key || ""),
+    }));
+  } else {
+    const raw = await sysGetRaw(env, `QUEST:WEEKLY:${weekKey}`);
+    let obj = {};
+    try { obj = raw ? JSON.parse(raw) : {}; } catch { obj = {}; }
+    if (obj && typeof obj === "object") {
+      arr = Object.values(obj).filter(x => x && x.machine_id);
+    }
+  }
+  arr.sort((a, b) => {
+    if ((b.valid_invites || 0) !== (a.valid_invites || 0)) return (b.valid_invites || 0) - (a.valid_invites || 0);
+    return (a.last_invite_at || 0) - (b.last_invite_at || 0);
+  });
+  return arr;
+}
+
+async function recordWeeklyQuestInvite(env, { machineId, displayName = "", email = "", licenseKey = "", now = nowMs(), increment = 1 }) {
+  const mid = String(machineId || "").trim();
+  if (!mid) return;
+  const wk = getVnWeekInfo(now).week_key;
+  const defaultName = `Người chơi #${mid.slice(-4).toUpperCase()}`;
+  const db = await ensureD1(env);
+  if (db) {
+    const cur = await db.prepare("SELECT * FROM quest_weekly_scores WHERE week_key = ?1 AND machine_id = ?2").bind(wk, mid).first();
+    const nextInv = (cur ? Number(cur.valid_invites || 0) : 0) + increment;
+    const nextName = String(displayName || (cur && cur.display_name) || defaultName).trim().slice(0, 32);
+    const nextEmail = String(email || (cur && cur.email) || "").trim().toLowerCase();
+    const nextKey = String(licenseKey || (cur && cur.license_key) || "").trim().toUpperCase();
+    const nextTs = increment > 0 ? now : (cur ? Number(cur.last_invite_at || now) : now);
+    await db.prepare("INSERT OR REPLACE INTO quest_weekly_scores (week_key, machine_id, valid_invites, last_invite_at, display_name, email, license_key) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")
+      .bind(wk, mid, nextInv, nextTs, nextName, nextEmail, nextKey).run();
+    return;
+  }
+
+  const raw = await sysGetRaw(env, `QUEST:WEEKLY:${wk}`);
+  let map = {};
+  try { map = raw ? JSON.parse(raw) : {}; } catch { map = {}; }
+  const cur = map[mid] || { week_key: wk, machine_id: mid, valid_invites: 0, last_invite_at: now, display_name: defaultName, email: "", license_key: "" };
+  cur.valid_invites = (cur.valid_invites || 0) + increment;
+  if (increment > 0) cur.last_invite_at = now;
+  if (displayName) cur.display_name = String(displayName).trim().slice(0, 32);
+  if (email) cur.email = String(email).trim().toLowerCase();
+  if (licenseKey) cur.license_key = String(licenseKey).trim().toUpperCase();
+  if (!cur.display_name) cur.display_name = defaultName;
+  map[mid] = cur;
+  await sysPutRaw(env, `QUEST:WEEKLY:${wk}`, JSON.stringify(map), { bestEffort: true });
+}
+
+async function getWeeklyAwards(env, weekKey) {
+  const raw = await sysGetRaw(env, `QUEST:WEEKLY_AWARDS:${weekKey}`);
+  try {
+    const o = raw ? JSON.parse(raw) : {};
+    return (o && typeof o === "object") ? o : {};
+  } catch {
+    return {};
+  }
+}
+
+async function saveWeeklyAwards(env, weekKey, awardsObj) {
+  await sysPutRaw(env, `QUEST:WEEKLY_AWARDS:${weekKey}`, JSON.stringify(awardsObj), { bestEffort: false });
+}
+
+// ---------- Giftcode Storage & Generation Helpers ----------
+function makeGiftcodeString(prefix = "GIFT") {
+  const cleanPrefix = String(prefix || "GIFT").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 8) || "GIFT";
+  return `${cleanPrefix}-${randomChunk(5)}-${randomChunk(5)}`;
+}
+
+async function getGiftcode(env, rawCode) {
+  const code = String(rawCode || "").trim().toUpperCase();
+  if (!code) return null;
+  const db = await ensureD1(env);
+  if (db) {
+    const row = await db.prepare("SELECT data FROM giftcodes WHERE code = ?1").bind(code).first();
+    if (row && row.data) {
+      try { return JSON.parse(row.data); } catch {}
+    }
+    return null;
+  }
+  const raw = await sysGetRaw(env, `GIFTCODE:${code}`);
+  if (!raw) return null;
+  try { return JSON.parse(raw); } catch { return null; }
+}
+
+async function putGiftcode(env, gc) {
+  const code = String(gc.code || "").trim().toUpperCase();
+  gc.code = code;
+  const db = await ensureD1(env);
+  if (db) {
+    await db.prepare("INSERT OR REPLACE INTO giftcodes (code, data, created_at) VALUES (?1, ?2, ?3)")
+      .bind(code, JSON.stringify(gc), gc.created_at || nowMs()).run();
+    return;
+  }
+  await sysPutRaw(env, `GIFTCODE:${code}`, JSON.stringify(gc), { bestEffort: false });
+  // Maintain KV index list
+  const idxRaw = await sysGetRaw(env, "GIFTCODE:__INDEX__");
+  let idx = [];
+  try { idx = idxRaw ? JSON.parse(idxRaw) : []; } catch { idx = []; }
+  if (!Array.isArray(idx)) idx = [];
+  if (!idx.includes(code)) {
+    idx.unshift(code);
+    if (idx.length > 500) idx.length = 500;
+    await sysPutRaw(env, "GIFTCODE:__INDEX__", JSON.stringify(idx), { bestEffort: true });
+  }
+}
+
+async function deleteGiftcode(env, rawCode) {
+  const code = String(rawCode || "").trim().toUpperCase();
+  const db = await ensureD1(env);
+  if (db) {
+    await db.prepare("DELETE FROM giftcodes WHERE code = ?1").bind(code).run();
+    return;
+  }
+  await sysDeleteRaw(env, `GIFTCODE:${code}`);
+  const idxRaw = await sysGetRaw(env, "GIFTCODE:__INDEX__");
+  let idx = [];
+  try { idx = idxRaw ? JSON.parse(idxRaw) : []; } catch { idx = []; }
+  if (Array.isArray(idx)) {
+    const next = idx.filter(x => x !== code);
+    await sysPutRaw(env, "GIFTCODE:__INDEX__", JSON.stringify(next), { bestEffort: true });
+  }
+}
+
+async function listAllGiftcodes(env) {
+  const db = await ensureD1(env);
+  if (db) {
+    const { results } = await db.prepare("SELECT data FROM giftcodes ORDER BY created_at DESC LIMIT 300").all();
+    return (results || []).map(r => { try { return JSON.parse(r.data); } catch { return null; } }).filter(Boolean);
+  }
+  const idxRaw = await sysGetRaw(env, "GIFTCODE:__INDEX__");
+  let idx = [];
+  try { idx = idxRaw ? JSON.parse(idxRaw) : []; } catch { idx = []; }
+  const out = [];
+  for (const code of (Array.isArray(idx) ? idx.slice(0, 200) : [])) {
+    const gc = await getGiftcode(env, code);
+    if (gc) out.push(gc);
+  }
+  return out;
+}
+
+async function sendGiftcodeAwardEmail(cfg, { toEmail, rank, weekLabel, validInvites, giftcode, durationLabel, allowedFeaturesLabel, prizeLabel, expiresAt }) {
+  const brand = cfg.gmail_sender_name || "Quoc Thang Studio";
+  const medal = rank === 1 ? "🥇 TOP 1" : (rank === 2 ? "🥈 TOP 2" : "🥉 TOP 3");
+  const expStr = expiresAt ? new Date(expiresAt).toLocaleString("vi-VN") : "Không giới hạn";
+  const subject = `🏆 Chúc Mừng Bạn Đạt ${medal} Mời Bạn Tuần (${weekLabel}) — Nhận Giftcode ${durationLabel}!`;
+  const textBody = `Chúc mừng bạn đã xuất sắc đạt ${medal} Bảng Xếp Hạng Mời Bạn Tuần (${weekLabel}) với ${validInvites} lượt mời hợp lệ!\n\n`
+    + `🏆 GIẢI THƯỞNG: ${prizeLabel}\n`
+    + `🎟️ MÃ GIFTCODE CỦA BẠN: ${giftcode}\n`
+    + `⏳ Thời gian thưởng: +${durationLabel}\n`
+    + `🧩 Gói chức năng: ${allowedFeaturesLabel}\n`
+    + `📅 Hạn nhập Giftcode: ${expStr}\n\n`
+    + `Cách sử dụng:\n`
+    + `- Nếu bạn ĐÃ CÓ Key trong App: Vào tab Info -> Nhiệm Vụ / Giftcode -> dán mã trên để CỘNG THẲNG +${durationLabel} vào Key đang dùng!\n`
+    + `- Nếu bạn CHƯA CÓ Key: Mở App -> ngoài màn hình khóa bấm "🎟️ Nhập Giftcode" -> dán mã trên để hệ thống tự tạo Key mới & mở App ngay lập tức!\n\n`
+    + `⚠️ Lưu ý: Giftcode giải Top gắn riêng cho thiết bị tham gia đua Top của bạn, không chia sẻ cho người khác.\n\n— ${brand}`;
+
+  const htmlBody = `<div style="font-family:Segoe UI,Arial,sans-serif;background:#0b1120;color:#f8fafc;padding:26px;border-radius:16px;max-width:560px;margin:auto;border:1px solid #334155;">
+      <div style="text-align:center;margin-bottom:18px;">
+        <div style="display:inline-block;background:linear-gradient(135deg,#f59e0b,#ec4899);color:#fff;font-weight:900;padding:8px 18px;border-radius:999px;font-size:13px;">🏆 VINH DANH ${medal} TUẦN (${weekLabel})</div>
+        <h2 style="color:#ffffff;margin:14px 0 4px;">Chúc Mừng Bạn Đã Thắng Giải Top Mời Bạn!</h2>
+        <p style="color:#94a3b8;font-size:13px;margin:0;">Thành tích của bạn: <b style="color:#34d399;">${validInvites} lượt mời hợp lệ</b> • ${prizeLabel}</p>
+      </div>
+      <div style="background:#111827;border:2px dashed #fbbf24;border-radius:14px;padding:18px;text-align:center;margin:16px 0;">
+        <div style="color:#94a3b8;font-size:11px;letter-spacing:1.2px;text-transform:uppercase;margin-bottom:6px;">MÃ GIFTCODE ĐỘC QUYỀN CỦA BẠN</div>
+        <div style="font-family:Consolas,Menlo,monospace;font-size:24px;font-weight:900;color:#fbbf24;letter-spacing:1.5px;user-select:all;">${giftcode}</div>
+      </div>
+      <div style="background:#0f172a;border-radius:12px;padding:14px;font-size:13px;color:#cbd5e1;line-height:1.7;">
+        <div>⏳ <b>Thời lượng thưởng:</b> +${durationLabel}</div>
+        <div>🧩 <b>Gói chức năng:</b> ${allowedFeaturesLabel}</div>
+        <div>📅 <b>Hạn nhập mã:</b> ${expStr}</div>
+        <div style="margin-top:8px;">💡 <b>Cách dùng cực nhanh:</b> Mở App (ngay ngoài màn hình nhập Key hoặc trong mục Info → Giftcode) và dán mã trên để nhận thưởng tức thì!</div>
+      </div>
+      <p style="color:#64748b;font-size:11px;text-align:center;margin-top:16px;">Giftcode độc quyền từ ${brand} • Gắn riêng cho thiết bị của người thắng giải.</p>
+    </div>`;
+
+  const mode = cfg.gmail_mode || "gmail_smtp";
+  if (mode === "apps_script") return await sendGmailViaAppsScript(cfg, { toEmail, subject, textBody, htmlBody });
+  if (mode === "gmail_oauth") return await sendGmailViaOAuth(cfg, { toEmail, subject, textBody, htmlBody });
+  if (mode === "resend") return await sendGmailViaResend(cfg, { toEmail, subject, textBody, htmlBody });
+  return await sendGmailViaSmtpTls(cfg, { toEmail, subject, textBody, htmlBody });
+}
+
+function mergeAllowedFeaturesUnion(curFeatures, addFeatures) {
+  const a = normalizeAllowedFeatures(curFeatures);
+  const b = normalizeAllowedFeatures(addFeatures);
+  if (a.includes("all") || b.includes("all")) return ["all"];
+  return normalizeAllowedFeatures([...a, ...b]);
+}
+
+// ---------- App Endpoints: Weekly Leaderboard, Profile & Giftcode Redeem ----------
+async function handleQuestLeaderboard(req, env) {
+  return handleEncryptedAppEndpoint(req, env, async (body, nonce, ts) => {
+    const ip = getClientIP(req);
+    const machineId = String(body.machine_id || "").trim();
+    if (!machineId || machineId.length < 8) return { valid: false, error: "Thiếu định danh thiết bị." };
+    if (!checkQuestRateLimit(`qlb:${ip}`, 30, 60000)) return { valid: false, error: "Thao tác quá nhanh." };
+
+    const integrity = await verifyAppIntegrity(req, env, body);
+    if (!integrity.ok) return { valid: false, cracked: !!integrity.cracked, error: integrity.error };
+
+    const prizes = await getWeeklyPrizeConfig(env);
+    const wkInfo = getVnWeekInfo(nowMs());
+    const scores = await loadWeeklyScores(env, wkInfo.week_key);
+    const awards = await getWeeklyAwards(env, wkInfo.week_key);
+    const rec = await getQuestRecord(env, machineId);
+
+    const top10 = scores.slice(0, 10).map((s, idx) => ({
+      rank: idx + 1,
+      display_name: s.display_name || `Người chơi #${s.machine_id.slice(-4).toUpperCase()}`,
+      valid_invites: s.valid_invites || 0,
+      email_masked: s.email ? maskEmailStr(s.email) : "",
+      is_me: s.machine_id === machineId,
+      awarded: !!(awards[String(idx + 1)] && awards[String(idx + 1)].giftcode),
+    }));
+
+    const myIdx = scores.findIndex(s => s.machine_id === machineId);
+    const myEntry = myIdx >= 0 ? scores[myIdx] : null;
+    const myEmail = (myEntry && myEntry.email) || (rec && rec.email) || "";
+    const myName = (myEntry && myEntry.display_name) || (rec && rec.display_name) || `Người chơi #${machineId.slice(-4).toUpperCase()}`;
+
+    return {
+      valid: true,
+      enabled: prizes.enabled,
+      week_key: wkInfo.week_key,
+      week_label: wkInfo.week_label,
+      week_end_ms: wkInfo.week_end_ms,
+      min_invites_for_prize: prizes.min_invites,
+      prizes: [
+        { rank: 1, label: prizes.top1.label, duration_label: prizes.top1.duration_label, features_label: prizes.top1.allowed_features_label },
+        { rank: 2, label: prizes.top2.label, duration_label: prizes.top2.duration_label, features_label: prizes.top2.allowed_features_label },
+        { rank: 3, label: prizes.top3.label, duration_label: prizes.top3.duration_label, features_label: prizes.top3.allowed_features_label },
+      ],
+      leaderboard: top10,
+      my_rank: myIdx >= 0 ? (myIdx + 1) : 0,
+      my_invites: myEntry ? (myEntry.valid_invites || 0) : 0,
+      my_display_name: myName,
+      my_email_masked: myEmail ? maskEmailStr(myEmail) : "",
+      has_prize_email: !!myEmail,
+    };
+  });
+}
+
+async function handleQuestSetProfile(req, env) {
+  return handleEncryptedAppEndpoint(req, env, async (body, nonce, ts) => {
+    const ip = getClientIP(req);
+    const machineId = String(body.machine_id || "").trim();
+    if (!machineId || machineId.length < 8) return { valid: false, error: "Thiếu định danh thiết bị." };
+    if (!checkQuestRateLimit(`qpf:${ip}`, 15, 60000)) return { valid: false, error: "Thao tác quá nhanh." };
+
+    const integrity = await verifyAppIntegrity(req, env, body);
+    if (!integrity.ok) return { valid: false, cracked: !!integrity.cracked, error: integrity.error };
+
+    const rawName = String(body.display_name || "").replace(/[<>"]/g, "").trim().slice(0, 28);
+    const rawEmail = String(body.email || "").trim();
+    let cleanEmail = "";
+    if (rawEmail) {
+      const parsed = validateAndCanonicalizeGmail(rawEmail);
+      if (!parsed) return { valid: false, error: "Vui lòng nhập đúng địa chỉ Gmail (@gmail.com) để nhận Giftcode giải Top!" };
+      cleanEmail = parsed.email;
+    }
+
+    const rec = (await getQuestRecord(env, machineId)) || {
+      machine_id: machineId,
+      claimed_uses: 0,
+      burned_uses: 0,
+      total_claimed: 0,
+      issued_key: null,
+      email: "",
+      display_name: "",
+      last_claim_at: 0,
+      daily_claims: { date: todayUtcDateKey(), count: 0 },
+      used_ticket_ids: [],
+    };
+    if (rawName) rec.display_name = rawName;
+    if (cleanEmail) rec.email = cleanEmail;
+    await putQuestRecord(env, machineId, rec);
+
+    // Nếu máy đã có điểm trong tuần này -> cập nhật luôn tên & Gmail trên BXH tuần!
+    const wkInfo = getVnWeekInfo(nowMs());
+    const scores = await loadWeeklyScores(env, wkInfo.week_key);
+    const curScore = scores.find(s => s.machine_id === machineId);
+    if (curScore) {
+      await recordWeeklyQuestInvite(env, {
+        machineId,
+        displayName: rec.display_name || curScore.display_name,
+        email: rec.email || curScore.email,
+        licenseKey: curScore.license_key || "",
+        now: nowMs(),
+        increment: 0,
+      });
+    }
+
+    return {
+      valid: true,
+      display_name: rec.display_name || `Người chơi #${machineId.slice(-4).toUpperCase()}`,
+      email_masked: rec.email ? maskEmailStr(rec.email) : "",
+      message: "✅ Đã lưu Biệt Danh & Gmail nhận Giftcode giải Top Tuần!",
+    };
+  });
+}
+
+async function handleGiftcodeRedeem(req, env) {
+  return handleEncryptedAppEndpoint(req, env, async (body, nonce, ts) => {
+    const ip = getClientIP(req);
+    const machineId = String(body.machine_id || "").trim();
+    const code = String(body.code || "").trim().toUpperCase().replace(/\s+/g, "");
+    if (!machineId || machineId.length < 8) return { valid: false, error: "Thiếu định danh thiết bị." };
+    if (!code || code.length < 4 || code.length > 40) return { valid: false, error: "Vui lòng nhập mã Giftcode hợp lệ." };
+
+    const integrity = await verifyAppIntegrity(req, env, body);
+    if (!integrity.ok) return { valid: false, cracked: !!integrity.cracked, error: integrity.error };
+
+    // Chống Brute-Force đoán Giftcode (sai 5 lần / 15 phút -> khóa 15 phút)
+    const now = nowMs();
+    const rlKey = `gc:${ip}:${machineId}`;
+    const rl = MEM_GC_BRUTE_RL.get(rlKey) || { fails: 0, lockedUntil: 0 };
+    if (rl.lockedUntil && now < rl.lockedUntil) {
+      const waitSec = Math.ceil((rl.lockedUntil - now) / 1000);
+      return { valid: false, error: `Bạn nhập sai Giftcode quá nhiều lần! Vui lòng đợi ${waitSec} giây.` };
+    }
+
+    // Nếu người dùng đang đăng nhập sẵn Key -> xác thực Layer 4 + HWID sở hữu Key
+    const auth = await resolveLoggedInQuestLicense(req, env, body, nonce, ts);
+    if (auth.error) return { valid: false, cracked: !!auth.cracked, error: auth.error };
+
+    // Atomic in-flight lock chống race condition nhập 1 mã cùng lúc
+    if (MEM_GC_LOCK.has(code)) {
+      return { valid: false, error: "Giftcode đang được xử lý, vui lòng thử lại sau 2 giây." };
+    }
+    MEM_GC_LOCK.add(code);
+    try {
+      const gc = await getGiftcode(env, code);
+      if (!gc) {
+        rl.fails = (rl.fails || 0) + 1;
+        if (rl.fails >= 5) {
+          rl.lockedUntil = now + 15 * 60 * 1000;
+          await logSecurityAlert(env, req, `Chặn brute-force đoán Giftcode (${rl.fails} lần sai)`, { mid: machineId });
+        }
+        MEM_GC_BRUTE_RL.set(rlKey, rl);
+        return { valid: false, error: "Mã Giftcode không tồn tại hoặc đã bị xóa." };
+      }
+
+      if (gc.disabled) {
+        return { valid: false, error: "Mã Giftcode này đã bị Admin khóa." };
+      }
+      if (gc.expires_at && now > gc.expires_at) {
+        return { valid: false, error: "Mã Giftcode này đã hết hạn nhập." };
+      }
+      const usedCount = Number(gc.used_count || 0);
+      const maxUses = Math.max(1, Number(gc.max_uses || 1));
+      if (usedCount >= maxUses) {
+        return { valid: false, error: "Mã Giftcode này đã được sử dụng hết lượt." };
+      }
+      if (gc.bound_machine_id && gc.bound_machine_id !== machineId) {
+        await logSecurityAlert(env, req, `Chặn sử dụng trái phép Giftcode độc quyền giải Top (${code}) từ thiết bị lạ`, { mid: machineId });
+        return { valid: false, cracked: true, error: "Giftcode giải Top này được gắn riêng cho thiết bị của người thắng giải!" };
+      }
+      const redMachines = Array.isArray(gc.redeemed_machines) ? gc.redeemed_machines : [];
+      const redKeys = Array.isArray(gc.redeemed_keys) ? gc.redeemed_keys : [];
+      if (redMachines.includes(machineId) || (auth.loggedIn && auth.key && redKeys.includes(auth.key))) {
+        return { valid: false, error: "Bạn đã sử dụng mã Giftcode này trước đó rồi!" };
+      }
+
+      const addMs = Math.max(60000, Number(gc.duration_ms || 0));
+      const af = normalizeAllowedFeatures(gc.allowed_features);
+      const durLabel = gc.duration_label || formatDurationViLabel(Math.floor(addMs / 86400000), Math.floor((addMs % 86400000) / 3600000), Math.floor((addMs % 3600000) / 60000));
+
+      MEM_GC_BRUTE_RL.delete(rlKey);
+
+      if (auth.loggedIn && auth.lic) {
+        // CHẾ ĐỘ 1: Đã có Key -> cộng thẳng thời gian vào Key hiện tại!
+        const lic = auth.lic;
+        if (lic.start_on_activate && !lic.activated_at && !lic.expires_at) {
+          lic.duration_ms = (lic.duration_ms || 0) + addMs;
+        } else {
+          const base = Math.max(now, lic.expires_at || now);
+          lic.expires_at = base + addMs;
+        }
+        lic.allowed_features = mergeAllowedFeaturesUnion(lic.allowed_features, af);
+        await putLicense(env, auth.key, lic);
+
+        gc.used_count = usedCount + 1;
+        gc.redeemed_machines = [machineId, ...redMachines].slice(0, 500);
+        gc.redeemed_keys = [auth.key, ...redKeys].slice(0, 500);
+        gc.last_redeemed_at = now;
+        await putGiftcode(env, gc);
+
+        return {
+          valid: true,
+          mode: "extended_key",
+          code,
+          duration_label: durLabel,
+          expires_at: lic.expires_at,
+          allowed_features: lic.allowed_features,
+          message: `🎉 Nhập Giftcode ${code} thành công! Đã cộng trực tiếp +${durLabel} vào Key của bạn!`,
+        };
+      }
+
+      // CHẾ ĐỘ 2: Chưa có Key (ngoài màn hình khóa) -> tự tạo Key mới & trả về để App tự kích hoạt ngay!
+      const newKey = makeKey(gc.key_prefix || "QTGC");
+      const licData = {
+        email: gc.bound_email || `giftcode:${code}`,
+        created_at: now,
+        duration_ms: addMs,
+        start_on_activate: true,
+        activated_at: null,
+        expires_at: null,
+        max_devices: 1,
+        machine_ids: [],
+        machine_id: null,
+        disabled: false,
+        allowed_features: af,
+        violation_strikes: 0,
+        lock_reason: "",
+        giftcode_source: code,
+      };
+      await putLicense(env, newKey, licData);
+
+      gc.used_count = usedCount + 1;
+      gc.redeemed_machines = [machineId, ...redMachines].slice(0, 500);
+      gc.redeemed_keys = [newKey, ...redKeys].slice(0, 500);
+      gc.last_redeemed_at = now;
+      await putGiftcode(env, gc);
+
+      return {
+        valid: true,
+        mode: "created_key",
+        code,
+        created_key: newKey,
+        duration_label: durLabel,
+        allowed_features: af,
+        message: `🎉 Nhập Giftcode ${code} thành công! Đã tạo Key ${durLabel} và đang tự động kích hoạt App...`,
+      };
+    } finally {
+      MEM_GC_LOCK.delete(code);
+    }
+  });
+}
+
+// ---------- Admin Weekly Leaderboard & Giftcode Endpoints ----------
+async function handleAdminWeeklyGet(req, env) {
+  const guard = await requireAdmin(req, env);
+  if (guard.res) return guard.res;
+  const body = await req.json().catch(() => ({}));
+  const sel = String(body.week_selector || "current");
+  const targetTs = sel === "previous" ? (nowMs() - 7 * 86400 * 1000) : nowMs();
+  const wkInfo = getVnWeekInfo(targetTs);
+  const prizes = await getWeeklyPrizeConfig(env);
+  const entries = await loadWeeklyScores(env, wkInfo.week_key);
+  const awards = await getWeeklyAwards(env, wkInfo.week_key);
+  return json({
+    success: true,
+    week_key: wkInfo.week_key,
+    week_label: wkInfo.week_label,
+    prizes,
+    entries: entries.slice(0, 30),
+    awards,
+  });
+}
+
+async function handleAdminWeeklySavePrizes(req, env) {
+  const guard = await requireAdmin(req, env);
+  if (guard.res) return guard.res;
+  const body = await req.json().catch(() => ({}));
+  const prizes = await saveWeeklyPrizeConfig(env, body);
+  return json({ success: true, prizes });
+}
+
+async function handleAdminWeeklyAward(req, env) {
+  const guard = await requireAdmin(req, env);
+  if (guard.res) return guard.res;
+  const body = await req.json().catch(() => ({}));
+  const wkInfoNow = getVnWeekInfo(nowMs());
+  const wkKey = String(body.week_key || wkInfoNow.week_key).trim();
+  const onlyRank = parseInt(body.only_rank, 10) || 0;
+
+  const questCfg = await getQuestSettings(env, true);
+  const prizes = await getWeeklyPrizeConfig(env);
+  const entries = await loadWeeklyScores(env, wkKey);
+  const awards = await getWeeklyAwards(env, wkKey);
+  const prevInfo = getVnWeekInfo(nowMs() - 7 * 86400 * 1000);
+  const weekLabel = (wkKey === wkInfoNow.week_key) ? wkInfoNow.week_label : (wkKey === prevInfo.week_key ? prevInfo.week_label : wkKey);
+
+  const targetRanks = onlyRank >= 1 && onlyRank <= 3 ? [onlyRank] : [1, 2, 3];
+  const results = [];
+  let awardsDirty = false;
+  const now = nowMs();
+
+  for (const rank of targetRanks) {
+    const rStr = String(rank);
+    if (awards[rStr] && awards[rStr].giftcode) {
+      results.push({ rank, status: "đã trao trước đó", giftcode: awards[rStr].giftcode });
+      continue;
+    }
+    const winner = entries[rank - 1];
+    if (!winner) {
+      results.push({ rank, status: "bỏ qua", reason: "Không có người xếp hạng này" });
+      continue;
+    }
+    if ((winner.valid_invites || 0) < prizes.min_invites) {
+      results.push({ rank, status: "chưa đủ điều kiện", reason: `Mới có ${winner.valid_invites}/${prizes.min_invites} lượt mời` });
+      continue;
+    }
+    // Tìm Gmail nhận giải từ điểm tuần hoặc quest_record
+    let email = String(winner.email || "").trim().toLowerCase();
+    if (!email) {
+      const qRec = await getQuestRecord(env, winner.machine_id);
+      if (qRec && qRec.email) email = String(qRec.email).trim().toLowerCase();
+    }
+    if (!email || !email.includes("@")) {
+      results.push({ rank, status: "thiếu Gmail", reason: `${winner.display_name || "Top " + rank} chưa nhập Gmail nhận giải trong App` });
+      continue;
+    }
+
+    const prizeSpec = rank === 1 ? prizes.top1 : (rank === 2 ? prizes.top2 : prizes.top3);
+    const giftcode = makeGiftcodeString(`TOP${rank}`);
+    const expAt = now + (prizes.code_expire_days || 14) * 86400 * 1000;
+    const gcObj = {
+      code: giftcode,
+      created_at: now,
+      expires_at: expAt,
+      duration_ms: prizeSpec.duration_ms,
+      duration_label: prizeSpec.duration_label,
+      allowed_features: prizeSpec.allowed_features,
+      allowed_features_label: prizeSpec.allowed_features_label,
+      max_uses: 1,
+      used_count: 0,
+      disabled: false,
+      key_prefix: `TOP${rank}`,
+      bound_machine_id: winner.machine_id,
+      bound_email: email,
+      redeemed_machines: [],
+      redeemed_keys: [],
+      note: `Giải Top ${rank} Tuần ${wkKey} (${winner.display_name || ""})`,
+    };
+
+    // Gửi Gmail TRƯỚC — chỉ lưu Giftcode & đánh dấu đã trao nếu Gmail gửi thành công!
+    const mailRes = await sendGiftcodeAwardEmail(questCfg, {
+      toEmail: email,
+      rank,
+      weekLabel,
+      validInvites: winner.valid_invites,
+      giftcode,
+      durationLabel: prizeSpec.duration_label,
+      allowedFeaturesLabel: prizeSpec.allowed_features_label,
+      prizeLabel: prizeSpec.label,
+      expiresAt: expAt,
+    });
+    if (!mailRes.ok) {
+      results.push({ rank, status: "lỗi gửi Gmail", reason: mailRes.error });
+      continue;
+    }
+
+    await putGiftcode(env, gcObj);
+    awards[rStr] = {
+      rank,
+      machine_id: winner.machine_id,
+      display_name: winner.display_name || "",
+      email,
+      valid_invites: winner.valid_invites,
+      giftcode,
+      duration_label: prizeSpec.duration_label,
+      awarded_at: now,
+    };
+    awardsDirty = true;
+    results.push({ rank, status: "đã gửi Gmail thành công", giftcode, email });
+  }
+
+  if (awardsDirty) {
+    await saveWeeklyAwards(env, wkKey, awards);
+  }
+  return json({ success: true, week_key: wkKey, results, awards });
+}
+
+async function handleAdminGiftcodeList(req, env) {
+  const guard = await requireAdmin(req, env);
+  if (guard.res) return guard.res;
+  const giftcodes = await listAllGiftcodes(env);
+  return json({ success: true, giftcodes });
+}
+
+async function handleAdminGiftcodeCreate(req, env) {
+  const guard = await requireAdmin(req, env);
+  if (guard.res) return guard.res;
+  const body = await req.json().catch(() => ({}));
+  const days = Math.min(3650, Math.max(0, parseInt(body.days, 10) || 0));
+  const hours = Math.min(8760, Math.max(0, parseInt(body.hours, 10) || 0));
+  const minutes = Math.min(59, Math.max(0, parseInt(body.minutes, 10) || 0));
+  const durMs = durationMsFromParts(days, hours, minutes);
+  if (durMs <= 0) return json({ success: false, error: "Thời gian thưởng phải lớn hơn 0." }, 400);
+
+  let code = String(body.code || "").trim().toUpperCase().replace(/[^A-Z0-9_-]/g, "").slice(0, 32);
+  if (!code) code = makeGiftcodeString("GIFT");
+  if (code.length < 4) return json({ success: false, error: "Mã Giftcode cần ít nhất 4 ký tự." }, 400);
+  if (await getGiftcode(env, code)) {
+    return json({ success: false, error: `Mã Giftcode ${code} đã tồn tại!` }, 409);
+  }
+
+  const maxUses = Math.min(10000, Math.max(1, parseInt(body.max_uses, 10) || 1));
+  const expDays = Math.min(3650, Math.max(0, parseInt(body.expire_days, 10) || 0));
+  const af = normalizeAllowedFeatures(body.allowed_features);
+  const now = nowMs();
+  const gc = {
+    code,
+    created_at: now,
+    expires_at: expDays > 0 ? (now + expDays * 86400 * 1000) : null,
+    duration_ms: durMs,
+    duration_label: formatDurationViLabel(days, hours, minutes),
+    allowed_features: af,
+    allowed_features_label: formatAllowedFeaturesSummary(af),
+    max_uses: maxUses,
+    used_count: 0,
+    disabled: false,
+    key_prefix: "QTGC",
+    bound_machine_id: String(body.bound_machine_id || "").trim(),
+    bound_email: String(body.bound_email || "").trim().toLowerCase(),
+    redeemed_machines: [],
+    redeemed_keys: [],
+    note: String(body.note || "").trim().slice(0, 140),
+  };
+  await putGiftcode(env, gc);
+  return json({ success: true, giftcode: gc });
+}
+
+async function handleAdminGiftcodeToggle(req, env) {
+  const guard = await requireAdmin(req, env);
+  if (guard.res) return guard.res;
+  const body = await req.json().catch(() => ({}));
+  const gc = await getGiftcode(env, body.code);
+  if (!gc) return json({ success: false, error: "Giftcode không tồn tại." }, 404);
+  gc.disabled = !gc.disabled;
+  await putGiftcode(env, gc);
+  return json({ success: true, disabled: gc.disabled });
+}
+
+async function handleAdminGiftcodeDelete(req, env) {
+  const guard = await requireAdmin(req, env);
+  if (guard.res) return guard.res;
+  const body = await req.json().catch(() => ({}));
+  const code = String(body.code || "").trim().toUpperCase();
+  if (!code) return json({ success: false, error: "Thiếu mã Giftcode." }, 400);
+  await deleteGiftcode(env, code);
+  return json({ success: true });
+}
+
 // ---------- Router ----------
 export default {
   async fetch(req, env, ctx) {
@@ -12056,6 +13207,14 @@ export default {
         case "/admin/quest/test-email":     return await handleAdminQuestTestEmail(req, env);
         case "/admin/quest/rotate-secret":  return await handleAdminQuestRotateSecret(req, env);
         case "/admin/quest/clear-logs":     return await handleAdminQuestClearLogs(req, env);
+        // Admin Weekly Leaderboard & Giftcode Management
+        case "/admin/quest/weekly/get":         return await handleAdminWeeklyGet(req, env);
+        case "/admin/quest/weekly/save-prizes": return await handleAdminWeeklySavePrizes(req, env);
+        case "/admin/quest/weekly/award":       return await handleAdminWeeklyAward(req, env);
+        case "/admin/giftcode/list":            return await handleAdminGiftcodeList(req, env);
+        case "/admin/giftcode/create":          return await handleAdminGiftcodeCreate(req, env);
+        case "/admin/giftcode/toggle":          return await handleAdminGiftcodeToggle(req, env);
+        case "/admin/giftcode/delete":          return await handleAdminGiftcodeDelete(req, env);
         // Main User App Endpoints
         case "/activate":                   return await handleActivate(req, env);
         case "/validate":                   return await handleConfig(req, env);
@@ -12066,10 +13225,13 @@ export default {
         case "/app-update/check":           return await handleAppUpdateCheck(req, env);
         case "/app-update/apply":           return await handleAppUpdateApply(req, env);
         case "/ui-bundle":                  return await handleUserUiBundle(req, env);
-        // Invite Quest Endpoints (Encrypted AES-256-GCM + Integrity + Anti-Leak Ticket)
+        // Invite Quest, Weekly Leaderboard & Giftcode Redeem Endpoints (AES-256-GCM + Integrity)
         case "/quest/status":               return await handleQuestStatus(req, env);
         case "/quest/create-invite":        return await handleQuestCreateInvite(req, env);
         case "/quest/claim":                return await handleQuestClaim(req, env);
+        case "/quest/leaderboard":          return await handleQuestLeaderboard(req, env);
+        case "/quest/set-profile":          return await handleQuestSetProfile(req, env);
+        case "/giftcode/redeem":            return await handleGiftcodeRedeem(req, env);
         // User Live Support Chat Endpoints (Cloudflare Encrypted Envelope + Layer 4)
         case "/support/user/key-status":    return await handleUserSupportKeyStatus(req, env);
         case "/support/user/state":         return await handleUserSupportState(req, env);

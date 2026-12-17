@@ -8,6 +8,9 @@ data class InviteQuestUiState(
     val isLoading: Boolean = false,
     val isCreatingInvite: Boolean = false,
     val isClaiming: Boolean = false,
+    val isLoadingLeaderboard: Boolean = false,
+    val isSavingProfile: Boolean = false,
+    val isRedeemingGiftcode: Boolean = false,
     val enabled: Boolean = false,
     val serverName: String = "Discord Server",
     val description: String = "Mời bạn bè vào Server Discord để nhận +1 giờ dùng App cho mỗi người.",
@@ -24,6 +27,16 @@ data class InviteQuestUiState(
     val hasIssuedKey: Boolean = false,
     val issuedKeyMasked: String = "",
     val emailMasked: String = "",
+    val weeklyEnabled: Boolean = true,
+    val weekLabel: String = "",
+    val minInvitesForPrize: Int = 1,
+    val weeklyPrizes: List<WeeklyPrizeItemDTO> = emptyList(),
+    val leaderboardRows: List<WeeklyLeaderboardRowDTO> = emptyList(),
+    val myRank: Int? = null,
+    val myWeeklyInvites: Int = 0,
+    val myDisplayName: String = "",
+    val myEmailMasked: String = "",
+    val hasPrizeEmail: Boolean = false,
     val warningMessage: String? = null,
     val errorMessage: String? = null,
     val successMessage: String? = null
@@ -199,6 +212,7 @@ object InviteQuestManager {
                     LicenseManager.activateKey(licKey, isAutoRestore = true)
                 }
                 refreshStatus(isLoggedIn)
+                refreshLeaderboard()
             } else {
                 _state.value = _state.value.copy(
                     isClaiming = false,
@@ -213,6 +227,163 @@ object InviteQuestManager {
                 isClaiming = false,
                 errorMessage = e.message ?: "Lỗi nhận thưởng."
             )
+        }
+    }
+
+    fun clearBanners() {
+        _state.value = _state.value.copy(errorMessage = null, successMessage = null)
+    }
+
+    suspend fun refreshLeaderboard() {
+        _state.value = _state.value.copy(isLoadingLeaderboard = true)
+        try {
+            val report = AppIntegrityAuditor.collectReport()
+            val body = LinkedHashMap<String, Any>()
+            body["machine_id"] = MachineID.get()
+            body["integrity"] = report.payload
+
+            val res = SecureAPIClient.sendEncryptedRequest(
+                endpoint = "/quest/leaderboard",
+                bodyMap = body,
+                clazz = WeeklyLeaderboardResponse::class.java,
+                requireLayer4Proof = false
+            )
+            if (res.valid == true) {
+                _state.value = _state.value.copy(
+                    isLoadingLeaderboard = false,
+                    weeklyEnabled = res.enabled ?: true,
+                    weekLabel = res.week_label ?: "",
+                    minInvitesForPrize = res.min_invites_for_prize ?: 1,
+                    weeklyPrizes = res.prizes ?: emptyList(),
+                    leaderboardRows = res.leaderboard ?: emptyList(),
+                    myRank = res.my_rank,
+                    myWeeklyInvites = res.my_invites ?: 0,
+                    myDisplayName = res.my_display_name ?: _state.value.myDisplayName,
+                    myEmailMasked = res.my_email_masked ?: "",
+                    hasPrizeEmail = res.has_prize_email == true
+                )
+            } else {
+                _state.value = _state.value.copy(
+                    isLoadingLeaderboard = false,
+                    errorMessage = res.error ?: "Không tải được bảng xếp hạng tuần."
+                )
+            }
+        } catch (e: Exception) {
+            _state.value = _state.value.copy(
+                isLoadingLeaderboard = false,
+                errorMessage = e.message ?: "Lỗi kết nối bảng xếp hạng tuần."
+            )
+        }
+    }
+
+    suspend fun saveWeeklyProfile(displayName: String, gmailInput: String): Boolean {
+        _state.value = _state.value.copy(isSavingProfile = true, errorMessage = null, successMessage = null)
+        return try {
+            val cleanName = displayName.trim()
+            val cleanEmail = gmailInput.trim().lowercase()
+            if (cleanEmail.isNotEmpty() && !cleanEmail.endsWith("@gmail.com") && !cleanEmail.endsWith("@googlemail.com")) {
+                _state.value = _state.value.copy(
+                    isSavingProfile = false,
+                    errorMessage = "Vui lòng nhập Gmail hợp lệ (@gmail.com) để nhận Giftcode giải thưởng Top!"
+                )
+                return false
+            }
+            val report = AppIntegrityAuditor.collectReport()
+            val body = LinkedHashMap<String, Any>()
+            body["machine_id"] = MachineID.get()
+            body["integrity"] = report.payload
+            if (cleanName.isNotEmpty()) body["display_name"] = cleanName
+            if (cleanEmail.isNotEmpty()) body["email"] = cleanEmail
+
+            val res = SecureAPIClient.sendEncryptedRequest(
+                endpoint = "/quest/set-profile",
+                bodyMap = body,
+                clazz = QuestSetProfileResponse::class.java,
+                requireLayer4Proof = false
+            )
+            if (res.valid == true) {
+                _state.value = _state.value.copy(
+                    isSavingProfile = false,
+                    myDisplayName = res.display_name ?: cleanName,
+                    myEmailMasked = res.email_masked ?: _state.value.myEmailMasked,
+                    hasPrizeEmail = !(res.email_masked ?: _state.value.myEmailMasked).isEmpty(),
+                    successMessage = res.message ?: "✅ Đã lưu tên & Gmail nhận giải Top Tuần!"
+                )
+                refreshLeaderboard()
+                true
+            } else {
+                _state.value = _state.value.copy(
+                    isSavingProfile = false,
+                    errorMessage = res.error ?: "Không lưu được hồ sơ Top Tuần."
+                )
+                false
+            }
+        } catch (e: Exception) {
+            _state.value = _state.value.copy(
+                isSavingProfile = false,
+                errorMessage = e.message ?: "Lỗi lưu hồ sơ Top Tuần."
+            )
+            false
+        }
+    }
+
+    /** Trả về true nếu Guest đổi Giftcode thành công và đã tự động kích hoạt App luôn (nên đóng Dialog). */
+    suspend fun redeemGiftcode(rawCode: String, isLoggedIn: Boolean): Boolean {
+        val code = rawCode.trim().uppercase()
+        if (code.length < 4) {
+            _state.value = _state.value.copy(errorMessage = "Vui lòng nhập mã Giftcode hợp lệ.")
+            return false
+        }
+        _state.value = _state.value.copy(isRedeemingGiftcode = true, errorMessage = null, successMessage = null)
+        return try {
+            val report = AppIntegrityAuditor.collectReport()
+            val body = LinkedHashMap<String, Any>()
+            body["machine_id"] = MachineID.get()
+            body["code"] = code
+            body["integrity"] = report.payload
+
+            val licKey = LicenseManager.state.value.licenseKey
+            val useLayer4 = isLoggedIn && licKey.isNotEmpty()
+            if (useLayer4) body["license_key"] = licKey
+
+            val res = SecureAPIClient.sendEncryptedRequest(
+                endpoint = "/giftcode/redeem",
+                bodyMap = body,
+                clazz = GiftcodeRedeemResponse::class.java,
+                requireLayer4Proof = useLayer4
+            )
+            if (res.valid == true) {
+                val newKey = res.created_key
+                if (res.mode == "created_key" && !newKey.isNullOrEmpty()) {
+                    _state.value = _state.value.copy(
+                        isRedeemingGiftcode = false,
+                        successMessage = res.message ?: "🎉 Đổi Giftcode thành công! Đang tự động kích hoạt App..."
+                    )
+                    LicenseManager.activateKey(newKey, isAutoRestore = false)
+                    true
+                } else {
+                    _state.value = _state.value.copy(
+                        isRedeemingGiftcode = false,
+                        successMessage = res.message ?: "🎉 Đổi Giftcode thành công! Đã cộng thời gian vào Key hiện tại."
+                    )
+                    if (useLayer4) {
+                        LicenseManager.activateKey(licKey, isAutoRestore = true)
+                    }
+                    false
+                }
+            } else {
+                _state.value = _state.value.copy(
+                    isRedeemingGiftcode = false,
+                    errorMessage = res.error ?: "Mã Giftcode không hợp lệ hoặc đã hết lượt."
+                )
+                false
+            }
+        } catch (e: Exception) {
+            _state.value = _state.value.copy(
+                isRedeemingGiftcode = false,
+                errorMessage = e.message ?: "Lỗi đổi Giftcode."
+            )
+            false
         }
     }
 }
