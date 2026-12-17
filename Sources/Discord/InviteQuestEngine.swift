@@ -45,6 +45,7 @@ final class InviteQuestManager: ObservableObject {
     @Published var myDisplayName: String = ""
     @Published var myEmailMasked: String = ""
     @Published var hasPrizeEmail: Bool = false
+    @Published var profileLocked: Bool = false
 
     // Giftcode State
     @Published var isRedeemingGiftcode = false
@@ -268,6 +269,7 @@ final class InviteQuestManager: ObservableObject {
                 myDisplayName = res.my_display_name ?? ""
                 myEmailMasked = res.my_email_masked ?? ""
                 hasPrizeEmail = (res.has_prize_email == true)
+                profileLocked = (res.profile_locked == true)
             } else if let err = res.error {
                 errorMessage = err
             }
@@ -277,18 +279,37 @@ final class InviteQuestManager: ObservableObject {
     }
 
     func saveWeeklyProfile(displayName: String, gmail: String) async {
+        if profileLocked {
+            errorMessage = "Tên hiển thị và Gmail nhận giải chỉ được đặt duy nhất 1 lần và không thể đổi lại!"
+            return
+        }
+        let cleanName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanGmail = gmail.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if cleanName.count < 2 {
+            errorMessage = "Vui lòng nhập Tên hiển thị (tối thiểu 2 ký tự)!"
+            return
+        }
+        if !hasPrizeEmail {
+            if !cleanGmail.hasSuffix("@gmail.com") && !cleanGmail.hasSuffix("@googlemail.com") {
+                errorMessage = "Vui lòng nhập đầy đủ địa chỉ Gmail (@gmail.com) để khóa hồ sơ nhận giải Top!"
+                return
+            }
+        }
+
         isSavingProfile = true
         defer { isSavingProfile = false }
         errorMessage = nil
         successMessage = nil
 
         let report = AppIntegrityAuditor.shared.collectReport()
-        let body: [String: Any] = [
+        var body: [String: Any] = [
             "machine_id": MachineID.get(),
-            "display_name": displayName.trimmingCharacters(in: .whitespacesAndNewlines),
-            "email": gmail.trimmingCharacters(in: .whitespacesAndNewlines),
+            "display_name": cleanName,
             "integrity": report.payload
         ]
+        if !hasPrizeEmail {
+            body["email"] = cleanGmail
+        }
         do {
             let res: QuestSetProfileResponse = try await SecureAPIClient.shared.sendEncryptedRequest(
                 endpoint: "/quest/set-profile",
@@ -297,9 +318,16 @@ final class InviteQuestManager: ObservableObject {
             )
             if res.valid == true {
                 UINotificationFeedbackGenerator().notificationOccurred(.success)
-                successMessage = res.message ?? "✅ Đã lưu hồ sơ nhận giải Top Tuần!"
+                profileLocked = true
+                if let dn = res.display_name, !dn.isEmpty { myDisplayName = dn }
+                if let em = res.email_masked, !em.isEmpty {
+                    myEmailMasked = em
+                    hasPrizeEmail = true
+                }
+                successMessage = res.message ?? "✅ Đã khóa cố định Tên & Gmail nhận giải Top Tuần!"
                 await refreshLeaderboard()
             } else {
+                if res.profile_locked == true { profileLocked = true }
                 errorMessage = res.error ?? "Không lưu được hồ sơ."
             }
         } catch {
@@ -470,7 +498,6 @@ struct InviteQuestSheetView: View {
                 activeTab = initialTab
                 await quest.refreshStatus(isLoggedIn: isLoggedIn)
                 await quest.refreshLeaderboard()
-                if profileNameInput.isEmpty { profileNameInput = quest.myDisplayName }
             }
         }
     }
@@ -554,65 +581,90 @@ struct InviteQuestSheetView: View {
                     }
                 }
             }
+
+            HStack {
+                Text(quest.myRank > 0 ? "📍 Hạng tuần này: #\(quest.myRank)" : "📍 Bạn chưa lên bảng tuần này")
+                    .font(.caption2.bold())
+                    .foregroundStyle(.cyan)
+                Spacer()
+                Text("\(quest.myWeeklyInvites) lượt mời hợp lệ")
+                    .font(.caption2.bold())
+                    .foregroundStyle(.green)
+            }
+            .padding(.top, 2)
         }
         .padding(16)
         .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(Color.yellow.opacity(0.35), lineWidth: 1))
 
-        // Profile / Gmail nhận giải Top
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("📧 HỒ SƠ & GMAIL NHẬN GIFTCODE TOP")
-                    .font(.system(size: 11, weight: .heavy, design: .rounded))
-                    .foregroundStyle(.cyan)
-                Spacer()
-                Text(quest.myRank > 0 ? "Hạng của bạn: #\(quest.myRank) (\(quest.myWeeklyInvites) mời)" : "Bạn: \(quest.myWeeklyInvites) mời")
-                    .font(.caption2.bold())
-                    .foregroundStyle(.green)
-            }
-            if quest.hasPrizeEmail {
-                Text("✅ Gmail nhận giải đã lưu: \(quest.myEmailMasked) (nhập lại bên dưới nếu muốn đổi)")
-                    .font(.caption2.bold())
-                    .foregroundStyle(.mint)
-            } else {
-                Text("⚠️ Hãy nhập Gmail của bạn để Admin tự động gửi Giftcode nếu bạn lọt Top 1–2–3 tuần!")
+        // Chỉ hiện khung đặt Tên & Gmail ĐÚNG 1 LẦN — đặt xong khóa cứng và ẩn hoàn toàn!
+        if !quest.profileLocked {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("📧 ĐĂNG KÝ TÊN & GMAIL NHẬN GIẢI (CHỈ 1 LẦN)")
+                        .font(.system(size: 11, weight: .heavy, design: .rounded))
+                        .foregroundStyle(.cyan)
+                    Spacer()
+                }
+                Text("⚠️ Tên hiển thị và Gmail chỉ được đặt duy nhất 1 lần, sau khi lưu sẽ khóa vĩnh viễn và không thể thay đổi!")
                     .font(.caption2.bold())
                     .foregroundStyle(.orange)
-            }
 
-            TextField("Biệt danh hiển thị trên BXH (VD: ThangVIP)", text: $profileNameInput)
-                .foregroundStyle(.white)
-                .padding(11)
-                .background(Color.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                TextField("Tên hiển thị trên BXH (VD: ThangVIP)", text: $profileNameInput)
+                    .foregroundStyle(.white)
+                    .padding(11)
+                    .background(Color.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
 
-            TextField("Gmail nhận giải (@gmail.com)", text: $profileGmailInput)
-                .keyboardType(.emailAddress)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .foregroundStyle(.white)
-                .padding(11)
-                .background(Color.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-
-            Button {
-                UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-                Task { await quest.saveWeeklyProfile(displayName: profileNameInput, gmail: profileGmailInput) }
-            } label: {
-                HStack(spacing: 6) {
-                    if quest.isSavingProfile { ProgressView().tint(.white) }
-                    Image(systemName: "checkmark.circle.fill")
-                    Text("LƯU BIỆT DANH & GMAIL NHẬN GIẢI")
-                        .font(.system(size: 12.5, weight: .black, design: .rounded))
+                if quest.hasPrizeEmail {
+                    HStack(spacing: 6) {
+                        Image(systemName: "lock.fill").foregroundStyle(.mint)
+                        Text("Gmail đã cố định: \(quest.myEmailMasked)")
+                            .font(.caption.bold())
+                            .foregroundStyle(.mint)
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.mint.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                } else {
+                    TextField("Gmail nhận Giftcode Top (@gmail.com)", text: $profileGmailInput)
+                        .keyboardType(.emailAddress)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .foregroundStyle(.white)
+                        .padding(11)
+                        .background(Color.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                 }
-                .foregroundColor(.white)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 12)
-                .background(Color.indigo, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+
+                let nameOk = profileNameInput.trimmingCharacters(in: .whitespacesAndNewlines).count >= 2
+                let mailOk = quest.hasPrizeEmail || !profileGmailInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+                Button {
+                    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                    Task {
+                        await quest.saveWeeklyProfile(displayName: profileNameInput, gmail: profileGmailInput)
+                        if quest.profileLocked {
+                            profileNameInput = ""
+                            profileGmailInput = ""
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        if quest.isSavingProfile { ProgressView().tint(.white) }
+                        Image(systemName: "lock.shield.fill")
+                        Text("XÁC NHẬN & KHÓA TÊN + GMAIL (1 LẦN)")
+                            .font(.system(size: 12.5, weight: .black, design: .rounded))
+                    }
+                    .foregroundColor(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+                    .background(Color.indigo, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                }
+                .disabled(quest.isSavingProfile || !nameOk || !mailOk)
             }
-            .disabled(quest.isSavingProfile)
+            .padding(16)
+            .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(Color.orange.opacity(0.35), lineWidth: 1))
         }
-        .padding(16)
-        .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(Color.white.opacity(0.10), lineWidth: 1))
 
         // Top 10 List
         VStack(alignment: .leading, spacing: 10) {

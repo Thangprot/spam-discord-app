@@ -76,12 +76,6 @@ fun InviteQuestDialog(
         InviteQuestManager.refreshLeaderboard()
     }
 
-    LaunchedEffect(q.myDisplayName) {
-        if (profileNameInput.isEmpty() && q.myDisplayName.isNotEmpty()) {
-            profileNameInput = q.myDisplayName
-        }
-    }
-
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
@@ -216,7 +210,10 @@ fun InviteQuestDialog(
                         onSaveProfile = {
                             scope.launch {
                                 val ok = InviteQuestManager.saveWeeklyProfile(profileNameInput, profileEmailInput)
-                                if (ok) profileEmailInput = ""
+                                if (ok) {
+                                    profileNameInput = ""
+                                    profileEmailInput = ""
+                                }
                             }
                         }
                     )
@@ -596,77 +593,90 @@ private fun WeeklyTopTabBody(
                 color = Color(0xFF38BDF8),
                 fontSize = 11.sp
             )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                val myRankVal = q.myRank
+                Text(
+                    if (myRankVal != null && myRankVal > 0) "📍 Hạng tuần này: #$myRankVal" else "📍 Bạn chưa lên bảng tuần này",
+                    color = Color(0xFF38BDF8),
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 11.5.sp
+                )
+                Text(
+                    "${q.myWeeklyInvites} lượt mời hợp lệ",
+                    color = Color(0xFF34D399),
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 11.5.sp
+                )
+            }
         }
     }
 
-    // My Weekly Status + Profile Card
-    Card(
-        colors = CardDefaults.cardColors(containerColor = Color(0xFF111827)),
-        border = BorderStroke(1.dp, Color(0xFF1F2937)),
-        shape = RoundedCornerShape(16.dp),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                val rankTxt = q.myRank?.let { "#$it" } ?: "Chưa xếp"
-                QuestStatBox("Hạng tuần này", rankTxt, Color(0xFFFBBF24), Modifier.weight(1f))
-                QuestStatBox("Lượt mời tuần", "${q.myWeeklyInvites}", Color(0xFF34D399), Modifier.weight(1f))
-                QuestStatBox(
-                    "Gmail nhận giải",
-                    if (q.hasPrizeEmail) "Đã lưu ✅" else "Chưa có ⚠️",
-                    if (q.hasPrizeEmail) Color(0xFF38BDF8) else Color(0xFFEF4444),
-                    Modifier.weight(1f)
-                )
-            }
-
-            if (q.hasPrizeEmail && q.myEmailMasked.isNotEmpty()) {
+    // Chỉ hiện khung đăng ký Tên & Gmail ĐÚNG 1 LẦN — lưu xong khóa cứng và ẩn hoàn toàn!
+    if (!q.profileLocked) {
+        Card(
+            colors = CardDefaults.cardColors(containerColor = Color(0xFF111827)),
+            border = BorderStroke(1.dp, Color(0xFFF59E0B).copy(alpha = 0.45f)),
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    "📧 Gmail nhận Giftcode Top: ${q.myEmailMasked}",
-                    color = Color(0xFF34D399),
-                    fontSize = 11.5.sp,
-                    fontWeight = FontWeight.SemiBold
+                    "📧 ĐĂNG KÝ TÊN & GMAIL NHẬN GIẢI (CHỈ 1 LẦN)",
+                    color = Color(0xFF38BDF8),
+                    fontWeight = FontWeight.ExtraBold,
+                    fontSize = 12.sp
                 )
-            } else {
                 Text(
-                    "⚠️ Hãy nhập Gmail nhận giải bên dưới để Admin trao Giftcode tự động nếu bạn lọt Top 1-2-3!",
+                    "⚠️ Tên hiển thị và Gmail chỉ được đặt duy nhất 1 lần, sau khi lưu sẽ khóa vĩnh viễn và ẩn mục này!",
                     color = Color(0xFFFBBF24),
                     fontSize = 11.5.sp,
                     fontWeight = FontWeight.SemiBold
                 )
-            }
 
-            OutlinedTextField(
-                value = profileNameInput,
-                onValueChange = onProfileNameChange,
-                label = { Text("Tên hiển thị trên BXH (VD: ThangPro)", color = Color(0xFF94A3B8)) },
-                singleLine = true,
-                colors = questFieldColors(),
-                modifier = Modifier.fillMaxWidth()
-            )
-            OutlinedTextField(
-                value = profileEmailInput,
-                onValueChange = onProfileEmailChange,
-                label = {
+                OutlinedTextField(
+                    value = profileNameInput,
+                    onValueChange = onProfileNameChange,
+                    label = { Text("Tên hiển thị trên BXH (VD: ThangPro)", color = Color(0xFF94A3B8)) },
+                    singleLine = true,
+                    colors = questFieldColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (q.hasPrizeEmail) {
                     Text(
-                        if (q.hasPrizeEmail) "Đổi Gmail nhận giải (để trống nếu giữ nguyên)" else "Gmail nhận Giftcode Top (@gmail.com)",
-                        color = Color(0xFF94A3B8)
+                        "🔒 Gmail đã cố định: ${q.myEmailMasked}",
+                        color = Color(0xFF34D399),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold
                     )
-                },
-                singleLine = true,
-                colors = questFieldColors(),
-                modifier = Modifier.fillMaxWidth()
-            )
-            Button(
-                onClick = onSaveProfile,
-                enabled = !q.isSavingProfile && (profileNameInput.isNotBlank() || profileEmailInput.isNotBlank()),
-                modifier = Modifier.fillMaxWidth().height(44.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0284C7))
-            ) {
-                if (q.isSavingProfile) {
-                    CircularProgressIndicator(color = Color.White, modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                    Spacer(Modifier.width(8.dp))
+                } else {
+                    OutlinedTextField(
+                        value = profileEmailInput,
+                        onValueChange = onProfileEmailChange,
+                        label = { Text("Gmail nhận Giftcode Top (@gmail.com)", color = Color(0xFF94A3B8)) },
+                        singleLine = true,
+                        colors = questFieldColors(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
                 }
-                Text("💾 LƯU TÊN & GMAIL NHẬN GIẢI", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+                val canLockProfile = profileNameInput.trim().length >= 2 &&
+                    (q.hasPrizeEmail || profileEmailInput.trim().isNotEmpty())
+                Button(
+                    onClick = onSaveProfile,
+                    enabled = !q.isSavingProfile && canLockProfile,
+                    modifier = Modifier.fillMaxWidth().height(44.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0284C7))
+                ) {
+                    if (q.isSavingProfile) {
+                        CircularProgressIndicator(color = Color.White, modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(8.dp))
+                    }
+                    Text("🔒 XÁC NHẬN & KHÓA TÊN + GMAIL (1 LẦN)", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                }
             }
         }
     }

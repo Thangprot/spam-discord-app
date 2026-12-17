@@ -347,12 +347,14 @@ struct WeeklyLeaderboardResponse: Codable {
     let my_display_name: String?
     let my_email_masked: String?
     let has_prize_email: Bool?
+    let profile_locked: Bool?
     let error: String?
     let cracked: Bool?
 }
 
 struct QuestSetProfileResponse: Codable {
     let valid: Bool?
+    let profile_locked: Bool?
     let display_name: String?
     let email_masked: String?
     let message: String?

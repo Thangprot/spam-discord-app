@@ -2622,7 +2622,6 @@ struct SupportCreateUserKeyTab: View {
 
 struct SupportProfileAndSentinelTab: View {
     @EnvironmentObject private var store: SupportAgentStore
-    @State private var nameInput: String = ""
     @State private var pushUrlInput: String = ""
     @State private var savedToast: Bool = false
 
@@ -2646,9 +2645,14 @@ struct SupportProfileAndSentinelTab: View {
 
                         Text(store.supportKey)
                             .font(.system(size: 13.5, weight: .heavy, design: .monospaced))
-                        Text("Tên gốc Admin cấp: \(store.agentName)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        HStack(spacing: 6) {
+                            Image(systemName: "lock.fill")
+                                .font(.caption2)
+                                .foregroundColor(.orange)
+                            Text("Tên nhân viên (Admin cố định): \(store.effectiveAgentName)")
+                                .font(.caption.bold())
+                                .foregroundStyle(.primary)
+                        }
                         Text("Thời hạn còn lại: \(SupportAgentStore.fmtDuration(store.keyRemainingMs))")
                             .font(.caption.bold())
                             .foregroundColor(.green)
@@ -2722,14 +2726,9 @@ struct SupportProfileAndSentinelTab: View {
                     .background(Color(UIColor.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
 
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("TÙY CHỈNH TÊN HIỂN THỊ & LINK PUSH BARK / NTFY")
+                        Text("LINK PUSH BARK / NTFY DỰ PHÒNG (TÙY CHỌN)")
                             .font(.system(size: 10.5, weight: .bold))
                             .foregroundStyle(.secondary)
-
-                        TextField("Tên hiển thị khi vào phòng chat (VD: Support Phú Hào)", text: $nameInput)
-                            .font(.subheadline)
-                            .padding(11)
-                            .background(Color(UIColor.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
 
                         TextField("Link Bark / ntfy dự phòng khi vuốt tắt hẳn app (tùy chọn)", text: $pushUrlInput)
                             .autocorrectionDisabled()
@@ -2740,7 +2739,6 @@ struct SupportProfileAndSentinelTab: View {
 
                         Button {
                             SupportKeyboardObserver.hide()
-                            store.saveCustomDisplayName(nameInput)
                             Task {
                                 _ = await store.savePersonalPushUrlToServer(pushUrlInput)
                                 savedToast = true
@@ -2748,7 +2746,7 @@ struct SupportProfileAndSentinelTab: View {
                                 savedToast = false
                             }
                         } label: {
-                            Text(savedToast ? "✅ Đã lưu cài đặt lên Cloudflare!" : "Lưu Tên Hiển Thị & Cấu Hình Push")
+                            Text(savedToast ? "✅ Đã lưu cấu hình Push lên Cloudflare!" : "Lưu Cấu Hình Push")
                                 .font(.system(size: 13.5, weight: .bold, design: .rounded))
                                 .foregroundColor(.white)
                                 .frame(maxWidth: .infinity)
@@ -2777,7 +2775,6 @@ struct SupportProfileAndSentinelTab: View {
             .navigationTitle("⚙️ Trực 24/7 & Hồ Sơ")
             .navigationBarTitleDisplayMode(.inline)
             .onAppear {
-                if nameInput.isEmpty { nameInput = store.customDisplayName.isEmpty ? store.agentName : store.customDisplayName }
                 if pushUrlInput.isEmpty { pushUrlInput = store.personalPushUrl }
             }
         }

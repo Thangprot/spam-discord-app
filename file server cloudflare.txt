@@ -8472,8 +8472,8 @@ async function handleSupportAgentJoin(req, env) {
       return { valid: false, error: "Đơn hỗ trợ này đã được đóng trước đó." };
     }
 
-    const customName = String(body.agent_display_name || "").trim().slice(0, 40);
-    const agentName = customName || auth.agent_name || "Support";
+    // Tên nhân viên Support luôn cố định theo tên Admin đặt khi tạo Key (bỏ qua mọi tên gửi từ client)
+    const agentName = auth.agent_name || "Nhân Viên Support";
     const now = nowMs();
 
     const joinedList = Array.isArray(ticket.joined_agents) ? ticket.joined_agents : [];
@@ -8535,8 +8535,8 @@ async function handleSupportAgentClose(req, env) {
       return { valid: true, ticket, messages: msgs };
     }
 
-    const customName = String(body.agent_display_name || "").trim().slice(0, 40);
-    const agentName = customName || auth.agent_name || "Support";
+    // Tên nhân viên Support luôn cố định theo tên Admin đặt khi tạo Key (bỏ qua mọi tên gửi từ client)
+    const agentName = auth.agent_name || "Nhân Viên Support";
     const now = nowMs();
 
     ticket.status = "closed";
@@ -8598,8 +8598,8 @@ async function handleSupportAgentSend(req, env) {
       return { valid: false, error: "Nội dung tin nhắn trống." };
     }
 
-    const customName = String(body.agent_display_name || "").trim().slice(0, 40);
-    const agentName = customName || auth.agent_name || "Support";
+    // Tên nhân viên Support luôn cố định theo tên Admin đặt khi tạo Key (bỏ qua mọi tên gửi từ client)
+    const agentName = auth.agent_name || "Nhân Viên Support";
     const now = nowMs();
     const existingMsgs = await getSupportMessages(env, ticketId);
 
@@ -8704,8 +8704,8 @@ async function handleSupportAgentTyping(req, env) {
     if (!ticket || !canSupportAccessTicket(ticket, auth.key)) {
       return { valid: false, error: "Bạn không có quyền truy cập đơn hỗ trợ này." };
     }
-    const customName = String(body.agent_display_name || "").trim().slice(0, 40);
-    setSupportTypingState(ticketId, "agent", customName || auth.agent_name, body.is_typing === true);
+    // Tên nhân viên Support luôn cố định theo tên Admin đặt khi tạo Key
+    setSupportTypingState(ticketId, "agent", auth.agent_name || "Nhân Viên Support", body.is_typing === true);
     const peer = getPeerTypingState(ticketId, "agent");
     return { valid: true, ...peer };
   });
@@ -12718,8 +12718,11 @@ async function handleQuestLeaderboard(req, env) {
 
     const myIdx = scores.findIndex(s => s.machine_id === machineId);
     const myEntry = myIdx >= 0 ? scores[myIdx] : null;
-    const myEmail = (myEntry && myEntry.email) || (rec && rec.email) || "";
-    const myName = (myEntry && myEntry.display_name) || (rec && rec.display_name) || `Người chơi #${machineId.slice(-4).toUpperCase()}`;
+    const fixedEmail = String((rec && rec.email) || "").trim().toLowerCase();
+    const myEmail = fixedEmail || (myEntry && myEntry.email) || "";
+    const hasCustomName = !!(rec && rec.display_name && String(rec.display_name).trim().length >= 2);
+    const profileLocked = !!(rec && (rec.profile_locked === true || (hasCustomName && !!fixedEmail)));
+    const myName = (rec && rec.display_name) || (myEntry && myEntry.display_name) || `Người chơi #${machineId.slice(-4).toUpperCase()}`;
 
     return {
       valid: true,
@@ -12738,7 +12741,8 @@ async function handleQuestLeaderboard(req, env) {
       my_invites: myEntry ? (myEntry.valid_invites || 0) : 0,
       my_display_name: myName,
       my_email_masked: myEmail ? maskEmailStr(myEmail) : "",
-      has_prize_email: !!myEmail,
+      has_prize_email: !!fixedEmail,
+      profile_locked: profileLocked,
     };
   });
 }
@@ -12753,15 +12757,6 @@ async function handleQuestSetProfile(req, env) {
     const integrity = await verifyAppIntegrity(req, env, body);
     if (!integrity.ok) return { valid: false, cracked: !!integrity.cracked, error: integrity.error };
 
-    const rawName = String(body.display_name || "").replace(/[<>"]/g, "").trim().slice(0, 28);
-    const rawEmail = String(body.email || "").trim();
-    let cleanEmail = "";
-    if (rawEmail) {
-      const parsed = validateAndCanonicalizeGmail(rawEmail);
-      if (!parsed) return { valid: false, error: "Vui lòng nhập đúng địa chỉ Gmail (@gmail.com) để nhận Giftcode giải Top!" };
-      cleanEmail = parsed.email;
-    }
-
     const rec = (await getQuestRecord(env, machineId)) || {
       machine_id: machineId,
       claimed_uses: 0,
@@ -12770,12 +12765,52 @@ async function handleQuestSetProfile(req, env) {
       issued_key: null,
       email: "",
       display_name: "",
+      profile_locked: false,
       last_claim_at: 0,
       daily_claims: { date: todayUtcDateKey(), count: 0 },
       used_ticket_ids: [],
     };
-    if (rawName) rec.display_name = rawName;
-    if (cleanEmail) rec.email = cleanEmail;
+
+    const existingEmail = String(rec.email || "").trim().toLowerCase();
+    const existingName = String(rec.display_name || "").trim();
+    const alreadyLocked = rec.profile_locked === true || (existingName.length >= 2 && !!existingEmail);
+    if (alreadyLocked) {
+      return {
+        valid: false,
+        profile_locked: true,
+        display_name: existingName || `Người chơi #${machineId.slice(-4).toUpperCase()}`,
+        email_masked: existingEmail ? maskEmailStr(existingEmail) : "",
+        error: "Tên hiển thị và Gmail nhận giải chỉ được đặt duy nhất 1 lần và không thể đổi lại!",
+      };
+    }
+
+    const rawName = String(body.display_name || "").replace(/[<>"]/g, "").trim().slice(0, 28);
+    if (rawName.length < 2) {
+      return { valid: false, error: "Vui lòng nhập Tên hiển thị (tối thiểu 2 ký tự)!" };
+    }
+
+    const rawEmail = String(body.email || "").trim();
+    let finalEmail = existingEmail;
+    if (existingEmail) {
+      // Gmail đã được cố định từ lần nhận Key qua Gmail trước đó -> cấm đổi sang Gmail khác!
+      if (rawEmail) {
+        const parsed = validateAndCanonicalizeGmail(rawEmail);
+        if (!parsed || parsed.email.toLowerCase() !== existingEmail) {
+          return { valid: false, error: "Gmail của bạn đã được cố định trước đó và không thể thay đổi!" };
+        }
+      }
+    } else {
+      const parsed = validateAndCanonicalizeGmail(rawEmail);
+      if (!parsed) {
+        return { valid: false, error: "Vui lòng nhập đầy đủ địa chỉ Gmail (@gmail.com) để khóa hồ sơ nhận giải Top!" };
+      }
+      finalEmail = parsed.email;
+    }
+
+    rec.display_name = rawName;
+    rec.email = finalEmail;
+    rec.profile_locked = true;
+    rec.profile_locked_at = nowMs();
     await putQuestRecord(env, machineId, rec);
 
     // Nếu máy đã có điểm trong tuần này -> cập nhật luôn tên & Gmail trên BXH tuần!
@@ -12785,8 +12820,8 @@ async function handleQuestSetProfile(req, env) {
     if (curScore) {
       await recordWeeklyQuestInvite(env, {
         machineId,
-        displayName: rec.display_name || curScore.display_name,
-        email: rec.email || curScore.email,
+        displayName: rec.display_name,
+        email: rec.email,
         licenseKey: curScore.license_key || "",
         now: nowMs(),
         increment: 0,
@@ -12795,9 +12830,10 @@ async function handleQuestSetProfile(req, env) {
 
     return {
       valid: true,
-      display_name: rec.display_name || `Người chơi #${machineId.slice(-4).toUpperCase()}`,
-      email_masked: rec.email ? maskEmailStr(rec.email) : "",
-      message: "✅ Đã lưu Biệt Danh & Gmail nhận Giftcode giải Top Tuần!",
+      profile_locked: true,
+      display_name: rec.display_name,
+      email_masked: maskEmailStr(rec.email),
+      message: "✅ Đã khóa cố định Tên hiển thị & Gmail nhận giải Top Tuần!",
     };
   });
 }

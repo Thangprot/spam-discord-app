@@ -1195,7 +1195,6 @@ final class SupportAgentStore: ObservableObject {
     @Published var authState: AuthState = .checking
     @Published var supportKey: String = ""
     @Published var agentName: String = ""
-    @Published var customDisplayName: String = ""
     @Published var keyExpiresAt: Double? = nil
     @Published var keyUsedMs: Double = 0
     @Published var keyRemainingMs: Double = 0
@@ -1261,7 +1260,6 @@ final class SupportAgentStore: ObservableObject {
     @Published var inspectKeyError: String? = nil
 
     private let savedKeySlot = "QT_SAVED_SUPPORT_KEY_V1"
-    private let savedDisplaySlot = "QT_SAVED_AGENT_DISPLAY_V1"
     private var alertPollTask: Task<Void, Never>? = nil
     private var roomPollTask: Task<Void, Never>? = nil
     private var lastAlertCursorTs: Double = 0
@@ -1273,7 +1271,7 @@ final class SupportAgentStore: ObservableObject {
         if UserDefaults.standard.object(forKey: "QT_SUP_BG_247") != nil {
             backgroundSentinelOn = UserDefaults.standard.bool(forKey: "QT_SUP_BG_247")
         }
-        customDisplayName = UserDefaults.standard.string(forKey: savedDisplaySlot) ?? ""
+        UserDefaults.standard.removeObject(forKey: "QT_SAVED_AGENT_DISPLAY_V1")
 
         SupportBackgroundSentinel.shared.onTapNotificationTicketId = { [weak self] tid in
             Task { @MainActor [weak self] in
@@ -1289,14 +1287,9 @@ final class SupportAgentStore: ObservableObject {
         }
     }
 
+    /// Tên nhân viên Support luôn cố định theo tên Admin đã đặt khi tạo Key (không thể tự đổi)
     var effectiveAgentName: String {
-        let c = customDisplayName.trimmingCharacters(in: .whitespacesAndNewlines)
-        return c.isEmpty ? (agentName.isEmpty ? "Support" : agentName) : c
-    }
-
-    func saveCustomDisplayName(_ name: String) {
-        customDisplayName = name
-        UserDefaults.standard.set(name, forKey: savedDisplaySlot)
+        agentName.isEmpty ? "Nhân Viên Support" : agentName
     }
 
     var emojiPacks: [AgentEmojiPackDTO] {
@@ -1646,8 +1639,7 @@ final class SupportAgentStore: ObservableObject {
             let resp: AgentTicketDetailRespDTO = try await callAgentRoute(
                 { $0.join_ticket },
                 body: [
-                    "ticket_id": ticket.ticket_id,
-                    "agent_display_name": effectiveAgentName
+                    "ticket_id": ticket.ticket_id
                 ]
             )
             guard resp.valid == true, let tk = resp.ticket else {
@@ -1671,8 +1663,7 @@ final class SupportAgentStore: ObservableObject {
                 { $0.close_ticket },
                 body: [
                     "ticket_id": tk.ticket_id,
-                    "reason": reason,
-                    "agent_display_name": effectiveAgentName
+                    "reason": reason
                 ]
             )
             guard resp.valid == true else {
@@ -1764,8 +1755,7 @@ final class SupportAgentStore: ObservableObject {
                     "ticket_id": tk.ticket_id,
                     "content": trimmed,
                     "image_url": imgUrl,
-                    "reply_to_id": replyTo?.msg_id ?? "",
-                    "agent_display_name": effectiveAgentName
+                    "reply_to_id": replyTo?.msg_id ?? ""
                 ]
             )
             guard resp.valid == true else {
@@ -1809,8 +1799,7 @@ final class SupportAgentStore: ObservableObject {
                 { $0.typing },
                 body: [
                     "ticket_id": tk.ticket_id,
-                    "is_typing": isTyping,
-                    "agent_display_name": effectiveAgentName
+                    "is_typing": isTyping
                 ]
             )
         }

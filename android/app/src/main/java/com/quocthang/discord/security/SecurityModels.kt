@@ -371,12 +371,14 @@ data class WeeklyLeaderboardResponse(
     val my_display_name: String? = null,
     val my_email_masked: String? = null,
     val has_prize_email: Boolean? = null,
+    val profile_locked: Boolean? = null,
     val error: String? = null,
     val cracked: Boolean? = null
 )
 
 data class QuestSetProfileResponse(
     val valid: Boolean? = null,
+    val profile_locked: Boolean? = null,
     val display_name: String? = null,
     val email_masked: String? = null,
     val message: String? = null,

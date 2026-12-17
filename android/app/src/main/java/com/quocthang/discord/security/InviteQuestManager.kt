@@ -37,6 +37,7 @@ data class InviteQuestUiState(
     val myDisplayName: String = "",
     val myEmailMasked: String = "",
     val hasPrizeEmail: Boolean = false,
+    val profileLocked: Boolean = false,
     val warningMessage: String? = null,
     val errorMessage: String? = null,
     val successMessage: String? = null
@@ -260,7 +261,8 @@ object InviteQuestManager {
                     myWeeklyInvites = res.my_invites ?: 0,
                     myDisplayName = res.my_display_name ?: _state.value.myDisplayName,
                     myEmailMasked = res.my_email_masked ?: "",
-                    hasPrizeEmail = res.has_prize_email == true
+                    hasPrizeEmail = res.has_prize_email == true,
+                    profileLocked = res.profile_locked == true
                 )
             } else {
                 _state.value = _state.value.copy(
@@ -277,23 +279,36 @@ object InviteQuestManager {
     }
 
     suspend fun saveWeeklyProfile(displayName: String, gmailInput: String): Boolean {
-        _state.value = _state.value.copy(isSavingProfile = true, errorMessage = null, successMessage = null)
-        return try {
-            val cleanName = displayName.trim()
-            val cleanEmail = gmailInput.trim().lowercase()
-            if (cleanEmail.isNotEmpty() && !cleanEmail.endsWith("@gmail.com") && !cleanEmail.endsWith("@googlemail.com")) {
-                _state.value = _state.value.copy(
-                    isSavingProfile = false,
-                    errorMessage = "Vui lòng nhập Gmail hợp lệ (@gmail.com) để nhận Giftcode giải thưởng Top!"
+        val cur = _state.value
+        if (cur.profileLocked) {
+            _state.value = cur.copy(
+                errorMessage = "Tên hiển thị và Gmail nhận giải chỉ được đặt duy nhất 1 lần và không thể đổi lại!"
+            )
+            return false
+        }
+        val cleanName = displayName.trim()
+        val cleanEmail = gmailInput.trim().lowercase()
+        if (cleanName.length < 2) {
+            _state.value = cur.copy(errorMessage = "Vui lòng nhập Tên hiển thị (tối thiểu 2 ký tự)!")
+            return false
+        }
+        if (!cur.hasPrizeEmail) {
+            if (!cleanEmail.endsWith("@gmail.com") && !cleanEmail.endsWith("@googlemail.com")) {
+                _state.value = cur.copy(
+                    errorMessage = "Vui lòng nhập đầy đủ địa chỉ Gmail (@gmail.com) để khóa hồ sơ nhận giải Top!"
                 )
                 return false
             }
+        }
+
+        _state.value = _state.value.copy(isSavingProfile = true, errorMessage = null, successMessage = null)
+        return try {
             val report = AppIntegrityAuditor.collectReport()
             val body = LinkedHashMap<String, Any>()
             body["machine_id"] = MachineID.get()
             body["integrity"] = report.payload
-            if (cleanName.isNotEmpty()) body["display_name"] = cleanName
-            if (cleanEmail.isNotEmpty()) body["email"] = cleanEmail
+            body["display_name"] = cleanName
+            if (!cur.hasPrizeEmail) body["email"] = cleanEmail
 
             val res = SecureAPIClient.sendEncryptedRequest(
                 endpoint = "/quest/set-profile",
@@ -302,18 +317,21 @@ object InviteQuestManager {
                 requireLayer4Proof = false
             )
             if (res.valid == true) {
+                val masked = res.email_masked ?: _state.value.myEmailMasked
                 _state.value = _state.value.copy(
                     isSavingProfile = false,
+                    profileLocked = true,
                     myDisplayName = res.display_name ?: cleanName,
-                    myEmailMasked = res.email_masked ?: _state.value.myEmailMasked,
-                    hasPrizeEmail = !(res.email_masked ?: _state.value.myEmailMasked).isEmpty(),
-                    successMessage = res.message ?: "✅ Đã lưu tên & Gmail nhận giải Top Tuần!"
+                    myEmailMasked = masked,
+                    hasPrizeEmail = masked.isNotEmpty(),
+                    successMessage = res.message ?: "✅ Đã khóa cố định Tên & Gmail nhận giải Top Tuần!"
                 )
                 refreshLeaderboard()
                 true
             } else {
                 _state.value = _state.value.copy(
                     isSavingProfile = false,
+                    profileLocked = if (res.profile_locked == true) true else _state.value.profileLocked,
                     errorMessage = res.error ?: "Không lưu được hồ sơ Top Tuần."
                 )
                 false
