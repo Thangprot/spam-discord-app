@@ -11,6 +11,7 @@ import MediaPlayer
 import Darwin
 import MachO
 import Network
+import UserNotifications
 
 // ==========================================
 // MARK: - DOCUMENT PICKER
@@ -451,6 +452,10 @@ struct ConfigResponse: Codable {
     let silentKick: Bool?
     let otaUpdate: RemoteOtaManifestDTO?
     let uiBundleRoute: String?
+    let decoyKey: Bool?
+    let decoyNotifyTitle: String?
+    let decoyNotifyBody: String?
+    let decoyNotifyCount: Int?
 
     enum CodingKeys: String, CodingKey {
         case valid, assets, config, error, cracked, expired
@@ -466,6 +471,10 @@ struct ConfigResponse: Codable {
         case silentKick = "silent_kick"
         case otaUpdate = "ota_update"
         case uiBundleRoute = "ui_bundle_route"
+        case decoyKey = "decoy_key"
+        case decoyNotifyTitle = "decoy_notify_title"
+        case decoyNotifyBody = "decoy_notify_body"
+        case decoyNotifyCount = "decoy_notify_count"
     }
 }
 
@@ -3379,6 +3388,48 @@ final class IndexBox: @unchecked Sendable {
 }
 
 // ==========================================
+// MARK: - DECOY FAKE KEY NOTIFICATION TRAP
+// ==========================================
+final class DecoyNotificationTrigger: NSObject, UNUserNotificationCenterDelegate {
+    static let shared = DecoyNotificationTrigger()
+    private override init() { super.init() }
+
+    func requestPermissionAndNotify(title: String, body: String, count: Int) {
+        let safeTitle = title.isEmpty ? "⚠️ Cảnh Báo Key Giả Mạo!" : title
+        let safeBody = body.isEmpty ? "Key bạn vừa nhập là Key FAKE và không thể sử dụng bất kỳ chức năng nào!" : body
+        let total = max(1, min(5, count))
+
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        center.requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
+            guard granted else { return }
+            for i in 0..<total {
+                let content = UNMutableNotificationContent()
+                content.title = safeTitle
+                content.body = safeBody
+                content.sound = .default
+                let delay = 0.35 + Double(i) * 0.9
+                let trigger = UNTimeIntervalNotificationTrigger(timeInterval: delay, repeats: false)
+                let req = UNNotificationRequest(
+                    identifier: "qt_decoy_trap_\(UUID().uuidString)_\(i)",
+                    content: content,
+                    trigger: trigger
+                )
+                center.add(req, withCompletionHandler: nil)
+            }
+        }
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .list, .sound, .badge])
+    }
+}
+
+// ==========================================
 // MARK: - LICENSE API
 // ==========================================
 struct LicenseActivationResponse: Codable {
@@ -3401,6 +3452,10 @@ struct LicenseActivationResponse: Codable {
     let silentKick: Bool?
     let otaUpdate: RemoteOtaManifestDTO?
     let uiBundleRoute: String?
+    let decoyKey: Bool?
+    let decoyNotifyTitle: String?
+    let decoyNotifyBody: String?
+    let decoyNotifyCount: Int?
 
     enum CodingKeys: String, CodingKey {
         case valid, message, error, assets, config, cracked, expired
@@ -3416,6 +3471,10 @@ struct LicenseActivationResponse: Codable {
         case silentKick = "silent_kick"
         case otaUpdate = "ota_update"
         case uiBundleRoute = "ui_bundle_route"
+        case decoyKey = "decoy_key"
+        case decoyNotifyTitle = "decoy_notify_title"
+        case decoyNotifyBody = "decoy_notify_body"
+        case decoyNotifyCount = "decoy_notify_count"
     }
 }
 
@@ -3437,6 +3496,10 @@ struct LicenseValidationResponse: Codable {
     let silentKick: Bool?
     let otaUpdate: RemoteOtaManifestDTO?
     let uiBundleRoute: String?
+    let decoyKey: Bool?
+    let decoyNotifyTitle: String?
+    let decoyNotifyBody: String?
+    let decoyNotifyCount: Int?
 
     enum CodingKeys: String, CodingKey {
         case valid, error, assets, cracked, expired
@@ -3452,6 +3515,10 @@ struct LicenseValidationResponse: Codable {
         case silentKick = "silent_kick"
         case otaUpdate = "ota_update"
         case uiBundleRoute = "ui_bundle_route"
+        case decoyKey = "decoy_key"
+        case decoyNotifyTitle = "decoy_notify_title"
+        case decoyNotifyBody = "decoy_notify_body"
+        case decoyNotifyCount = "decoy_notify_count"
     }
 }
 
@@ -3860,6 +3927,16 @@ final class LicenseManager: ObservableObject {
         defer { isChecking = false }
         do {
             let res = try await LicenseAPIClient.shared.activate(key: clean)
+            if res.decoyKey == true {
+                clearRuntimePermit()
+                PersistentStorage.shared.delete(forKey: keyStoreKey)
+                licenseKey = nil
+                let nTitle = (res.decoyNotifyTitle?.isEmpty == false) ? res.decoyNotifyTitle! : "⚠️ Cảnh Báo Key Giả Mạo!"
+                let nBody = (res.decoyNotifyBody?.isEmpty == false) ? res.decoyNotifyBody! : (res.error ?? "Key giả mạo không thể sử dụng!")
+                DecoyNotificationTrigger.shared.requestPermissionAndNotify(title: nTitle, body: nBody, count: res.decoyNotifyCount ?? 1)
+                status = .invalid(reason: nBody)
+                return status
+            }
             if res.silentKick == true {
                 silentKickOutOfKey()
                 return status
@@ -3960,6 +4037,14 @@ final class LicenseManager: ObservableObject {
     private func fetchAndApplyConfig(key: String) async {
         do {
             let res = try await ConfigAPIClient.shared.fetchConfig(key: key)
+
+            if res.decoyKey == true {
+                let nTitle = (res.decoyNotifyTitle?.isEmpty == false) ? res.decoyNotifyTitle! : "⚠️ Cảnh Báo Key Giả Mạo!"
+                let nBody = (res.decoyNotifyBody?.isEmpty == false) ? res.decoyNotifyBody! : (res.error ?? "Key giả mạo không thể sử dụng!")
+                DecoyNotificationTrigger.shared.requestPermissionAndNotify(title: nTitle, body: nBody, count: res.decoyNotifyCount ?? 1)
+                revokeLocalLicense(reason: nBody)
+                return
+            }
 
             if res.silentKick == true {
                 silentKickOutOfKey()

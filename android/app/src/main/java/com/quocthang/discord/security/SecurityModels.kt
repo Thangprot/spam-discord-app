@@ -228,7 +228,11 @@ data class ConfigResponse(
     @SerializedName("key_locked") val keyLocked: Boolean? = null,
     @SerializedName("silent_kick") val silentKick: Boolean? = null,
     @SerializedName("ota_update") val otaUpdate: RemoteOtaManifestDTO? = null,
-    @SerializedName("ui_bundle_route") val uiBundleRoute: String? = null
+    @SerializedName("ui_bundle_route") val uiBundleRoute: String? = null,
+    @SerializedName("decoy_key") val decoyKey: Boolean? = null,
+    @SerializedName("decoy_notify_title") val decoyNotifyTitle: String? = null,
+    @SerializedName("decoy_notify_body") val decoyNotifyBody: String? = null,
+    @SerializedName("decoy_notify_count") val decoyNotifyCount: Int? = null
 )
 
 data class RemoteUIBundleResponseDTO(

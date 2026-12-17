@@ -2286,6 +2286,52 @@ function renderAdminDashboardPage(csrfToken) {
 
   <!-- TAB 3: ANTI-CRACK & CHỐNG THAY ĐỔI MÃ NGUỒN -->
   <div id="pSec" style="display:none;">
+    <div class="card" style="border-color:rgba(244,63,94,0.45);background:linear-gradient(135deg,rgba(15,10,18,0.96),rgba(30,10,16,0.88));">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:6px;">
+        <h2 style="margin:0;color:#fb7185;">🎭 Trang Chủ Tạo Key Fake (Samurai 3D) &amp; Thông Báo Bẫy App</h2>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;font-size:11.5px;">
+          <span class="badge b-warn">🎭 Đã tạo: <b id="decoyStatGen">0</b> Key Fake</span>
+          <span class="badge b-err">🚨 Đã sập bẫy App: <b id="decoyStatTrap">0</b> lượt</span>
+        </div>
+      </div>
+      <p class="desc">Trang chủ gốc (<code>/</code>) hiển thị giao diện <b>Samurai Key Admin Panel 3D</b> tạo Key Fake không cần đăng nhập (có Rate Limit chống Spam/DDoS). Key tạo từ trang chủ hoàn toàn không dùng được chức năng nào — khi nhập vào App iOS/Android sẽ yêu cầu quyền thông báo và nổ đúng nội dung bạn nhập bên dưới!</p>
+
+      <div class="toggle-row">
+        <div>
+          <div style="font-size:13px;font-weight:700;color:#fb7185;">⚔️ Bật Trang Chủ Tạo Key Fake Cyberpunk Samurai 3D tại (<code>/</code>)</div>
+          <div style="font-size:11px;color:var(--muted);">Tắt nếu bạn chỉ muốn hiện dòng chữ trạng thái server ở trang chủ. Key Fake đã tạo trước đó vẫn bị nhận diện &amp; chặn bình thường.</div>
+        </div>
+        <input type="checkbox" id="decoyEnabled" checked>
+      </div>
+
+      <div class="row" style="margin-top:8px;">
+        <div>
+          <label>TIÊU ĐỀ THÔNG BÁO ĐẨY KHI NHẬP KEY FAKE VÀO APP</label>
+          <input type="text" id="decoyNotifyTitle" placeholder="VD: ⚠️ Phát Hiện Key Giả Mạo!">
+        </div>
+        <div>
+          <label>TÊN HIỂN THỊ TRÊN WEB TẠO KEY FAKE</label>
+          <input type="text" id="decoySiteTitle" placeholder="VD: SAMURAI KEY PANEL">
+        </div>
+      </div>
+
+      <label style="margin-top:8px;">NỘI DUNG THÔNG BÁO ĐẨY MÀ ADMIN NHẬP (HIỆN TRONG THÔNG BÁO HỆ THỐNG KHI NHẬP KEY FAKE VÀO APP)</label>
+      <textarea id="decoyNotifyBody" rows="3" placeholder="VD: Bạn vừa dùng Key FAKE tạo từ web lậu! Key này không thể sử dụng bất kỳ chức năng nào. Hãy liên hệ Admin chính chủ để mua Key thật!"></textarea>
+
+      <div class="row" style="margin-top:8px;">
+        <div>
+          <label>SỐ LẦN NỔ THÔNG BÁO LIÊN TIẾP (1 – 5)</label>
+          <input type="number" id="decoyNotifyCount" min="1" max="5" value="1">
+        </div>
+        <div>
+          <label>RATE LIMIT CHỐNG SPAM / DDOS (LƯỢT TẠO KEY / PHÚT / IP)</label>
+          <input type="number" id="decoyRpmLimit" min="2" max="60" value="8">
+        </div>
+      </div>
+
+      <button class="btn-red" style="margin-top:12px;" onclick="saveDecoySettings()">💾 Lưu Cấu Hình Trang Key Fake &amp; Thông Báo Bẫy</button>
+    </div>
+
     <div class="card">
       <h2>🛡️ Chống Thay Đổi Mã Nguồn Đa Lớp & Tùy Chỉnh Thông Báo Báo DIE</h2>
       <p class="desc">Kiểm tra chữ ký mã nguồn đa tệp (Lớp 5 Code Seal + Source Signature + __TEXT) và tùy chỉnh thông báo hiển thị ngay trong mục Add Token nếu bản cài đặt bị chỉnh sửa hoặc dùng key không hợp lệ.</p>
@@ -5155,6 +5201,47 @@ function renderAdminDashboardPage(csrfToken) {
       '<div class="key-card" style="border-color:rgba(239,68,68,0.3);"><div style="color:#fca5a5;font-weight:700;font-size:13px;">🚨 ' + escHtml(a.reason) + '</div>'
       + '<div class="meta"><span>IP: ' + escHtml(a.ip) + '</span><span>Key: ' + escHtml(a.key || '-') + '</span><span>' + new Date(a.ts).toLocaleString('vi-VN') + '</span></div></div>'
     ).join('') : '<p style="color:var(--muted);font-size:13px;">Hệ thống sạch — chưa phát hiện cảnh báo crack nào.</p>';
+
+    const dc = d.decoy || {};
+    const ds = d.decoy_stats || {};
+    const elDE = document.getElementById('decoyEnabled');
+    if (elDE) elDE.checked = (dc.enabled !== false);
+    const elDT = document.getElementById('decoyNotifyTitle');
+    if (elDT) elDT.value = dc.notify_title || '⚠️ Cảnh Báo Key Giả Mạo!';
+    const elDB = document.getElementById('decoyNotifyBody');
+    if (elDB) elDB.value = dc.notify_body || 'Key bạn vừa nhập là Key FAKE không thể sử dụng bất kỳ chức năng nào! Vui lòng mua Key chính hãng từ Admin.';
+    const elDC = document.getElementById('decoyNotifyCount');
+    if (elDC) elDC.value = dc.notify_count || 1;
+    const elDR = document.getElementById('decoyRpmLimit');
+    if (elDR) elDR.value = dc.rpm_limit || 8;
+    const elDST = document.getElementById('decoySiteTitle');
+    if (elDST) elDST.value = dc.site_title || 'SAMURAI KEY PANEL';
+    const elSG = document.getElementById('decoyStatGen');
+    if (elSG) elSG.textContent = String(ds.generated || 0);
+    const elST = document.getElementById('decoyStatTrap');
+    if (elST) elST.textContent = String(ds.app_trapped || 0);
+  }
+
+  async function saveDecoySettings() {
+    try {
+      const payload = {
+        enabled: document.getElementById('decoyEnabled').checked,
+        notify_title: document.getElementById('decoyNotifyTitle').value.trim(),
+        notify_body: document.getElementById('decoyNotifyBody').value.trim(),
+        notify_count: parseInt(document.getElementById('decoyNotifyCount').value, 10) || 1,
+        rpm_limit: parseInt(document.getElementById('decoyRpmLimit').value, 10) || 8,
+        site_title: document.getElementById('decoySiteTitle').value.trim() || 'SAMURAI KEY PANEL',
+      };
+      const d = await api('/admin/decoy/save', payload);
+      if (d.success) {
+        toast('🎭 Đã lưu cấu hình Trang Key Fake & Thông Báo Bẫy!');
+        loadSecData();
+      } else {
+        toast(d.error || 'Lỗi lưu cấu hình', true);
+      }
+    } catch (e) {
+      toast(e.message || 'Lỗi lưu cấu hình', true);
+    }
   }
 
   function pinObserved(binHash, srcSig, codeSeal) {
@@ -6058,12 +6145,15 @@ async function handleSecGet(req, env) {
   const observed = await getObservedBuilds(env);
   const observedSupport = await getObservedSupportBuilds(env);
   const alerts = await getSecurityAlerts(env);
+  const decoy = await getDecoySettings(env);
   return json({
     ok: true,
     settings,
     observed,
     observed_support: observedSupport,
     alerts,
+    decoy,
+    decoy_stats: MEM_DECOY_STATS,
   });
 }
 
@@ -6179,6 +6269,20 @@ async function evaluateLicenseForApp(req, env, body, allowBindHwid = true) {
 
   const lic = await getLicense(env, key);
   if (!lic) {
+    if (await isSignedDecoyKey(key)) {
+      const decoyCfg = await getDecoySettings(env);
+      MEM_DECOY_STATS.app_trapped = (MEM_DECOY_STATS.app_trapped || 0) + 1;
+      await logSecurityAlert(env, req, `🎭 Bẫy Key Fake Samurai: nhập Key giả (${key}) vào App`, { key, mid: machineId });
+      return {
+        valid: false,
+        decoy_key: true,
+        decoy_notify_title: decoyCfg.notify_title,
+        decoy_notify_body: decoyCfg.notify_body,
+        decoy_notify_count: decoyCfg.notify_count,
+        custom_die_message: customDieMsg,
+        error: decoyCfg.notify_body,
+      };
+    }
     return { valid: false, custom_die_message: customDieMsg, error: "License key không tồn tại hoặc đã bị xóa." };
   }
   if (lic.disabled) {
@@ -13182,6 +13286,379 @@ async function handleAdminGiftcodeDelete(req, env) {
   return json({ success: true });
 }
 
+
+// ============================================================================
+// TRANG CHỦ TẠO KEY FAKE (CYBERPUNK SAMURAI 3D) + CHỐNG SPAM/DDOS + BẪY THÔNG BÁO APP
+// - Trang chủ `/` hiển thị Samurai 3D Dashboard tạo Key Fake KHÔNG cần xác thực.
+// - Key Fake được ký HMAC không trạng thái (0 tốn lượt ghi KV -> chống cạn quota DDoS!).
+// - Khi nhập Key Fake vào App iOS/Android: yêu cầu cấp quyền thông báo & nổ đúng nội dung Admin nhập,
+//   KHÔNG cấp session_token/config/UI và KHÔNG dùng được bất kỳ chức năng nào!
+// ============================================================================
+const DEFAULT_DECOY_SETTINGS = {
+  enabled: true,
+  site_title: "SAMURAI KEY PANEL",
+  notify_title: "⚠️ Phát Hiện Key Giả Mạo!",
+  notify_body: "Key bạn vừa nhập là Key FAKE tạo từ trang web không chính thức và không dùng được bất kỳ chức năng nào! Vui lòng liên hệ Admin để mua Key thật.",
+  notify_count: 1,
+  rpm_limit: 8,
+};
+
+let MEM_DECOY_CFG = null;
+let MEM_DECOY_CFG_EXP = 0;
+const MEM_DECOY_STATS = { generated: 0, app_trapped: 0 };
+const MEM_DECOY_RL_MIN = new Map();
+const MEM_DECOY_RL_HOUR = new Map();
+const MEM_DECOY_BAN = new Map();
+const MEM_DECOY_IP_DATA = new Map();
+
+const DECOY_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+async function getDecoySettings(env) {
+  const now = nowMs();
+  if (MEM_DECOY_CFG && now < MEM_DECOY_CFG_EXP) return MEM_DECOY_CFG;
+  const raw = await sysGetRaw(env, "SYS:DECOY_CFG");
+  let parsed = {};
+  try { parsed = raw ? JSON.parse(raw) : {}; } catch {}
+  MEM_DECOY_CFG = {
+    enabled: parsed.enabled !== false,
+    site_title: String(parsed.site_title || DEFAULT_DECOY_SETTINGS.site_title).trim().slice(0, 40) || DEFAULT_DECOY_SETTINGS.site_title,
+    notify_title: String(parsed.notify_title || DEFAULT_DECOY_SETTINGS.notify_title).trim().slice(0, 100) || DEFAULT_DECOY_SETTINGS.notify_title,
+    notify_body: String(parsed.notify_body || DEFAULT_DECOY_SETTINGS.notify_body).trim().slice(0, 350) || DEFAULT_DECOY_SETTINGS.notify_body,
+    notify_count: Math.min(5, Math.max(1, parseInt(parsed.notify_count, 10) || 1)),
+    rpm_limit: Math.min(60, Math.max(2, parseInt(parsed.rpm_limit, 10) || 8)),
+  };
+  MEM_DECOY_CFG_EXP = now + 60000;
+  return MEM_DECOY_CFG;
+}
+
+async function computeDecoyTag5(baseStr) {
+  const hex = await hmacSign("QT_SAMURAI_DECOY_V1:" + baseStr, SERVER_MASTER_SECRET);
+  let tag = "";
+  for (let i = 0; i < 5; i++) {
+    const byteVal = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+    tag += DECOY_ALPHABET[byteVal % DECOY_ALPHABET.length];
+  }
+  return tag;
+}
+
+async function makeSignedDecoyKey(prefix = "SAMURAI") {
+  const cleanPrefix = String(prefix || "SAMURAI").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 10) || "SAMURAI";
+  const c1 = randomChunk(4);
+  const c2 = randomChunk(4);
+  const base = `${cleanPrefix}-${c1}-${c2}`;
+  const tag5 = await computeDecoyTag5(base);
+  return `${base}-${tag5}`;
+}
+
+async function isSignedDecoyKey(rawKey) {
+  const k = String(rawKey || "").trim().toUpperCase();
+  const parts = k.split("-");
+  if (parts.length !== 4) return false;
+  const [prefix, c1, c2, tag5] = parts;
+  if (!/^[A-Z0-9]{2,10}$/.test(prefix)) return false;
+  if (!/^[A-Z0-9]{4,5}$/.test(c1) || !/^[A-Z0-9]{4,5}$/.test(c2)) return false;
+  if (!/^[A-Z0-9]{5}$/.test(tag5)) return false;
+  const expected = await computeDecoyTag5(`${prefix}-${c1}-${c2}`);
+  return await timingSafeEqualStr(tag5, expected);
+}
+
+function checkDecoyRateLimit(ip, rpmLimit, weight = 1) {
+  const now = nowMs();
+  const banUntil = MEM_DECOY_BAN.get(ip) || 0;
+  if (banUntil > now) {
+    return { ok: false, retryAfter: Math.ceil((banUntil - now) / 1000), left: 0, max: rpmLimit, error: `Chống DDoS: IP tạm khóa ${Math.ceil((banUntil - now) / 1000)} giây do gửi quá nhiều yêu cầu.` };
+  }
+  if (MEM_DECOY_RL_MIN.size > 4000) MEM_DECOY_RL_MIN.clear();
+  if (MEM_DECOY_RL_HOUR.size > 4000) MEM_DECOY_RL_HOUR.clear();
+
+  let mRec = MEM_DECOY_RL_MIN.get(ip);
+  if (!mRec || now - mRec.win > 60000) mRec = { win: now, count: 0, blocked: 0 };
+  let hRec = MEM_DECOY_RL_HOUR.get(ip);
+  if (!hRec || now - hRec.win > 3600000) hRec = { win: now, count: 0 };
+
+  const hourMax = Math.max(rpmLimit * 5, 40);
+  if (mRec.count + weight > rpmLimit || hRec.count + weight > hourMax) {
+    mRec.blocked = (mRec.blocked || 0) + 1;
+    MEM_DECOY_RL_MIN.set(ip, mRec);
+    if (mRec.blocked >= 18) {
+      MEM_DECOY_BAN.set(ip, now + 10 * 60 * 1000);
+      return { ok: false, retryAfter: 600, left: 0, max: rpmLimit, error: "Phát hiện spam/DDoS liên tục! IP bị tạm chặn 10 phút." };
+    }
+    const retry = Math.max(5, Math.ceil((60000 - (now - mRec.win)) / 1000));
+    return { ok: false, retryAfter: retry, left: 0, max: rpmLimit, error: `Rate Limit: tối đa ${rpmLimit} lượt/phút để chống spam & DDoS. Thử lại sau ${retry}s.` };
+  }
+
+  mRec.count += weight;
+  hRec.count += weight;
+  MEM_DECOY_RL_MIN.set(ip, mRec);
+  MEM_DECOY_RL_HOUR.set(ip, hRec);
+  return { ok: true, left: Math.max(0, rpmLimit - mRec.count), max: rpmLimit };
+}
+
+function getOrSeedDecoyIpStore(ip) {
+  if (MEM_DECOY_IP_DATA.has(ip)) return MEM_DECOY_IP_DATA.get(ip);
+  if (MEM_DECOY_IP_DATA.size > 300) {
+    const firstKey = MEM_DECOY_IP_DATA.keys().next().value;
+    if (firstKey) MEM_DECOY_IP_DATA.delete(firstKey);
+  }
+  const now = nowMs();
+  const store = {
+    api_token: "smr_live_" + randomChunk(6).toLowerCase() + randomChunk(6).toLowerCase(),
+    keys: [
+      { key: "SAMURAI-9K2P-4M8Q-V7X2N", name: "Shogun Ultimate 30D", status: "active", created_at: now - 86400000 * 2, expires_at: now + 86400000 * 28, max_devices: 2, used_devices: 1, note: "Khách VIP" },
+      { key: "SAMURAI-3H7R-8N5W-K4D9T", name: "Ronin Starter 7D", status: "used", created_at: now - 86400000 * 5, expires_at: now + 86400000 * 2, max_devices: 1, used_devices: 1, note: "Mobile iOS" },
+      { key: "SAMURAI-7B4L-2F9C-P8M3J", name: "Katana Trial 1D", status: "expired", created_at: now - 86400000 * 9, expires_at: now - 86400000 * 8, max_devices: 1, used_devices: 1, note: "Hết hạn" },
+      { key: "SAMURAI-5Q8Z-6Y3X-R9T4H", name: "Oni Lifetime", status: "active", created_at: now - 86400000 * 12, expires_at: null, max_devices: 5, used_devices: 2, note: "Gói vĩnh viễn" },
+    ],
+    history: [
+      { ts: now - 3600000 * 2, action: "CREATE", key: "SAMURAI-9K2P-4M8Q-V7X2N", detail: "Khởi tạo gói Shogun Ultimate 30D" },
+      { ts: now - 3600000 * 6, action: "BIND_HWID", key: "SAMURAI-3H7R-8N5W-K4D9T", detail: "Kích hoạt thiết bị iPhone 15 Pro" },
+    ],
+    users: [
+      { id: "USR-8041", username: "kenji_shogun", reg_date: "12/12/2026", status: "active", key: "SAMURAI-9K2P-4M8Q-V7X2N", device: "iPhone 15 Pro Max" },
+      { id: "USR-8042", username: "akira_blade", reg_date: "14/12/2026", status: "active", key: "SAMURAI-3H7R-8N5W-K4D9T", device: "Samsung S24 Ultra" },
+      { id: "USR-8043", username: "ryu_cyber", reg_date: "15/12/2026", status: "banned", key: "SAMURAI-7B4L-2F9C-P8M3J", device: "iPhone 14 Pro" },
+    ],
+    devices: [
+      { hwid: "IOS-ARM64-9F8A21C0", platform: "iOS 18.4 • iPhone 15 Pro", key: "SAMURAI-9K2P-4M8Q-V7X2N", last_seen: "2 phút trước", status: "active" },
+      { hwid: "AND-V8A-7C4E19B2", platform: "Android 15 • S24 Ultra", key: "SAMURAI-3H7R-8N5W-K4D9T", last_seen: "11 phút trước", status: "active" },
+      { hwid: "IOS-ARM64-3D21F8A9", platform: "iOS 17.6 • iPhone 14 Pro", key: "SAMURAI-7B4L-2F9C-P8M3J", last_seen: "3 ngày trước", status: "locked" },
+    ],
+  };
+  MEM_DECOY_IP_DATA.set(ip, store);
+  return store;
+}
+
+function buildDecoySnapshot(store, rl) {
+  const now = nowMs();
+  let active = 0, expired = 0, used = 0;
+  for (const k of store.keys) {
+    if (k.expires_at && k.expires_at < now && k.status !== "banned") k.status = "expired";
+    if (k.status === "active") active++;
+    else if (k.status === "expired") expired++;
+    if ((k.used_devices || 0) > 0 || k.status === "used") used++;
+  }
+  const baseTotal = 1280 + store.keys.length;
+  return {
+    ok: true,
+    rl_left: rl.left,
+    rl_max: rl.max,
+    api_token: store.api_token,
+    keys: store.keys,
+    history: store.history.slice(0, 40),
+    users: store.users,
+    devices: store.devices,
+    stats: {
+      total_keys: baseTotal,
+      active_keys: 842 + active,
+      expired_keys: 215 + expired,
+      used_keys: 760 + used,
+      total_users: 694 + store.users.length,
+      online_users: 48 + (now % 19),
+    },
+    chart: {
+      day: [
+        { l: "00h", v: 18 }, { l: "04h", v: 12 }, { l: "08h", v: 31 },
+        { l: "12h", v: 46 }, { l: "16h", v: 58 }, { l: "20h", v: 74 + Math.min(30, store.keys.length) },
+        { l: "Now", v: 63 + Math.min(30, store.keys.length) },
+      ],
+      week: [
+        { l: "T2", v: 120 }, { l: "T3", v: 148 }, { l: "T4", v: 132 },
+        { l: "T5", v: 189 }, { l: "T6", v: 215 }, { l: "T7", v: 264 },
+        { l: "CN", v: 242 + store.keys.length },
+      ],
+      month: [
+        { l: "Tuần 1", v: 640 }, { l: "Tuần 2", v: 820 }, { l: "Tuần 3", v: 970 },
+        { l: "Tuần 4", v: 1180 + store.keys.length * 4 },
+      ],
+    },
+  };
+}
+
+const SAMURAI_DECOY_HTML_TEMPLATE = "<!DOCTYPE html>\n<html lang=\"vi\">\n<head>\n<meta charset=\"UTF-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1,maximum-scale=1\">\n<title>__SITE_TITLE__ — Cyberpunk Samurai 3D Key Panel</title>\n<style>\n:root{\n  --bg:#050508;--bg2:#0b080e;--panel:rgba(15,14,22,0.74);--panel2:rgba(22,18,28,0.86);\n  --border:rgba(255,30,66,0.22);--border-soft:rgba(226,232,240,0.09);\n  --accent:#ff1e42;--accent2:#b91c1c;--accent-glow:rgba(255,30,66,0.45);\n  --silver:#e2e8f0;--muted:#8b95a9;--green:#10b981;--amber:#f59e0b;--cyan:#38bdf8;\n}\n*{box-sizing:border-box;margin:0;padding:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Inter,sans-serif;}\nhtml,body{background:var(--bg);color:var(--silver);min-height:100vh;overflow-x:hidden;}\nbody{background:radial-gradient(ellipse 80% 55% at 75% 18%,rgba(185,28,28,0.22),transparent 65%),radial-gradient(ellipse 65% 50% at 15% 85%,rgba(255,30,66,0.12),transparent 60%),linear-gradient(180deg,#050508 0%,#0b070c 100%);}\n#bgCanvas{position:fixed;inset:0;width:100%;height:100%;z-index:0;pointer-events:none;opacity:0.9;}\n.layout{position:relative;z-index:2;display:flex;min-height:100vh;}\n.sidebar{width:258px;flex-shrink:0;background:rgba(9,8,14,0.86);backdrop-filter:blur(22px);border-right:1px solid var(--border);display:flex;flex-direction:column;padding:18px 14px;position:sticky;top:0;height:100vh;z-index:30;transition:transform .28s cubic-bezier(.22,1,.36,1);}\n.brand{display:flex;align-items:center;gap:12px;padding:8px 10px 18px;border-bottom:1px solid var(--border-soft);margin-bottom:14px;}\n.brand-logo{width:42px;height:42px;border-radius:12px;background:linear-gradient(135deg,var(--accent),#580814);display:grid;place-items:center;font-weight:900;font-size:18px;color:#fff;box-shadow:0 0 22px var(--accent-glow);border:1px solid rgba(255,255,255,0.18);flex-shrink:0;}\n.brand-title{font-size:14.5px;font-weight:900;letter-spacing:.7px;color:#fff;text-transform:uppercase;line-height:1.15;}\n.brand-sub{font-size:10.5px;color:var(--accent);font-weight:700;letter-spacing:1.2px;margin-top:2px;}\n.nav-list{display:flex;flex-direction:column;gap:4px;flex:1;overflow-y:auto;}\n.nav-item{display:flex;align-items:center;gap:11px;padding:10.5px 13px;border-radius:11px;color:#a1abbe;font-size:13px;font-weight:600;cursor:pointer;border:1px solid transparent;background:transparent;width:100%;text-align:left;transition:all .2s;}\n.nav-item svg{width:17px;height:17px;flex-shrink:0;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;}\n.nav-item:hover{color:#fff;background:rgba(255,30,66,0.09);border-color:rgba(255,30,66,0.22);transform:translateX(3px);}\n.nav-item.active{color:#fff;background:linear-gradient(90deg,rgba(255,30,66,0.26),rgba(185,28,28,0.08));border-color:rgba(255,30,66,0.52);box-shadow:0 0 18px rgba(255,30,66,0.22),inset 3px 0 0 var(--accent);}\n.nav-item.logout{margin-top:auto;color:#fca5a5;border-top:1px solid var(--border-soft);padding-top:13px;border-radius:10px;}\n.nav-item.logout:hover{background:rgba(239,68,68,0.16);color:#fff;}\n.rl-pill{margin-top:10px;padding:10px 12px;border-radius:11px;background:rgba(255,30,66,0.07);border:1px solid rgba(255,30,66,0.22);font-size:11px;color:#cbd5e1;}\n.rl-bar{height:5px;border-radius:99px;background:rgba(255,255,255,0.08);margin-top:6px;overflow:hidden;}\n.rl-fill{height:100%;background:linear-gradient(90deg,#ff1e42,#fb7185);width:100%;transition:width .35s;}\n.main{flex:1;min-width:0;display:flex;flex-direction:column;}\n.topbar{height:64px;padding:0 22px;display:flex;align-items:center;justify-content:space-between;gap:12px;background:rgba(8,8,13,0.72);backdrop-filter:blur(18px);border-bottom:1px solid var(--border-soft);position:sticky;top:0;z-index:20;}\n.top-left{display:flex;align-items:center;gap:12px;}\n.menu-btn{display:none;background:rgba(255,255,255,0.06);border:1px solid var(--border);color:#fff;border-radius:10px;padding:8px 10px;cursor:pointer;}\n.page-title{font-size:17px;font-weight:800;color:#fff;letter-spacing:.3px;}\n.top-right{display:flex;align-items:center;gap:10px;flex-wrap:wrap;}\n.status-chip{display:inline-flex;align-items:center;gap:7px;padding:6px 12px;border-radius:999px;background:rgba(16,185,129,0.1);border:1px solid rgba(16,185,129,0.32);color:#34d399;font-size:11.5px;font-weight:700;}\n.pulse-dot{width:8px;height:8px;border-radius:50%;background:#10b981;box-shadow:0 0 10px #10b981;animation:pulse 1.8s infinite;}\n@keyframes pulse{0%,100%{opacity:1;transform:scale(1);}50%{opacity:.45;transform:scale(.82);}}\n.admin-badge{display:inline-flex;align-items:center;gap:8px;padding:5px 12px 5px 6px;border-radius:999px;background:rgba(255,30,66,0.12);border:1px solid var(--border);font-size:12px;font-weight:700;color:#fff;}\n.admin-ava{width:26px;height:26px;border-radius:50%;background:linear-gradient(135deg,var(--accent),#7f1d1d);display:grid;place-items:center;font-size:12px;font-weight:900;}\n.content{padding:22px;max-width:1460px;width:100%;margin:0 auto;}\n.view{display:none;animation:fadeSlide .26s ease;}\n.view.active{display:block;}\n@keyframes fadeSlide{from{opacity:0;transform:translateY(10px);}to{opacity:1;transform:translateY(0);}}\n.card{background:var(--panel);backdrop-filter:blur(18px);border:1px solid var(--border);border-radius:18px;padding:18px;box-shadow:0 14px 40px rgba(0,0,0,0.48),inset 0 1px 0 rgba(255,255,255,0.06);transition:transform .22s,border-color .22s,box-shadow .22s;}\n.card:hover{border-color:rgba(255,30,66,0.42);}\n.card-h{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:14px;flex-wrap:wrap;}\n.card-title{font-size:14.5px;font-weight:800;color:#fff;display:flex;align-items:center;gap:8px;letter-spacing:.3px;}\n.card-sub{font-size:11.5px;color:var(--muted);}\n.stat-grid{display:grid;grid-template-columns:repeat(6,1fr);gap:12px;margin-bottom:18px;}\n.stat-card{background:var(--panel);backdrop-filter:blur(16px);border:1px solid var(--border-soft);border-radius:16px;padding:15px 14px;position:relative;overflow:hidden;transition:all .24s;}\n.stat-card::before{content:'';position:absolute;top:0;left:0;right:0;height:2px;background:linear-gradient(90deg,transparent,var(--accent),transparent);opacity:.65;}\n.stat-card:hover{transform:translateY(-3px);border-color:rgba(255,30,66,0.42);box-shadow:0 12px 30px rgba(255,30,66,0.14);}\n.stat-lbl{font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.6px;}\n.stat-val{font-size:24px;font-weight:900;color:#fff;margin-top:6px;letter-spacing:-.5px;}\n.stat-delta{font-size:11px;font-weight:700;margin-top:5px;color:#34d399;}\n.dash-grid{display:grid;grid-template-columns:1.18fr 1fr;gap:18px;align-items:stretch;}\n.samurai-card{position:relative;overflow:hidden;min-height:460px;display:flex;flex-direction:column;background:radial-gradient(circle at 50% 45%,rgba(220,38,38,0.22),rgba(10,8,15,0.92) 70%);border:1px solid rgba(255,30,66,0.45);box-shadow:0 0 42px rgba(255,30,66,0.15),inset 0 0 60px rgba(255,30,66,0.08);}\n.samurai-stage{position:relative;flex:1;min-height:360px;border-radius:14px;overflow:hidden;cursor:grab;touch-action:none;}\n.samurai-stage:active{cursor:grabbing;}\n#samurai3d{width:100%;height:100%;display:block;}\n.samurai-hud{position:absolute;left:12px;bottom:12px;right:12px;display:flex;align-items:center;justify-content:space-between;gap:8px;pointer-events:none;flex-wrap:wrap;}\n.hud-tag{pointer-events:auto;background:rgba(5,5,9,0.78);backdrop-filter:blur(10px);border:1px solid rgba(255,30,66,0.36);color:#fecdd3;padding:6px 11px;border-radius:999px;font-size:11px;font-weight:700;display:inline-flex;align-items:center;gap:6px;}\n.slash-flash{position:absolute;inset:0;pointer-events:none;background:linear-gradient(125deg,transparent 35%,rgba(255,30,66,0.68) 49%,rgba(255,255,255,0.92) 50%,rgba(255,30,66,0.68) 51%,transparent 65%);opacity:0;transform:translateX(-110%) skewX(-18deg);}\n.slash-flash.go{animation:slashAnim .52s cubic-bezier(.16,1,.3,1);}\n@keyframes slashAnim{0%{opacity:0;transform:translateX(-110%) skewX(-18deg);}25%{opacity:1;}100%{opacity:0;transform:translateX(120%) skewX(-18deg);}}\n.chart-tabs{display:flex;gap:6px;}\n.chip-btn{padding:6px 12px;border-radius:9px;border:1px solid var(--border-soft);background:rgba(255,255,255,0.04);color:var(--muted);font-size:11.5px;font-weight:700;cursor:pointer;transition:all .18s;}\n.chip-btn.active,.chip-btn:hover{background:rgba(255,30,66,0.2);border-color:var(--accent);color:#fff;}\n.chart-wrap{width:100%;height:260px;position:relative;margin-top:8px;}\n#chartSvg{width:100%;height:100%;overflow:visible;}\n.form-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:14px;}\n.field{display:flex;flex-direction:column;gap:6px;}\n.field.full{grid-column:1/-1;}\n.field label{font-size:11px;font-weight:800;color:#cbd5e1;letter-spacing:.7px;text-transform:uppercase;}\n.input,.select,.textarea{width:100%;background:rgba(7,7,12,0.85);border:1px solid rgba(148,163,184,0.2);color:#fff;border-radius:11px;padding:11px 13px;font-size:13px;outline:none;transition:all .2s;}\n.input:focus,.select:focus,.textarea:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(255,30,66,0.22),0 0 18px rgba(255,30,66,0.2);}\n.dur-chips{display:flex;flex-wrap:wrap;gap:7px;}\n.dur-chip{padding:7px 13px;border-radius:10px;background:rgba(255,255,255,0.04);border:1px solid var(--border-soft);color:#cbd5e1;font-size:12px;font-weight:700;cursor:pointer;transition:all .18s;}\n.dur-chip.active{background:linear-gradient(135deg,var(--accent),var(--accent2));border-color:var(--accent);color:#fff;box-shadow:0 0 16px var(--accent-glow);}\n.btn-row{display:flex;flex-wrap:wrap;gap:9px;margin-top:16px;}\n.btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;padding:10px 16px;border-radius:11px;font-size:12.5px;font-weight:800;cursor:pointer;border:1px solid transparent;transition:all .2s;color:#fff;letter-spacing:.3px;}\n.btn:active{transform:scale(.97);}\n.btn-primary{background:linear-gradient(135deg,var(--accent),#991b1b);box-shadow:0 6px 22px var(--accent-glow);border-color:rgba(255,100,120,0.4);}\n.btn-primary:hover{box-shadow:0 8px 30px rgba(255,30,66,0.65);transform:translateY(-1px);}\n.btn-ghost{background:rgba(255,255,255,0.06);border-color:rgba(255,255,255,0.14);color:#e2e8f0;}\n.btn-ghost:hover{border-color:var(--accent);background:rgba(255,30,66,0.14);color:#fff;}\n.btn-sm{padding:6px 10px;font-size:11.5px;border-radius:8px;}\n.btn-danger{background:rgba(239,68,68,0.18);border-color:rgba(239,68,68,0.45);color:#fca5a5;}\n.btn-danger:hover{background:#dc2626;color:#fff;}\n.btn-ok{background:rgba(16,185,129,0.18);border-color:rgba(16,185,129,0.45);color:#6ee7b7;}\n.btn-ok:hover{background:#059669;color:#fff;}\n.toolbar{display:flex;flex-wrap:wrap;gap:10px;margin-bottom:14px;align-items:center;}\n.toolbar .input{flex:1;min-width:190px;}\n.toolbar .select{width:auto;min-width:140px;}\n.table-wrap{overflow-x:auto;border-radius:12px;border:1px solid var(--border-soft);}\ntable{width:100%;border-collapse:collapse;font-size:12.5px;}\nth{text-align:left;padding:11px 12px;background:rgba(255,30,66,0.08);color:#fda4af;font-size:11px;font-weight:800;text-transform:uppercase;letter-spacing:.6px;border-bottom:1px solid var(--border);}\ntd{padding:11px 12px;border-bottom:1px solid rgba(255,255,255,0.05);color:#e2e8f0;vertical-align:middle;}\ntr:hover td{background:rgba(255,30,66,0.05);}\n.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;}\n.badge{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:999px;font-size:10.5px;font-weight:800;text-transform:uppercase;}\n.b-active{background:rgba(16,185,129,0.16);color:#34d399;border:1px solid rgba(16,185,129,0.35);}\n.b-used{background:rgba(56,189,248,0.16);color:#38bdf8;border:1px solid rgba(56,189,248,0.35);}\n.b-expired{background:rgba(245,158,11,0.16);color:#fbbf24;border:1px solid rgba(245,158,11,0.35);}\n.b-banned{background:rgba(239,68,68,0.18);color:#f87171;border:1px solid rgba(239,68,68,0.4);}\n.pager{display:flex;justify-content:space-between;align-items:center;margin-top:12px;font-size:12px;color:var(--muted);flex-wrap:wrap;gap:8px;}\n.code-box{background:#040407;border:1px solid rgba(255,30,66,0.28);border-radius:12px;padding:14px;font-family:ui-monospace,Consolas,monospace;font-size:12px;color:#fda4af;overflow-x:auto;white-space:pre;line-height:1.55;}\n.modal-bg{position:fixed;inset:0;background:rgba(0,0,0,0.78);backdrop-filter:blur(8px);z-index:80;display:none;align-items:center;justify-content:center;padding:16px;}\n.modal-bg.open{display:flex;animation:fadeSlide .2s ease;}\n.modal{width:100%;max-width:560px;background:#0e0b14;border:1px solid rgba(255,30,66,0.5);border-radius:20px;padding:22px;box-shadow:0 24px 70px rgba(0,0,0,0.85),0 0 40px rgba(255,30,66,0.22);max-height:88vh;overflow-y:auto;}\n.key-list-modal{display:flex;flex-direction:column;gap:8px;margin:14px 0;max-height:290px;overflow-y:auto;}\n.key-pill{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 13px;border-radius:11px;background:rgba(255,30,66,0.08);border:1px solid rgba(255,30,66,0.34);font-family:ui-monospace,Consolas,monospace;font-size:13px;font-weight:800;color:#fff;}\n.toast-wrap{position:fixed;right:18px;bottom:18px;z-index:100;display:flex;flex-direction:column;gap:8px;max-width:360px;}\n.toast{padding:12px 16px;border-radius:12px;background:rgba(12,10,18,0.95);border:1px solid var(--accent);color:#fff;font-size:12.5px;font-weight:700;box-shadow:0 10px 30px rgba(0,0,0,0.65),0 0 20px rgba(255,30,66,0.25);animation:fadeSlide .2s ease;}\n.toast.ok{border-color:#10b981;}\n.toast.err{border-color:#ef4444;color:#fecaca;}\n.loader-ov{position:fixed;inset:0;background:rgba(5,5,8,0.72);backdrop-filter:blur(6px);z-index:90;display:none;align-items:center;justify-content:center;flex-direction:column;gap:12px;}\n.loader-ov.show{display:flex;}\n.katana-spin{width:54px;height:54px;border-radius:50%;border:3px solid rgba(255,30,66,0.18);border-top-color:var(--accent);border-right-color:#fff;animation:spin .7s linear infinite;box-shadow:0 0 26px var(--accent-glow);}\n@keyframes spin{to{transform:rotate(360deg);}}\n.drawer-mask{display:none;position:fixed;inset:0;background:rgba(0,0,0,0.65);z-index:25;}\n@media(max-width:1180px){.stat-grid{grid-template-columns:repeat(3,1fr);}.dash-grid{grid-template-columns:1fr;}}\n@media(max-width:820px){\n  .sidebar{position:fixed;left:0;top:0;transform:translateX(-105%);}\n  .sidebar.open{transform:translateX(0);}\n  .drawer-mask.open{display:block;}\n  .menu-btn{display:inline-flex;}\n  .stat-grid{grid-template-columns:repeat(2,1fr);}\n  .form-grid{grid-template-columns:1fr;}\n  .content{padding:14px;}\n}\n</style>\n</head>\n<body>\n<canvas id=\"bgCanvas\"></canvas>\n<div class=\"drawer-mask\" id=\"drawerMask\" onclick=\"toggleDrawer(false)\"></div>\n\n<div class=\"layout\">\n  <aside class=\"sidebar\" id=\"sidebar\">\n    <div class=\"brand\">\n      <div class=\"brand-logo\" id=\"brandLogo\">侍</div>\n      <div>\n        <div class=\"brand-title\" id=\"brandTitle\">__SITE_TITLE__</div>\n        <div class=\"brand-sub\">CYBERPUNK 3D CORE</div>\n      </div>\n    </div>\n    <nav class=\"nav-list\">\n      <button class=\"nav-item active\" data-view=\"dashboard\" onclick=\"switchView('dashboard')\"><svg viewBox=\"0 0 24 24\"><rect x=\"3\" y=\"3\" width=\"7\" height=\"9\"/><rect x=\"14\" y=\"3\" width=\"7\" height=\"5\"/><rect x=\"14\" y=\"12\" width=\"7\" height=\"9\"/><rect x=\"3\" y=\"16\" width=\"7\" height=\"5\"/></svg>Dashboard</button>\n      <button class=\"nav-item\" data-view=\"create\" onclick=\"switchView('create')\"><svg viewBox=\"0 0 24 24\"><circle cx=\"7.5\" cy=\"15.5\" r=\"5.5\"/><path d=\"m21 2-9.6 9.6\"/><path d=\"m15.5 7.5 3 3L22 7l-3-3\"/></svg>Create Key</button>\n      <button class=\"nav-item\" data-view=\"manage\" onclick=\"switchView('manage')\"><svg viewBox=\"0 0 24 24\"><path d=\"M8 6h13\"/><path d=\"M8 12h13\"/><path d=\"M8 18h13\"/><path d=\"M3 6h.01\"/><path d=\"M3 12h.01\"/><path d=\"M3 18h.01\"/></svg>Manage Keys</button>\n      <button class=\"nav-item\" data-view=\"history\" onclick=\"switchView('history')\"><svg viewBox=\"0 0 24 24\"><path d=\"M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8\"/><path d=\"M3 3v5h5\"/><path d=\"M12 7v5l4 2\"/></svg>Key History</button>\n      <button class=\"nav-item\" data-view=\"users\" onclick=\"switchView('users')\"><svg viewBox=\"0 0 24 24\"><path d=\"M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2\"/><circle cx=\"9\" cy=\"7\" r=\"4\"/><path d=\"M22 21v-2a4 4 0 0 0-3-3.87\"/><path d=\"M16 3.13a4 4 0 0 1 0 7.75\"/></svg>User Management</button>\n      <button class=\"nav-item\" data-view=\"devices\" onclick=\"switchView('devices')\"><svg viewBox=\"0 0 24 24\"><rect x=\"5\" y=\"2\" width=\"14\" height=\"20\" rx=\"2\"/><path d=\"M12 18h.01\"/></svg>Device Management</button>\n      <button class=\"nav-item\" data-view=\"api\" onclick=\"switchView('api')\"><svg viewBox=\"0 0 24 24\"><polyline points=\"16 18 22 12 16 6\"/><polyline points=\"8 6 2 12 8 18\"/></svg>API Management</button>\n      <button class=\"nav-item\" data-view=\"settings\" onclick=\"switchView('settings')\"><svg viewBox=\"0 0 24 24\"><circle cx=\"12\" cy=\"12\" r=\"3\"/><path d=\"M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z\"/></svg>Settings</button>\n      <button class=\"nav-item logout\" onclick=\"doFakeLogout()\"><svg viewBox=\"0 0 24 24\"><path d=\"M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4\"/><polyline points=\"16 17 21 12 16 7\"/><line x1=\"21\" y1=\"12\" x2=\"9\" y2=\"12\"/></svg>Logout</button>\n    </nav>\n    <div class=\"rl-pill\">\n      <div style=\"display:flex;justify-content:space-between;\"><span>🛡️ Anti-DDoS Shield</span><b id=\"rlTxt\">__RPM_LIMIT__/__RPM_LIMIT__</b></div>\n      <div class=\"rl-bar\"><div class=\"rl-fill\" id=\"rlFill\"></div></div>\n    </div>\n  </aside>\n\n  <div class=\"main\">\n    <header class=\"topbar\">\n      <div class=\"top-left\">\n        <button class=\"menu-btn\" onclick=\"toggleDrawer(true)\">☰</button>\n        <div><div class=\"page-title\" id=\"topPageTitle\">Dashboard Tổng Quan</div></div>\n      </div>\n      <div class=\"top-right\">\n        <span class=\"status-chip\"><span class=\"pulse-dot\"></span>Cloud Engine Online</span>\n        <button class=\"btn btn-primary btn-sm\" onclick=\"switchView('create')\">⚔️ Tạo Key Nhanh</button>\n        <div class=\"admin-badge\"><span class=\"admin-ava\">侍</span>Shogun Admin</div>\n      </div>\n    </header>\n\n    <main class=\"content\">\n      <section class=\"view active\" id=\"v-dashboard\">\n        <div class=\"stat-grid\">\n          <div class=\"stat-card\"><div class=\"stat-lbl\">Total Keys</div><div class=\"stat-val\" id=\"stTotalKeys\">0</div><div class=\"stat-delta\">↑ +18.4% tuần này</div></div>\n          <div class=\"stat-card\"><div class=\"stat-lbl\">Active Keys</div><div class=\"stat-val\" id=\"stActiveKeys\" style=\"color:#34d399;\">0</div><div class=\"stat-delta\">● Đang hoạt động</div></div>\n          <div class=\"stat-card\"><div class=\"stat-lbl\">Expired Keys</div><div class=\"stat-val\" id=\"stExpiredKeys\" style=\"color:#fbbf24;\">0</div><div class=\"stat-delta\" style=\"color:#fbbf24;\">⏳ Đã hết hạn</div></div>\n          <div class=\"stat-card\"><div class=\"stat-lbl\">Used Keys</div><div class=\"stat-val\" id=\"stUsedKeys\" style=\"color:#38bdf8;\">0</div><div class=\"stat-delta\" style=\"color:#38bdf8;\">🔗 Đã gắn HWID</div></div>\n          <div class=\"stat-card\"><div class=\"stat-lbl\">Total Users</div><div class=\"stat-val\" id=\"stTotalUsers\">0</div><div class=\"stat-delta\">↑ Tài khoản hệ thống</div></div>\n          <div class=\"stat-card\"><div class=\"stat-lbl\">Online Users</div><div class=\"stat-val\" id=\"stOnlineUsers\" style=\"color:#ff4d6d;\">0</div><div class=\"stat-delta\" style=\"color:#fda4af;\">● Phiên trực tuyến</div></div>\n        </div>\n\n        <div class=\"dash-grid\">\n          <div style=\"display:flex;flex-direction:column;gap:18px;\">\n            <div class=\"card\">\n              <div class=\"card-h\">\n                <div>\n                  <div class=\"card-title\">📊 Biểu Đồ Tạo Key Theo Thời Gian</div>\n                  <div class=\"card-sub\">Theo dõi lưu lượng tạo License Key thực tế</div>\n                </div>\n                <div class=\"chart-tabs\">\n                  <button class=\"chip-btn active\" onclick=\"renderChart('day',this)\">Ngày</button>\n                  <button class=\"chip-btn\" onclick=\"renderChart('week',this)\">Tuần</button>\n                  <button class=\"chip-btn\" onclick=\"renderChart('month',this)\">Tháng</button>\n                </div>\n              </div>\n              <div class=\"chart-wrap\"><svg id=\"chartSvg\" viewBox=\"0 0 600 240\"></svg></div>\n            </div>\n\n            <div class=\"card\">\n              <div class=\"card-h\">\n                <div class=\"card-title\">⚡ Tạo Nhanh License Key (Samurai Core)</div>\n                <button class=\"btn btn-ghost btn-sm\" onclick=\"switchView('create')\">Mở Form Đầy Đủ →</button>\n              </div>\n              <div class=\"form-grid\">\n                <div class=\"field\"><label>Tiền Tố Key</label><input class=\"input mono\" id=\"quickPrefix\" value=\"SAMURAI\"></div>\n                <div class=\"field\"><label>Thời Hạn</label><select class=\"select\" id=\"quickDur\"><option value=\"1d\">1 Day</option><option value=\"7d\" selected>7 Days</option><option value=\"30d\">30 Days</option><option value=\"90d\">90 Days</option><option value=\"lifetime\">Lifetime</option></select></div>\n              </div>\n              <div class=\"btn-row\">\n                <button class=\"btn btn-primary\" onclick=\"quickGenerate()\">⚔️ Generate Key Ngay</button>\n                <button class=\"btn btn-ghost\" onclick=\"triggerSamuraiSlash()\">🔥 Katana Slash FX</button>\n              </div>\n            </div>\n          </div>\n\n          <div class=\"card samurai-card\">\n            <div class=\"card-h\" style=\"margin-bottom:8px;\">\n              <div>\n                <div class=\"card-title\">⚔️ CYBERPUNK SAMURAI 3D GUARDIAN</div>\n                <div class=\"card-sub\">Kéo chuột / chạm xoay 360° • Katana phát sáng đỏ neon</div>\n              </div>\n              <button class=\"btn btn-ghost btn-sm\" onclick=\"triggerSamuraiSlash()\">⚡ Slash</button>\n            </div>\n            <div class=\"samurai-stage\" id=\"samuraiStage\">\n              <canvas id=\"samurai3d\"></canvas>\n              <div class=\"slash-flash\" id=\"slashFlash\"></div>\n              <div class=\"samurai-hud\">\n                <span class=\"hud-tag\">🌀 Drag 360° • Three.js WebGL</span>\n                <span class=\"hud-tag\" id=\"samuraiModeTag\">⚔️ Katana Energy: 100%</span>\n              </div>\n            </div>\n          </div>\n        </div>\n      </section>\n\n      <section class=\"view\" id=\"v-create\">\n        <div class=\"card\">\n          <div class=\"card-h\">\n            <div>\n              <div class=\"card-title\">🔑 Khởi Tạo License Key Cao Cấp</div>\n              <div class=\"card-sub\">Định dạng tùy chỉnh (VD: SAMURAI-XXXX-XXXX-XXXX) • Bảo vệ chống trùng lặp &amp; Anti-DDoS</div>\n            </div>\n          </div>\n          <div class=\"form-grid\">\n            <div class=\"field\"><label>Key Name (Tên Key)</label><input class=\"input\" id=\"ckName\" placeholder=\"VD: VIP Shogun Package\"></div>\n            <div class=\"field\"><label>Prefix (Tiền tố Key)</label><input class=\"input mono\" id=\"ckPrefix\" value=\"SAMURAI\" maxlength=\"10\"></div>\n            <div class=\"field\"><label>Quantity (Số lượng 1–10)</label><input class=\"input\" type=\"number\" id=\"ckQty\" value=\"1\" min=\"1\" max=\"10\"></div>\n            <div class=\"field\"><label>Max Devices (Giới hạn thiết bị)</label><input class=\"input\" type=\"number\" id=\"ckMaxDev\" value=\"1\" min=\"1\" max=\"50\"></div>\n            <div class=\"field full\">\n              <label>Duration (Thời hạn sử dụng)</label>\n              <div class=\"dur-chips\" id=\"durChips\">\n                <button type=\"button\" class=\"dur-chip\" onclick=\"pickDur('1d',this)\">1 Day</button>\n                <button type=\"button\" class=\"dur-chip active\" onclick=\"pickDur('7d',this)\">7 Days</button>\n                <button type=\"button\" class=\"dur-chip\" onclick=\"pickDur('30d',this)\">30 Days</button>\n                <button type=\"button\" class=\"dur-chip\" onclick=\"pickDur('90d',this)\">90 Days</button>\n                <button type=\"button\" class=\"dur-chip\" onclick=\"pickDur('lifetime',this)\">Lifetime</button>\n                <button type=\"button\" class=\"dur-chip\" onclick=\"pickDur('custom',this)\">Custom</button>\n              </div>\n            </div>\n            <div class=\"field\" id=\"customDaysWrap\" style=\"display:none;\"><label>Custom Days (Số ngày tùy chỉnh)</label><input class=\"input\" type=\"number\" id=\"ckCustomDays\" value=\"14\" min=\"1\" max=\"3650\"></div>\n            <div class=\"field\"><label>Expiration (Ngày hết hạn dự kiến)</label><input class=\"input\" type=\"date\" id=\"ckExpDate\"></div>\n            <div class=\"field full\"><label>Note (Ghi chú)</label><textarea class=\"textarea\" id=\"ckNote\" rows=\"2\" placeholder=\"Ghi chú gói bản quyền, khách hàng...\"></textarea></div>\n          </div>\n          <div class=\"btn-row\">\n            <button class=\"btn btn-primary\" onclick=\"submitCreateKeys(false)\">⚔️ Generate Key</button>\n            <button class=\"btn btn-primary\" style=\"background:linear-gradient(135deg,#dc2626,#7f1d1d);\" onclick=\"submitCreateKeys(true)\">⚡ Generate Multiple Keys</button>\n            <button class=\"btn btn-ghost\" onclick=\"fillRandomPrefix()\">🎲 Random Key</button>\n            <button class=\"btn btn-ghost\" onclick=\"copyLastGenerated()\">📋 Copy Key</button>\n            <button class=\"btn btn-ghost\" onclick=\"exportKeys('txt')\">📄 Export TXT</button>\n            <button class=\"btn btn-ghost\" onclick=\"exportKeys('csv')\">📊 Export CSV</button>\n            <button class=\"btn btn-danger\" onclick=\"resetCreateForm()\">↺ Reset Form</button>\n          </div>\n        </div>\n      </section>\n\n      <section class=\"view\" id=\"v-manage\">\n        <div class=\"card\">\n          <div class=\"card-h\">\n            <div class=\"card-title\">📋 Quản Lý Danh Sách License Keys</div>\n            <button class=\"btn btn-primary btn-sm\" onclick=\"switchView('create')\">+ Tạo Key Mới</button>\n          </div>\n          <div class=\"toolbar\">\n            <input class=\"input\" id=\"mkSearch\" placeholder=\"🔍 Tìm kiếm mã Key, tên gói, ghi chú...\" oninput=\"renderKeysTable()\">\n            <select class=\"select\" id=\"mkFilter\" onchange=\"mkPage=1;renderKeysTable()\">\n              <option value=\"all\">Tất cả trạng thái</option>\n              <option value=\"active\">Active</option>\n              <option value=\"used\">Used</option>\n              <option value=\"expired\">Expired</option>\n              <option value=\"banned\">Banned</option>\n            </select>\n            <select class=\"select\" id=\"mkSort\" onchange=\"renderKeysTable()\">\n              <option value=\"newest\">Mới nhất trước</option>\n              <option value=\"oldest\">Cũ nhất trước</option>\n              <option value=\"exp\">Sắp hết hạn</option>\n            </select>\n          </div>\n          <div class=\"table-wrap\">\n            <table>\n              <thead><tr><th>Key</th><th>Status</th><th>Created Date</th><th>Expiration</th><th>Device Limit</th><th>Used</th><th>Actions</th></tr></thead>\n              <tbody id=\"mkBody\"></tbody>\n            </table>\n          </div>\n          <div class=\"pager\"><span id=\"mkPageInfo\">0 keys</span><div style=\"display:flex;gap:6px;\"><button class=\"btn btn-ghost btn-sm\" onclick=\"changeMkPage(-1)\">← Trước</button><button class=\"btn btn-ghost btn-sm\" onclick=\"changeMkPage(1)\">Sau →</button></div></div>\n        </div>\n      </section>\n\n      <section class=\"view\" id=\"v-history\">\n        <div class=\"card\">\n          <div class=\"card-h\"><div class=\"card-title\">🕒 Lịch Sử Thao Tác License Key</div></div>\n          <div class=\"table-wrap\">\n            <table><thead><tr><th>Thời gian</th><th>Hành động</th><th>Key</th><th>Chi tiết</th></tr></thead><tbody id=\"histBody\"></tbody></table>\n          </div>\n        </div>\n      </section>\n\n      <section class=\"view\" id=\"v-users\">\n        <div class=\"card\">\n          <div class=\"card-h\"><div class=\"card-title\">👥 Quản Lý Người Dùng</div></div>\n          <div class=\"table-wrap\">\n            <table><thead><tr><th>Username</th><th>User ID</th><th>Ngày ĐK</th><th>Trạng Thái</th><th>Key Đang Dùng</th><th>Thiết Bị</th><th>Actions</th></tr></thead><tbody id=\"usrBody\"></tbody></table>\n          </div>\n        </div>\n      </section>\n\n      <section class=\"view\" id=\"v-devices\">\n        <div class=\"card\">\n          <div class=\"card-h\"><div class=\"card-title\">📱 Quản Lý Thiết Bị (HWID)</div></div>\n          <div class=\"table-wrap\">\n            <table><thead><tr><th>Device HWID</th><th>Platform</th><th>License Key</th><th>Last Seen</th><th>Status</th><th>Actions</th></tr></thead><tbody id=\"devBody\"></tbody></table>\n          </div>\n        </div>\n      </section>\n\n      <section class=\"view\" id=\"v-api\">\n        <div class=\"dash-grid\">\n          <div class=\"card\">\n            <div class=\"card-h\"><div class=\"card-title\">🔌 API Endpoint &amp; Token</div><span class=\"badge b-active\">ONLINE 99.98%</span></div>\n            <div class=\"field\" style=\"margin-bottom:12px;\">\n              <label>REST API Endpoint</label>\n              <div style=\"display:flex;gap:8px;\"><input class=\"input mono\" id=\"apiEndpointIn\" readonly><button class=\"btn btn-ghost btn-sm\" onclick=\"copyText(document.getElementById('apiEndpointIn').value)\">📋 Copy</button></div>\n            </div>\n            <div class=\"field\" style=\"margin-bottom:12px;\">\n              <label>API Bearer Token</label>\n              <div style=\"display:flex;gap:8px;\"><input class=\"input mono\" id=\"apiTokenIn\" readonly><button class=\"btn btn-primary btn-sm\" onclick=\"regenFakeApiToken()\">🔄 Regenerate</button></div>\n            </div>\n            <div class=\"stat-grid\" style=\"grid-template-columns:repeat(2,1fr);margin-bottom:0;\">\n              <div class=\"stat-card\"><div class=\"stat-lbl\">API Usage (24h)</div><div class=\"stat-val\" id=\"apiUsageVal\">14,820</div><div class=\"stat-delta\">Latency ~18ms</div></div>\n              <div class=\"stat-card\"><div class=\"stat-lbl\">Success Rate</div><div class=\"stat-val\" style=\"color:#34d399;\">99.7%</div><div class=\"stat-delta\">Anti-DDoS Active</div></div>\n            </div>\n          </div>\n          <div class=\"card\">\n            <div class=\"card-h\"><div class=\"card-title\">📘 Tài Liệu API (Request / Response)</div></div>\n            <div class=\"code-box\" id=\"apiDocBox\"></div>\n          </div>\n        </div>\n      </section>\n\n      <section class=\"view\" id=\"v-settings\">\n        <div class=\"card\">\n          <div class=\"card-h\"><div class=\"card-title\">⚙️ Cài Đặt Hệ Thống Samurai Panel</div></div>\n          <div class=\"form-grid\">\n            <div class=\"field\"><label>Tên Website</label><input class=\"input\" id=\"setSiteName\" value=\"__SITE_TITLE__\"></div>\n            <div class=\"field\"><label>Biểu Tượng Logo</label><input class=\"input\" id=\"setLogoChar\" value=\"侍\" maxlength=\"3\"></div>\n            <div class=\"field\"><label>Màu Neon Chủ Đạo</label><select class=\"select\" id=\"setThemeColor\"><option value=\"#ff1e42\">Samurai Red (#ff1e42)</option><option value=\"#e11d48\">Blood Crimson (#e11d48)</option><option value=\"#f97316\">Katana Ember (#f97316)</option><option value=\"#a855f7\">Cyber Oni Purple (#a855f7)</option></select></div>\n            <div class=\"field\"><label>Thời Hạn Mặc Định</label><select class=\"select\" id=\"setDefDur\"><option value=\"1d\">1 Day</option><option value=\"7d\" selected>7 Days</option><option value=\"30d\">30 Days</option><option value=\"lifetime\">Lifetime</option></select></div>\n            <div class=\"field\"><label>Giới Hạn Thiết Bị Mặc Định</label><input class=\"input\" type=\"number\" id=\"setDefDev\" value=\"1\" min=\"1\" max=\"50\"></div>\n            <div class=\"field\"><label>Đổi Mật Khẩu Quản Trị</label><input class=\"input\" type=\"password\" id=\"setNewPass\" placeholder=\"Nhập mật khẩu mới...\"></div>\n          </div>\n          <div class=\"btn-row\"><button class=\"btn btn-primary\" onclick=\"savePanelSettings()\">💾 Lưu Cài Đặt Hệ Thống</button></div>\n        </div>\n      </section>\n    </main>\n  </div>\n</div>\n\n<div class=\"modal-bg\" id=\"genModal\">\n  <div class=\"modal\">\n    <div class=\"card-h\" style=\"margin-bottom:6px;\">\n      <div class=\"card-title\">⚔️ Đã Tạo License Key Thành Công!</div>\n      <button class=\"btn btn-ghost btn-sm\" onclick=\"closeModal('genModal')\">✕</button>\n    </div>\n    <p class=\"card-sub\">Sao chép và sử dụng ngay các mã Key vừa khởi tạo:</p>\n    <div class=\"key-list-modal\" id=\"genModalList\"></div>\n    <div class=\"btn-row\" style=\"margin-top:8px;\">\n      <button class=\"btn btn-primary\" onclick=\"copyLastGenerated()\">📋 Copy All Keys</button>\n      <button class=\"btn btn-ghost\" onclick=\"exportKeys('txt')\">📄 Export TXT</button>\n      <button class=\"btn btn-ghost\" onclick=\"closeModal('genModal')\">Đóng</button>\n    </div>\n  </div>\n</div>\n\n<div class=\"modal-bg\" id=\"infoModal\">\n  <div class=\"modal\">\n    <div class=\"card-h\"><div class=\"card-title\" id=\"infoModalTitle\">Chi tiết</div><button class=\"btn btn-ghost btn-sm\" onclick=\"closeModal('infoModal')\">✕</button></div>\n    <div id=\"infoModalBody\"></div>\n  </div>\n</div>\n\n<div class=\"loader-ov\" id=\"loaderOv\"><div class=\"katana-spin\"></div><div style=\"font-size:13px;font-weight:800;letter-spacing:1.5px;color:#fda4af;\">SAMURAI ENGINE PROCESSING...</div></div>\n<div class=\"toast-wrap\" id=\"toastWrap\"></div>\n\n<script src=\"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js\"></script>\n<script>\nlet STATE = { keys: [], history: [], users: [], devices: [], stats: {}, chart: {}, api_token: '', rl_left: __RPM_LIMIT__, rl_max: __RPM_LIMIT__ };\nlet selectedDur = '7d';\nlet lastGenerated = [];\nlet mkPage = 1;\nconst MK_PER_PAGE = 6;\nlet slashAction = null;\n\nfunction esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\"/g,'&quot;').replace(/'/g,'&#39;');}\nfunction fmtDate(ts){if(!ts)return 'Lifetime';return new Date(ts).toLocaleString('vi-VN');}\nfunction toast(msg,type){\n  const w=document.getElementById('toastWrap');\n  const d=document.createElement('div');\n  d.className='toast '+(type||'ok');\n  d.textContent=msg;\n  w.appendChild(d);\n  setTimeout(()=>{d.style.opacity='0';d.style.transform='translateY(8px)';setTimeout(()=>d.remove(),220);},3200);\n}\nfunction setLoading(on){document.getElementById('loaderOv').classList.toggle('show',!!on);}\nfunction openModal(id){document.getElementById(id).classList.add('open');}\nfunction closeModal(id){document.getElementById(id).classList.remove('open');}\nfunction toggleDrawer(open){\n  document.getElementById('sidebar').classList.toggle('open',!!open);\n  document.getElementById('drawerMask').classList.toggle('open',!!open);\n}\nfunction copyText(t){\n  if(!t)return;\n  if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(t).then(()=>toast('✅ Đã copy vào bộ nhớ tạm!')).catch(()=>toast('📋 '+t));}\n  else{toast('📋 '+t);}\n  triggerSamuraiSlash();\n}\nfunction triggerSamuraiSlash(){\n  const f=document.getElementById('slashFlash');\n  if(f){f.classList.remove('go');void f.offsetWidth;f.classList.add('go');}\n  if(typeof slashAction==='function')slashAction();\n}\nfunction updateRateMeter(left,max){\n  if(typeof left==='number')STATE.rl_left=left;\n  if(typeof max==='number')STATE.rl_max=max;\n  const pct=Math.max(0,Math.min(100,Math.round((STATE.rl_left/Math.max(1,STATE.rl_max))*100)));\n  document.getElementById('rlTxt').textContent=STATE.rl_left+'/'+STATE.rl_max;\n  document.getElementById('rlFill').style.width=pct+'%';\n}\n\nconst VIEW_TITLES={\n  dashboard:'Dashboard Tổng Quan',create:'Create License Key',manage:'Manage Keys',\n  history:'Key History',users:'User Management',devices:'Device Management',\n  api:'API Management',settings:'System Settings'\n};\nfunction switchView(v){\n  document.querySelectorAll('.view').forEach(el=>el.classList.remove('active'));\n  const t=document.getElementById('v-'+v);\n  if(t)t.classList.add('active');\n  document.querySelectorAll('.nav-item').forEach(b=>b.classList.toggle('active',b.dataset.view===v));\n  document.getElementById('topPageTitle').textContent=VIEW_TITLES[v]||'Samurai Panel';\n  toggleDrawer(false);\n  if(v==='manage')renderKeysTable();\n  if(v==='history')renderHistory();\n  if(v==='users')renderUsers();\n  if(v==='devices')renderDevices();\n  if(v==='api')renderApiView();\n}\n\nasync function dApi(path,body){\n  const res=await fetch(path,{method:body?'POST':'GET',headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});\n  const data=await res.json().catch(()=>({}));\n  if(typeof data.rl_left==='number')updateRateMeter(data.rl_left,data.rl_max||STATE.rl_max);\n  if(!res.ok||data.ok===false)throw new Error(data.error||('HTTP '+res.status));\n  return data;\n}\n\nfunction applySnapshot(snap){\n  if(snap.keys)STATE.keys=snap.keys;\n  if(snap.history)STATE.history=snap.history;\n  if(snap.users)STATE.users=snap.users;\n  if(snap.devices)STATE.devices=snap.devices;\n  if(snap.stats)STATE.stats=snap.stats;\n  if(snap.chart)STATE.chart=snap.chart;\n  if(snap.api_token)STATE.api_token=snap.api_token;\n  document.getElementById('stTotalKeys').textContent=STATE.stats.total_keys||STATE.keys.length;\n  document.getElementById('stActiveKeys').textContent=STATE.stats.active_keys||0;\n  document.getElementById('stExpiredKeys').textContent=STATE.stats.expired_keys||0;\n  document.getElementById('stUsedKeys').textContent=STATE.stats.used_keys||0;\n  document.getElementById('stTotalUsers').textContent=STATE.stats.total_users||STATE.users.length;\n  document.getElementById('stOnlineUsers').textContent=STATE.stats.online_users||0;\n  renderChart('day');\n  renderKeysTable();\n  renderHistory();\n  renderUsers();\n  renderDevices();\n  renderApiView();\n}\n\nasync function boot(){\n  loadLocalSettings();\n  updateExpDatePreview();\n  try{\n    const d=await dApi('/decoy/bootstrap');\n    applySnapshot(d);\n  }catch(e){toast(e.message||'Không tải được dữ liệu','err');}\n}\n\nfunction pickDur(val,btn){\n  selectedDur=val;\n  document.querySelectorAll('#durChips .dur-chip').forEach(b=>b.classList.remove('active'));\n  if(btn)btn.classList.add('active');\n  document.getElementById('customDaysWrap').style.display=(val==='custom')?'flex':'none';\n  updateExpDatePreview();\n}\nfunction updateExpDatePreview(){\n  const map={'1d':1,'7d':7,'30d':30,'90d':90};\n  const el=document.getElementById('ckExpDate');\n  if(selectedDur==='lifetime'){el.value='';return;}\n  const days=selectedDur==='custom'?(parseInt(document.getElementById('ckCustomDays').value,10)||14):(map[selectedDur]||7);\n  const dt=new Date(Date.now()+days*86400000);\n  el.value=dt.toISOString().slice(0,10);\n}\nfunction fillRandomPrefix(){\n  const pool=['SAMURAI','SHOGUN','KATANA','RONIN','CYBER','ONI','BLADE'];\n  document.getElementById('ckPrefix').value=pool[Math.floor(Math.random()*pool.length)];\n  document.getElementById('ckName').value='VIP '+document.getElementById('ckPrefix').value+' Pass';\n  triggerSamuraiSlash();\n  toast('🎲 Đã sinh tiền tố ngẫu nhiên!');\n}\nfunction resetCreateForm(){\n  document.getElementById('ckName').value='';\n  document.getElementById('ckPrefix').value='SAMURAI';\n  document.getElementById('ckQty').value='1';\n  document.getElementById('ckMaxDev').value='1';\n  document.getElementById('ckNote').value='';\n  pickDur('7d',document.querySelectorAll('#durChips .dur-chip')[1]);\n  toast('↺ Đã đặt lại biểu mẫu');\n}\n\nasync function quickGenerate(){\n  const prefix=document.getElementById('quickPrefix').value.trim()||'SAMURAI';\n  const dur=document.getElementById('quickDur').value||'7d';\n  await runGenerate({key_name:'Quick Samurai Pass',prefix,quantity:1,duration:dur,max_devices:1,note:'Tạo nhanh từ Dashboard'});\n}\nasync function submitCreateKeys(multi){\n  let qty=parseInt(document.getElementById('ckQty').value,10)||1;\n  if(multi&&qty<2){qty=5;document.getElementById('ckQty').value='5';}\n  if(!multi)qty=Math.min(10,Math.max(1,qty));\n  await runGenerate({\n    key_name:document.getElementById('ckName').value.trim()||'Samurai License',\n    prefix:document.getElementById('ckPrefix').value.trim()||'SAMURAI',\n    quantity:qty,\n    duration:selectedDur,\n    custom_days:parseInt(document.getElementById('ckCustomDays').value,10)||14,\n    max_devices:parseInt(document.getElementById('ckMaxDev').value,10)||1,\n    note:document.getElementById('ckNote').value.trim()\n  });\n}\nasync function runGenerate(payload){\n  setLoading(true);\n  try{\n    const d=await dApi('/decoy/generate',payload);\n    lastGenerated=d.generated||[];\n    applySnapshot(d);\n    triggerSamuraiSlash();\n    document.getElementById('genModalList').innerHTML=lastGenerated.map(k=>\n      '<div class=\"key-pill\"><span>'+esc(k)+'</span><button class=\"btn btn-ghost btn-sm\" onclick=\"copyText(\\''+esc(k)+'\\')\">Copy</button></div>'\n    ).join('');\n    openModal('genModal');\n    toast('⚔️ Đã tạo '+lastGenerated.length+' License Key thành công!');\n  }catch(e){\n    toast('⚠️ '+e.message,'err');\n  }finally{setLoading(false);}\n}\nfunction copyLastGenerated(){\n  if(!lastGenerated.length){toast('Chưa có Key nào vừa tạo!','err');return;}\n  copyText(lastGenerated.join('\\n'));\n}\nfunction exportKeys(fmt){\n  const list=lastGenerated.length?lastGenerated:STATE.keys.map(x=>x.key);\n  if(!list.length){toast('Không có Key để xuất!','err');return;}\n  let text=fmt==='csv'?('Key,ExportedAt\\n'+list.map(k=>k+','+new Date().toISOString()).join('\\n')):list.join('\\n');\n  const blob=new Blob([text],{type:fmt==='csv'?'text/csv':'text/plain'});\n  const a=document.createElement('a');\n  a.href=URL.createObjectURL(blob);\n  a.download='samurai-keys.'+fmt;\n  a.click();\n  toast('📄 Đã tải xuống samurai-keys.'+fmt);\n}\n\nfunction getFilteredKeys(){\n  const q=(document.getElementById('mkSearch').value||'').toLowerCase().trim();\n  const st=document.getElementById('mkFilter').value||'all';\n  const sort=document.getElementById('mkSort').value||'newest';\n  let arr=STATE.keys.slice();\n  if(q)arr=arr.filter(k=>(k.key+' '+(k.name||'')+' '+(k.note||'')).toLowerCase().includes(q));\n  if(st!=='all')arr=arr.filter(k=>k.status===st);\n  if(sort==='oldest')arr.sort((a,b)=>(a.created_at||0)-(b.created_at||0));\n  else if(sort==='exp')arr.sort((a,b)=>(a.expires_at||9e15)-(b.expires_at||9e15));\n  else arr.sort((a,b)=>(b.created_at||0)-(a.created_at||0));\n  return arr;\n}\nfunction changeMkPage(delta){\n  const total=Math.max(1,Math.ceil(getFilteredKeys().length/MK_PER_PAGE));\n  mkPage=Math.min(total,Math.max(1,mkPage+delta));\n  renderKeysTable();\n}\nfunction renderKeysTable(){\n  const arr=getFilteredKeys();\n  const totalPages=Math.max(1,Math.ceil(arr.length/MK_PER_PAGE));\n  if(mkPage>totalPages)mkPage=totalPages;\n  const slice=arr.slice((mkPage-1)*MK_PER_PAGE,mkPage*MK_PER_PAGE);\n  document.getElementById('mkPageInfo').textContent='Hiển thị '+slice.length+' / '+arr.length+' keys (Trang '+mkPage+'/'+totalPages+')';\n  const body=document.getElementById('mkBody');\n  if(!slice.length){body.innerHTML='<tr><td colspan=\"7\" style=\"text-align:center;color:var(--muted);padding:20px;\">Không tìm thấy License Key phù hợp.</td></tr>';return;}\n  body.innerHTML=slice.map(k=>{\n    const bCls=k.status==='banned'?'b-banned':k.status==='expired'?'b-expired':k.status==='used'?'b-used':'b-active';\n    return '<tr>'\n      +'<td><div class=\"mono\" style=\"font-weight:800;color:#fff;\">'+esc(k.key)+'</div><div style=\"font-size:11px;color:var(--muted);\">'+esc(k.name||'Samurai Pass')+(k.note?' • '+esc(k.note):'')+'</div></td>'\n      +'<td><span class=\"badge '+bCls+'\">'+esc(k.status)+'</span></td>'\n      +'<td>'+esc(fmtDate(k.created_at))+'</td>'\n      +'<td>'+esc(fmtDate(k.expires_at))+'</td>'\n      +'<td>'+esc(k.max_devices)+'</td>'\n      +'<td>'+esc(k.used_devices)+'</td>'\n      +'<td><div style=\"display:flex;gap:5px;flex-wrap:wrap;\">'\n      +'<button class=\"btn btn-ghost btn-sm\" onclick=\"copyText(\\''+esc(k.key)+'\\')\">Copy</button>'\n      +'<button class=\"btn btn-ghost btn-sm\" onclick=\"openEditKey(\\''+esc(k.key)+'\\')\">Edit</button>'\n      +'<button class=\"btn btn-ok btn-sm\" onclick=\"keyAction(\\''+esc(k.key)+'\\',\\'extend\\')\">+7d</button>'\n      +'<button class=\"btn btn-ghost btn-sm\" onclick=\"keyAction(\\''+esc(k.key)+'\\',\\'reset_hwid\\')\">Reset</button>'\n      +'<button class=\"btn btn-danger btn-sm\" onclick=\"keyAction(\\''+esc(k.key)+'\\',\\''+(k.status==='banned'?'unban':'ban')+'\\')\">'+(k.status==='banned'?'Unban':'Ban')+'</button>'\n      +'<button class=\"btn btn-danger btn-sm\" onclick=\"confirmDeleteKey(\\''+esc(k.key)+'\\')\">🗑</button>'\n      +'</div></td></tr>';\n  }).join('');\n}\nasync function keyAction(key,action,extra){\n  try{\n    const d=await dApi('/decoy/key-action',Object.assign({key,action},extra||{}));\n    applySnapshot(d);\n    triggerSamuraiSlash();\n    toast(d.message||'✅ Đã cập nhật Key!');\n  }catch(e){toast('⚠️ '+e.message,'err');}\n}\nfunction openEditKey(key){\n  const k=STATE.keys.find(x=>x.key===key);if(!k)return;\n  document.getElementById('infoModalTitle').textContent='✏️ Chỉnh sửa Key: '+key;\n  document.getElementById('infoModalBody').innerHTML=\n    '<div class=\"field\" style=\"margin-bottom:10px;\"><label>Tên Key</label><input class=\"input\" id=\"edKName\" value=\"'+esc(k.name||'')+'\"></div>'\n    +'<div class=\"field\" style=\"margin-bottom:10px;\"><label>Max Devices</label><input class=\"input\" type=\"number\" id=\"edKDev\" value=\"'+esc(k.max_devices||1)+'\"></div>'\n    +'<div class=\"field\" style=\"margin-bottom:12px;\"><label>Ghi chú</label><input class=\"input\" id=\"edKNote\" value=\"'+esc(k.note||'')+'\"></div>'\n    +'<div class=\"btn-row\"><button class=\"btn btn-primary\" onclick=\"saveEditKey(\\''+esc(key)+'\\')\">💾 Lưu thay đổi</button><button class=\"btn btn-ghost\" onclick=\"closeModal(\\'infoModal\\')\">Hủy</button></div>';\n  openModal('infoModal');\n}\nasync function saveEditKey(key){\n  await keyAction(key,'edit',{\n    name:document.getElementById('edKName').value.trim(),\n    max_devices:parseInt(document.getElementById('edKDev').value,10)||1,\n    note:document.getElementById('edKNote').value.trim()\n  });\n  closeModal('infoModal');\n}\nfunction confirmDeleteKey(key){\n  document.getElementById('infoModalTitle').textContent='⚠️ Xác Nhận Xóa Key';\n  document.getElementById('infoModalBody').innerHTML=\n    '<p style=\"color:#cbd5e1;font-size:13px;margin-bottom:14px;\">Bạn có chắc chắn muốn xóa vĩnh viễn License Key <b class=\"mono\" style=\"color:#fda4af;\">'+esc(key)+'</b>?</p>'\n    +'<div class=\"btn-row\"><button class=\"btn btn-danger\" onclick=\"closeModal(\\'infoModal\\');keyAction(\\''+esc(key)+'\\',\\'delete\\')\">🗑️ Xóa Vĩnh Viễn</button><button class=\"btn btn-ghost\" onclick=\"closeModal(\\'infoModal\\')\">Hủy</button></div>';\n  openModal('infoModal');\n}\n\nfunction renderHistory(){\n  const b=document.getElementById('histBody');\n  b.innerHTML=(STATE.history||[]).map(h=>'<tr><td>'+esc(fmtDate(h.ts))+'</td><td><span class=\"badge b-used\">'+esc(h.action)+'</span></td><td class=\"mono\">'+esc(h.key)+'</td><td>'+esc(h.detail)+'</td></tr>').join('')||'<tr><td colspan=\"4\" style=\"text-align:center;color:var(--muted);\">Chưa có lịch sử.</td></tr>';\n}\nfunction renderUsers(){\n  const b=document.getElementById('usrBody');\n  b.innerHTML=(STATE.users||[]).map(u=>{\n    const cls=u.status==='banned'?'b-banned':'b-active';\n    return '<tr><td><b>'+esc(u.username)+'</b></td><td class=\"mono\">'+esc(u.id)+'</td><td>'+esc(u.reg_date)+'</td><td><span class=\"badge '+cls+'\">'+esc(u.status)+'</span></td><td class=\"mono\">'+esc(u.key)+'</td><td>'+esc(u.device)+'</td>'\n      +'<td><div style=\"display:flex;gap:5px;\"><button class=\"btn btn-ghost btn-sm\" onclick=\"viewUserDetail(\\''+esc(u.id)+'\\')\">Chi tiết</button>'\n      +'<button class=\"btn btn-danger btn-sm\" onclick=\"userAction(\\''+esc(u.id)+'\\',\\''+(u.status==='banned'?'unban':'ban')+'\\')\">'+(u.status==='banned'?'Unban':'Ban')+'</button></div></td></tr>';\n  }).join('');\n}\nasync function userAction(uid,action){\n  try{const d=await dApi('/decoy/user-action',{user_id:uid,action});applySnapshot(d);toast(d.message||'✅ Đã cập nhật người dùng!');}\n  catch(e){toast('⚠️ '+e.message,'err');}\n}\nfunction viewUserDetail(uid){\n  const u=STATE.users.find(x=>x.id===uid);if(!u)return;\n  document.getElementById('infoModalTitle').textContent='👤 Hồ Sơ: '+u.username;\n  document.getElementById('infoModalBody').innerHTML=\n    '<div style=\"display:grid;gap:8px;font-size:13px;\">'\n    +'<div><b>User ID:</b> <span class=\"mono\">'+esc(u.id)+'</span></div>'\n    +'<div><b>Trạng thái:</b> '+esc(u.status)+'</div>'\n    +'<div><b>Ngày đăng ký:</b> '+esc(u.reg_date)+'</div>'\n    +'<div><b>License Key:</b> <span class=\"mono\">'+esc(u.key)+'</span></div>'\n    +'<div><b>Thiết bị:</b> '+esc(u.device)+'</div></div>'\n    +'<div class=\"btn-row\"><button class=\"btn btn-ghost\" onclick=\"closeModal(\\'infoModal\\')\">Đóng</button></div>';\n  openModal('infoModal');\n}\nfunction renderDevices(){\n  const b=document.getElementById('devBody');\n  b.innerHTML=(STATE.devices||[]).map(dv=>{\n    const cls=dv.status==='locked'?'b-banned':'b-active';\n    return '<tr><td class=\"mono\">'+esc(dv.hwid)+'</td><td>'+esc(dv.platform)+'</td><td class=\"mono\">'+esc(dv.key)+'</td><td>'+esc(dv.last_seen)+'</td><td><span class=\"badge '+cls+'\">'+esc(dv.status)+'</span></td>'\n      +'<td><div style=\"display:flex;gap:5px;\"><button class=\"btn btn-ghost btn-sm\" onclick=\"deviceAction(\\''+esc(dv.hwid)+'\\',\\'reset\\')\">Reset HWID</button>'\n      +'<button class=\"btn btn-danger btn-sm\" onclick=\"deviceAction(\\''+esc(dv.hwid)+'\\',\\''+(dv.status==='locked'?'unlock':'lock')+'\\')\">'+(dv.status==='locked'?'Unlock':'Lock')+'</button></div></td></tr>';\n  }).join('');\n}\nasync function deviceAction(hwid,action){\n  try{const d=await dApi('/decoy/device-action',{hwid,action});applySnapshot(d);toast(d.message||'✅ Đã cập nhật thiết bị!');}\n  catch(e){toast('⚠️ '+e.message,'err');}\n}\nfunction renderApiView(){\n  const ep=location.origin+'/api/v2/license/verify';\n  document.getElementById('apiEndpointIn').value=ep;\n  document.getElementById('apiTokenIn').value=STATE.api_token||'smr_live_98f2a4c7e1d5a8b3';\n  document.getElementById('apiDocBox').textContent=\n    '// POST '+ep+'\\n'\n    +'Headers:\\n  Authorization: Bearer '+(STATE.api_token||'smr_live_...')+'\\n  Content-Type: application/json\\n\\n'\n    +'Request:\\n{\\n  \"license_key\": \"SAMURAI-8K4P-X9M2-W7QRT\",\\n  \"hwid\": \"IOS-ARM64-9F8A21C0\"\\n}\\n\\n'\n    +'Response (200 OK):\\n{\\n  \"valid\": true,\\n  \"plan\": \"SAMURAI_PRO\",\\n  \"expires_at\": \"2027-01-15T00:00:00Z\"\\n}';\n}\nasync function regenFakeApiToken(){\n  try{const d=await dApi('/decoy/api-regen',{});applySnapshot(d);triggerSamuraiSlash();toast('🔄 Đã cấp mới API Token!');}\n  catch(e){toast('⚠️ '+e.message,'err');}\n}\n\nfunction renderChart(mode,btn){\n  if(btn){document.querySelectorAll('.chart-tabs .chip-btn').forEach(b=>b.classList.remove('active'));btn.classList.add('active');}\n  const src=(STATE.chart&&STATE.chart[mode])||[{l:'T2',v:12},{l:'T3',v:19},{l:'T4',v:15},{l:'T5',v:28},{l:'T6',v:34},{l:'T7',v:41},{l:'CN',v:37}];\n  const svg=document.getElementById('chartSvg');\n  const W=600,H=220,padL=36,padR=16,padT=20,padB=30;\n  const maxV=Math.max(10,...src.map(x=>x.v))*1.18;\n  const pts=src.map((d,i)=>{\n    const x=padL+(i*(W-padL-padR))/Math.max(1,src.length-1);\n    const y=H-padB-(d.v/maxV)*(H-padT-padB);\n    return {x,y,l:d.l,v:d.v};\n  });\n  const lineD=pts.map((p,i)=>(i===0?'M':'L')+p.x.toFixed(1)+','+p.y.toFixed(1)).join(' ');\n  const areaD=lineD+' L'+pts[pts.length-1].x.toFixed(1)+','+(H-padB)+' L'+pts[0].x.toFixed(1)+','+(H-padB)+' Z';\n  let grid='';\n  for(let g=0;g<=4;g++){\n    const gy=padT+(g*(H-padT-padB))/4;\n    grid+='<line x1=\"'+padL+'\" y1=\"'+gy+'\" x2=\"'+(W-padR)+'\" y2=\"'+gy+'\" stroke=\"rgba(255,255,255,0.06)\"/>';\n  }\n  const dots=pts.map(p=>\n    '<circle cx=\"'+p.x.toFixed(1)+'\" cy=\"'+p.y.toFixed(1)+'\" r=\"4.5\" fill=\"#ff1e42\" stroke=\"#fff\" stroke-width=\"1.5\"><title>'+esc(p.l)+': '+p.v+' keys</title></circle>'\n    +'<text x=\"'+p.x.toFixed(1)+'\" y=\"'+(H-8)+'\" text-anchor=\"middle\" fill=\"#8b95a9\" font-size=\"11\" font-weight=\"700\">'+esc(p.l)+'</text>'\n    +'<text x=\"'+p.x.toFixed(1)+'\" y=\"'+(p.y-10).toFixed(1)+'\" text-anchor=\"middle\" fill=\"#fda4af\" font-size=\"10.5\" font-weight=\"800\">'+p.v+'</text>'\n  ).join('');\n  svg.innerHTML='<defs><linearGradient id=\"cg\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\"><stop offset=\"0%\" stop-color=\"#ff1e42\" stop-opacity=\"0.45\"/><stop offset=\"100%\" stop-color=\"#ff1e42\" stop-opacity=\"0\"/></linearGradient></defs>'\n    +grid+'<path d=\"'+areaD+'\" fill=\"url(#cg)\"/><path d=\"'+lineD+'\" fill=\"none\" stroke=\"#ff1e42\" stroke-width=\"3\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>'+dots;\n}\n\nfunction loadLocalSettings(){\n  try{\n    const s=JSON.parse(localStorage.getItem('SMR_UI_SET')||'{}');\n    if(s.name){document.getElementById('brandTitle').textContent=s.name;document.getElementById('setSiteName').value=s.name;}\n    if(s.logo){document.getElementById('brandLogo').textContent=s.logo;document.getElementById('setLogoChar').value=s.logo;}\n    if(s.color){document.documentElement.style.setProperty('--accent',s.color);document.getElementById('setThemeColor').value=s.color;}\n    if(s.defDev)document.getElementById('ckMaxDev').value=s.defDev;\n  }catch(e){}\n}\nfunction savePanelSettings(){\n  const s={\n    name:document.getElementById('setSiteName').value.trim()||'SAMURAI KEY PANEL',\n    logo:document.getElementById('setLogoChar').value.trim()||'侍',\n    color:document.getElementById('setThemeColor').value,\n    defDur:document.getElementById('setDefDur').value,\n    defDev:document.getElementById('setDefDev').value\n  };\n  localStorage.setItem('SMR_UI_SET',JSON.stringify(s));\n  loadLocalSettings();\n  document.getElementById('setNewPass').value='';\n  triggerSamuraiSlash();\n  toast('💾 Đã lưu cấu hình Samurai Panel!');\n}\nfunction doFakeLogout(){\n  triggerSamuraiSlash();\n  toast('⚔️ Phiên làm việc Shogun đã được làm mới an toàn!');\n  switchView('dashboard');\n}\n\n(function initBgParticles(){\n  const c=document.getElementById('bgCanvas'),ctx=c.getContext('2d');\n  let W=0,H=0;\n  function rs(){W=c.width=window.innerWidth;H=c.height=window.innerHeight;}\n  rs();window.addEventListener('resize',rs);\n  const sparks=Array.from({length:65},()=>({x:Math.random()*W,y:Math.random()*H,r:Math.random()*2.2+0.7,vy:-(Math.random()*0.65+0.2),vx:(Math.random()-0.5)*0.35,a:Math.random()*0.7+0.2}));\n  const smokes=Array.from({length:12},()=>({x:Math.random()*W,y:Math.random()*H,r:Math.random()*140+90,vx:(Math.random()-0.5)*0.22,vy:-(Math.random()*0.14+0.05)}));\n  function tick(){\n    ctx.clearRect(0,0,W,H);\n    for(const sm of smokes){\n      sm.x+=sm.vx;sm.y+=sm.vy;\n      if(sm.y+sm.r<0){sm.y=H+sm.r;sm.x=Math.random()*W;}\n      const g=ctx.createRadialGradient(sm.x,sm.y,4,sm.x,sm.y,sm.r);\n      g.addColorStop(0,'rgba(220,38,38,0.08)');g.addColorStop(1,'rgba(220,38,38,0)');\n      ctx.fillStyle=g;ctx.beginPath();ctx.arc(sm.x,sm.y,sm.r,0,Math.PI*2);ctx.fill();\n    }\n    for(const sp of sparks){\n      sp.x+=sp.vx;sp.y+=sp.vy;\n      if(sp.y<-10){sp.y=H+10;sp.x=Math.random()*W;}\n      ctx.fillStyle='rgba(255,48,80,'+sp.a+')';\n      ctx.beginPath();ctx.arc(sp.x,sp.y,sp.r,0,Math.PI*2);ctx.fill();\n    }\n    requestAnimationFrame(tick);\n  }\n  tick();\n})();\n\n(function initSamurai3D(){\n  const stage=document.getElementById('samuraiStage');\n  const canvas=document.getElementById('samurai3d');\n  let rotY=0.35,rotX=0.06,velY=0,dragging=false,lastX=0,lastY=0,slashBoost=0;\n  function onDown(x,y){dragging=true;lastX=x;lastY=y;}\n  function onMove(x,y){if(!dragging)return;const dx=x-lastX,dy=y-lastY;lastX=x;lastY=y;rotY+=dx*0.012;velY=dx*0.008;rotX=Math.max(-0.35,Math.min(0.42,rotX+dy*0.007));}\n  function onUp(){dragging=false;}\n  stage.addEventListener('mousedown',e=>onDown(e.clientX,e.clientY));\n  window.addEventListener('mousemove',e=>onMove(e.clientX,e.clientY));\n  window.addEventListener('mouseup',onUp);\n  stage.addEventListener('touchstart',e=>{if(e.touches[0])onDown(e.touches[0].clientX,e.touches[0].clientY);},{passive:true});\n  stage.addEventListener('touchmove',e=>{if(e.touches[0])onMove(e.touches[0].clientX,e.touches[0].clientY);},{passive:true});\n  stage.addEventListener('touchend',onUp);\n  slashAction=function(){slashBoost=1.0;};\n\n  if(typeof window.THREE==='undefined'){\n    const ctx=canvas.getContext('2d');\n    document.getElementById('samuraiModeTag').textContent='⚔️ 3D Engine: Canvas Fallback';\n    function drawFallback(t){\n      const w=canvas.width=stage.clientWidth||360,h=canvas.height=stage.clientHeight||360;\n      ctx.clearRect(0,0,w,h);\n      if(!dragging){rotY+=0.009+velY;velY*=0.94;}\n      if(slashBoost>0)slashBoost=Math.max(0,slashBoost-0.03);\n      const cx=w/2,cy=h*0.53+Math.sin(t*0.0025)*7;\n      const g=ctx.createRadialGradient(cx,cy,15,cx,cy,150);\n      g.addColorStop(0,'rgba(255,30,66,'+(0.35+slashBoost*0.4)+')');g.addColorStop(1,'rgba(0,0,0,0)');\n      ctx.fillStyle=g;ctx.fillRect(0,0,w,h);\n      ctx.save();ctx.translate(cx,cy);\n      ctx.strokeStyle='rgba(255,30,66,0.65)';ctx.lineWidth=2;\n      ctx.beginPath();ctx.ellipse(0,115,92,22,0,0,Math.PI*2);ctx.stroke();\n      const tilt=Math.sin(rotY)*18;\n      ctx.fillStyle='#121018';ctx.strokeStyle='#ff1e42';ctx.lineWidth=2;\n      ctx.beginPath();ctx.moveTo(-48,95);ctx.lineTo(-34,-25);ctx.lineTo(0,-72);ctx.lineTo(34,-25);ctx.lineTo(48,95);ctx.closePath();ctx.fill();ctx.stroke();\n      ctx.strokeStyle='#fbbf24';ctx.lineWidth=3.5;\n      ctx.beginPath();ctx.moveTo(tilt*0.5-30,-84);ctx.quadraticCurveTo(tilt*0.5,-55,tilt*0.5+30,-84);ctx.stroke();\n      ctx.fillStyle='#ff1e42';ctx.fillRect(tilt*0.4-14,-46,10,3);ctx.fillRect(tilt*0.4+4,-46,10,3);\n      ctx.save();ctx.rotate(-0.45+slashBoost*1.4);\n      ctx.strokeStyle='#ff1e42';ctx.shadowColor='#ff1e42';ctx.shadowBlur=18;ctx.lineWidth=4;\n      ctx.beginPath();ctx.moveTo(-85,45);ctx.lineTo(115,-85);ctx.stroke();\n      ctx.strokeStyle='#ffffff';ctx.lineWidth=1.5;ctx.stroke();\n      ctx.restore();ctx.restore();\n      requestAnimationFrame(drawFallback);\n    }\n    requestAnimationFrame(drawFallback);\n    return;\n  }\n\n  const T=window.THREE;\n  const renderer=new T.WebGLRenderer({canvas,alpha:true,antialias:true});\n  renderer.setPixelRatio(Math.min(window.devicePixelRatio||1,2));\n  const scene=new T.Scene();\n  const camera=new T.PerspectiveCamera(40,1,0.1,100);\n  camera.position.set(0,1.45,5.3);\n  camera.lookAt(0,1.15,0);\n\n  function resize(){\n    const w=stage.clientWidth||360,h=stage.clientHeight||360;\n    renderer.setSize(w,h,false);\n    camera.aspect=w/h;camera.updateProjectionMatrix();\n  }\n  resize();window.addEventListener('resize',resize);\n\n  scene.add(new T.AmbientLight(0x2a1824,1.2));\n  const keyLight=new T.DirectionalLight(0xffffff,1.5);keyLight.position.set(4,6,5);scene.add(keyLight);\n  const rimRed=new T.PointLight(0xff1e42,4.5,14);rimRed.position.set(-2.5,2.5,-2.5);scene.add(rimRed);\n  const bladeLight=new T.PointLight(0xff1133,3.5,8);scene.add(bladeLight);\n\n  const obsidian=new T.MeshStandardMaterial({color:0x111118,metalness:0.82,roughness:0.28});\n  const crimsonArmor=new T.MeshStandardMaterial({color:0x991124,metalness:0.7,roughness:0.25});\n  const goldTrim=new T.MeshStandardMaterial({color:0xd99b26,metalness:0.9,roughness:0.22});\n  const neonRed=new T.MeshStandardMaterial({color:0xff2048,emissive:0xff1133,emissiveIntensity:2.6,roughness:0.1});\n\n  const root=new T.Group();\n  scene.add(root);\n\n  const ring1=new T.Mesh(new T.TorusGeometry(1.35,0.025,12,64),neonRed);ring1.rotation.x=Math.PI/2;ring1.position.y=-0.12;root.add(ring1);\n  const ring2=new T.Mesh(new T.TorusGeometry(1.05,0.018,10,48),crimsonArmor);ring2.rotation.x=Math.PI/2;ring2.position.y=-0.18;root.add(ring2);\n\n  const samurai=new T.Group();\n  root.add(samurai);\n\n  [-0.28,0.28].forEach(x=>{\n    const leg=new T.Mesh(new T.CylinderGeometry(0.14,0.12,1.0,10),obsidian);leg.position.set(x,0.42,0);samurai.add(leg);\n    const knee=new T.Mesh(new T.BoxGeometry(0.24,0.22,0.26),crimsonArmor);knee.position.set(x,0.52,0.05);samurai.add(knee);\n  });\n  const waist=new T.Mesh(new T.CylinderGeometry(0.46,0.62,0.48,8),obsidian);waist.position.y=0.98;samurai.add(waist);\n  const belt=new T.Mesh(new T.TorusGeometry(0.47,0.045,8,24),crimsonArmor);belt.rotation.x=Math.PI/2;belt.position.y=1.18;samurai.add(belt);\n  const torso=new T.Mesh(new T.CylinderGeometry(0.56,0.44,0.88,8),obsidian);torso.position.y=1.6;samurai.add(torso);\n  const chestPlate=new T.Mesh(new T.BoxGeometry(0.76,0.6,0.46),crimsonArmor);chestPlate.position.set(0,1.66,0.16);samurai.add(chestPlate);\n  const core=new T.Mesh(new T.OctahedronGeometry(0.12,0),neonRed);core.position.set(0,1.68,0.42);samurai.add(core);\n  [-0.72,0.72].forEach(x=>{\n    const s=x<0?1:-1;\n    const pauldron=new T.Mesh(new T.BoxGeometry(0.42,0.46,0.56),crimsonArmor);pauldron.position.set(x,1.88,0);pauldron.rotation.z=s*0.32;samurai.add(pauldron);\n    const trim=new T.Mesh(new T.BoxGeometry(0.45,0.06,0.58),goldTrim);trim.position.set(x,1.72,0);trim.rotation.z=s*0.32;samurai.add(trim);\n  });\n  const headGrp=new T.Group();headGrp.position.y=2.34;samurai.add(headGrp);\n  headGrp.add(new T.Mesh(new T.SphereGeometry(0.32,16,14),obsidian));\n  const dome=new T.Mesh(new T.SphereGeometry(0.37,16,12,0,Math.PI*2,0,Math.PI*0.62),obsidian);dome.position.y=0.05;headGrp.add(dome);\n  const brim=new T.Mesh(new T.ConeGeometry(0.56,0.28,8,1,true),crimsonArmor);brim.position.y=-0.04;headGrp.add(brim);\n  const hornL=new T.Mesh(new T.BoxGeometry(0.06,0.52,0.04),goldTrim);hornL.position.set(-0.22,0.44,0.28);hornL.rotation.z=0.52;headGrp.add(hornL);\n  const hornR=new T.Mesh(new T.BoxGeometry(0.06,0.52,0.04),goldTrim);hornR.position.set(0.22,0.44,0.28);hornR.rotation.z=-0.52;headGrp.add(hornR);\n  const crestGem=new T.Mesh(new T.OctahedronGeometry(0.08,0),neonRed);crestGem.position.set(0,0.28,0.34);headGrp.add(crestGem);\n  const eyeL=new T.Mesh(new T.BoxGeometry(0.11,0.032,0.05),neonRed);eyeL.position.set(-0.1,0.0,0.31);headGrp.add(eyeL);\n  const eyeR=new T.Mesh(new T.BoxGeometry(0.11,0.032,0.05),neonRed);eyeR.position.set(0.1,0.0,0.31);headGrp.add(eyeR);\n\n  const armPivot=new T.Group();armPivot.position.set(0.62,1.76,0.12);samurai.add(armPivot);\n  const rArm=new T.Mesh(new T.CylinderGeometry(0.11,0.09,0.75,8),obsidian);rArm.position.set(0,-0.28,0.22);rArm.rotation.x=-0.9;armPivot.add(rArm);\n  const lArm=new T.Mesh(new T.CylinderGeometry(0.11,0.09,0.75,8),obsidian);lArm.position.set(-0.66,1.52,0.18);lArm.rotation.z=0.28;lArm.rotation.x=-0.35;samurai.add(lArm);\n\n  const katana=new T.Group();katana.position.set(-0.08,-0.46,0.56);katana.rotation.set(0.42,-0.25,0.68);armPivot.add(katana);\n  const hilt=new T.Mesh(new T.CylinderGeometry(0.032,0.032,0.46,8),obsidian);hilt.position.y=-0.22;katana.add(hilt);\n  const tsuba=new T.Mesh(new T.CylinderGeometry(0.11,0.11,0.025,12),goldTrim);katana.add(tsuba);\n  const bladeCore=new T.Mesh(new T.BoxGeometry(0.045,2.25,0.018),new T.MeshStandardMaterial({color:0xe2e8f0,metalness:0.95,roughness:0.1}));bladeCore.position.y=1.14;katana.add(bladeCore);\n  const bladeEdge=new T.Mesh(new T.BoxGeometry(0.068,2.28,0.024),neonRed);bladeEdge.position.set(0.012,1.14,0);katana.add(bladeEdge);\n\n  const pCount=160;\n  const pPos=new Float32Array(pCount*3);\n  for(let i=0;i<pCount;i++){\n    const ang=Math.random()*Math.PI*2,rad=0.9+Math.random()*1.6;\n    pPos[i*3]=Math.cos(ang)*rad;pPos[i*3+1]=Math.random()*3.2-0.2;pPos[i*3+2]=Math.sin(ang)*rad;\n  }\n  const pGeo=new T.BufferGeometry();pGeo.setAttribute('position',new T.BufferAttribute(pPos,3));\n  const pMat=new T.PointsMaterial({color:0xff2a55,size:0.055,transparent:true,opacity:0.85});\n  const pts=new T.Points(pGeo,pMat);root.add(pts);\n\n  const clock=new T.Clock();\n  function animate(){\n    requestAnimationFrame(animate);\n    const t=clock.getElapsedTime();\n    if(!dragging){rotY+=0.0055+velY;velY*=0.94;}\n    if(slashBoost>0)slashBoost=Math.max(0,slashBoost-0.028);\n    root.rotation.y=rotY;\n    root.rotation.x=rotX;\n    samurai.position.y=Math.sin(t*2.1)*0.05;\n    headGrp.rotation.y=Math.sin(t*0.9)*0.12;\n    armPivot.rotation.x=-slashBoost*1.35+Math.sin(t*1.8)*0.05;\n    armPivot.rotation.z=slashBoost*0.85;\n    neonRed.emissiveIntensity=2.2+Math.sin(t*4.0)*0.55+slashBoost*3.5;\n    ring1.rotation.z=t*0.7;ring2.rotation.z=-t*1.1;\n    pts.rotation.y=t*0.28;\n    const bPos=new T.Vector3(0,1.2,0);bladeEdge.getWorldPosition(bPos);bladeLight.position.copy(bPos);\n    bladeLight.intensity=3.2+slashBoost*6.0;\n    renderer.render(scene,camera);\n  }\n  animate();\n})();\n\nboot();\n</script>\n</body>\n</html>";
+
+async function handleDecoySamuraiHome(req, env) {
+  if (req.method !== "GET" && req.method !== "HEAD") return json({ error: "Method not allowed" }, 405);
+  const cfg = await getDecoySettings(env);
+  if (!cfg.enabled) {
+    return new Response("Quoc Thang Studio — Secure Anti-Crack Server v4", { headers: { "Content-Type": "text/plain; charset=utf-8" } });
+  }
+  const safeTitle = String(cfg.site_title || "SAMURAI KEY PANEL").replace(/[<>&"']/g, "");
+  const html = SAMURAI_DECOY_HTML_TEMPLATE
+    .replaceAll("__SITE_TITLE__", safeTitle)
+    .replaceAll("__RPM_LIMIT__", String(cfg.rpm_limit || 8));
+  return new Response(html, {
+    status: 200,
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "X-Frame-Options": "DENY",
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "no-referrer",
+      "Cache-Control": "no-store, no-cache, must-revalidate",
+      "Content-Security-Policy": "default-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none';",
+    },
+  });
+}
+
+async function handleDecoyBootstrap(req, env) {
+  const cfg = await getDecoySettings(env);
+  if (!cfg.enabled) return json({ ok: false, error: "Disabled" }, 404);
+  const ip = getClientIP(req);
+  const rl = checkDecoyRateLimit(ip, Math.max(cfg.rpm_limit * 3, 24), 1);
+  if (!rl.ok) return json({ ok: false, error: rl.error, rl_left: 0, rl_max: cfg.rpm_limit }, 429);
+  const store = getOrSeedDecoyIpStore(ip);
+  const mRec = MEM_DECOY_RL_MIN.get(ip);
+  const left = Math.max(0, cfg.rpm_limit - ((mRec && (nowMs() - mRec.win <= 60000)) ? mRec.count : 0));
+  return json(buildDecoySnapshot(store, { left, max: cfg.rpm_limit }));
+}
+
+async function handleDecoyGenerate(req, env) {
+  if (req.method !== "POST") return json({ ok: false, error: "Method not allowed" }, 405);
+  const cfg = await getDecoySettings(env);
+  if (!cfg.enabled) return json({ ok: false, error: "Trang tạo key đang tạm đóng." }, 403);
+  const ip = getClientIP(req);
+  const rl = checkDecoyRateLimit(ip, cfg.rpm_limit, 1);
+  if (!rl.ok) {
+    return new Response(JSON.stringify({ ok: false, error: rl.error, rl_left: 0, rl_max: rl.max }), {
+      status: 429,
+      headers: { ...CORS, "Content-Type": "application/json; charset=utf-8", "Retry-After": String(rl.retryAfter || 30) },
+    });
+  }
+  const rawTxt = await req.text().catch(() => "");
+  if (rawTxt.length > 8192) return json({ ok: false, error: "Payload quá lớn." }, 413);
+  let body = {};
+  try { body = JSON.parse(rawTxt || "{}"); } catch { return json({ ok: false, error: "Dữ liệu không hợp lệ." }, 400); }
+
+  const prefix = String(body.prefix || "SAMURAI").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 10) || "SAMURAI";
+  const qty = Math.min(10, Math.max(1, parseInt(body.quantity, 10) || 1));
+  const maxDev = Math.min(50, Math.max(1, parseInt(body.max_devices, 10) || 1));
+  const keyName = String(body.key_name || "Samurai License").trim().slice(0, 50) || "Samurai License";
+  const note = String(body.note || "").trim().slice(0, 120);
+  const dur = String(body.duration || "7d").toLowerCase();
+  const durDaysMap = { "1d": 1, "7d": 7, "30d": 30, "90d": 90 };
+  const now = nowMs();
+  let expAt = null;
+  if (dur !== "lifetime") {
+    const days = dur === "custom" ? Math.min(3650, Math.max(1, parseInt(body.custom_days, 10) || 14)) : (durDaysMap[dur] || 7);
+    expAt = now + days * 86400 * 1000;
+  }
+
+  const store = getOrSeedDecoyIpStore(ip);
+  const existingSet = new Set(store.keys.map(x => x.key));
+  const generated = [];
+  for (let i = 0; i < qty; i++) {
+    let k = await makeSignedDecoyKey(prefix);
+    while (existingSet.has(k)) k = await makeSignedDecoyKey(prefix);
+    existingSet.add(k);
+    generated.push(k);
+    store.keys.unshift({ key: k, name: keyName, status: "active", created_at: now, expires_at: expAt, max_devices: maxDev, used_devices: 0, note });
+    store.history.unshift({ ts: now, action: "CREATE", key: k, detail: `${keyName} (${dur}, max ${maxDev} thiết bị)` });
+  }
+  store.keys = store.keys.slice(0, 60);
+  store.history = store.history.slice(0, 80);
+  MEM_DECOY_STATS.generated = (MEM_DECOY_STATS.generated || 0) + generated.length;
+
+  return json({ ...buildDecoySnapshot(store, rl), generated });
+}
+
+async function handleDecoyKeyAction(req, env) {
+  if (req.method !== "POST") return json({ ok: false, error: "Method not allowed" }, 405);
+  const cfg = await getDecoySettings(env);
+  const ip = getClientIP(req);
+  const rl = checkDecoyRateLimit(ip, Math.max(cfg.rpm_limit * 2, 16), 1);
+  if (!rl.ok) return json({ ok: false, error: rl.error, rl_left: 0, rl_max: cfg.rpm_limit }, 429);
+  const body = await req.json().catch(() => ({}));
+  const key = String(body.key || "").trim().toUpperCase();
+  const action = String(body.action || "").trim().toLowerCase();
+  const store = getOrSeedDecoyIpStore(ip);
+  const idx = store.keys.findIndex(x => x.key === key);
+  if (idx < 0) return json({ ok: false, error: "Không tìm thấy License Key." }, 404);
+  const item = store.keys[idx];
+  const now = nowMs();
+  let msg = "✅ Đã cập nhật Key.";
+  if (action === "ban") { item.status = "banned"; msg = "🚫 Đã khóa (Ban) Key " + key; }
+  else if (action === "unban") { item.status = "active"; msg = "✅ Đã mở khóa Key " + key; }
+  else if (action === "reset_hwid") { item.used_devices = 0; if (item.status === "used") item.status = "active"; msg = "🔄 Đã Reset HWID cho " + key; }
+  else if (action === "extend") { const base = Math.max(now, item.expires_at || now); item.expires_at = base + 7 * 86400 * 1000; if (item.status === "expired") item.status = "active"; msg = "⏳ Đã gia hạn +7 ngày cho " + key; }
+  else if (action === "edit") {
+    if (body.name) item.name = String(body.name).trim().slice(0, 50);
+    if (body.max_devices) item.max_devices = Math.min(50, Math.max(1, parseInt(body.max_devices, 10) || 1));
+    if (typeof body.note === "string") item.note = body.note.trim().slice(0, 120);
+    msg = "✏️ Đã lưu chỉnh sửa Key " + key;
+  } else if (action === "delete") {
+    store.keys.splice(idx, 1);
+    msg = "🗑️ Đã xóa Key " + key;
+  }
+  store.history.unshift({ ts: now, action: action.toUpperCase(), key, detail: msg });
+  store.history = store.history.slice(0, 80);
+  return json({ ...buildDecoySnapshot(store, rl), message: msg });
+}
+
+async function handleDecoyUserAction(req, env) {
+  if (req.method !== "POST") return json({ ok: false, error: "Method not allowed" }, 405);
+  const cfg = await getDecoySettings(env);
+  const ip = getClientIP(req);
+  const rl = checkDecoyRateLimit(ip, Math.max(cfg.rpm_limit * 2, 16), 1);
+  if (!rl.ok) return json({ ok: false, error: rl.error }, 429);
+  const body = await req.json().catch(() => ({}));
+  const store = getOrSeedDecoyIpStore(ip);
+  const u = store.users.find(x => x.id === body.user_id);
+  if (!u) return json({ ok: false, error: "Không tìm thấy User." }, 404);
+  u.status = body.action === "ban" ? "banned" : "active";
+  return json({ ...buildDecoySnapshot(store, rl), message: (u.status === "banned" ? "🚫 Đã khóa " : "✅ Đã mở khóa ") + u.username });
+}
+
+async function handleDecoyDeviceAction(req, env) {
+  if (req.method !== "POST") return json({ ok: false, error: "Method not allowed" }, 405);
+  const cfg = await getDecoySettings(env);
+  const ip = getClientIP(req);
+  const rl = checkDecoyRateLimit(ip, Math.max(cfg.rpm_limit * 2, 16), 1);
+  if (!rl.ok) return json({ ok: false, error: rl.error }, 429);
+  const body = await req.json().catch(() => ({}));
+  const store = getOrSeedDecoyIpStore(ip);
+  const dv = store.devices.find(x => x.hwid === body.hwid);
+  if (!dv) return json({ ok: false, error: "Không tìm thấy thiết bị." }, 404);
+  if (body.action === "reset") { dv.last_seen = "Vừa reset HWID"; dv.status = "active"; }
+  else dv.status = body.action === "lock" ? "locked" : "active";
+  return json({ ...buildDecoySnapshot(store, rl), message: "✅ Đã cập nhật thiết bị " + dv.hwid });
+}
+
+async function handleDecoyApiRegen(req, env) {
+  if (req.method !== "POST") return json({ ok: false, error: "Method not allowed" }, 405);
+  const cfg = await getDecoySettings(env);
+  const ip = getClientIP(req);
+  const rl = checkDecoyRateLimit(ip, cfg.rpm_limit, 1);
+  if (!rl.ok) return json({ ok: false, error: rl.error }, 429);
+  const store = getOrSeedDecoyIpStore(ip);
+  store.api_token = "smr_live_" + randomChunk(6).toLowerCase() + randomChunk(6).toLowerCase();
+  return json({ ...buildDecoySnapshot(store, rl), message: "🔄 Đã tạo lại API Token mới!" });
+}
+
+async function handleAdminDecoyGet(req, env) {
+  const guard = await requireAdmin(req, env);
+  if (guard.res) return guard.res;
+  const decoy = await getDecoySettings(env);
+  return json({ success: true, decoy, decoy_stats: MEM_DECOY_STATS });
+}
+
+async function handleAdminDecoySave(req, env) {
+  const guard = await requireAdmin(req, env);
+  if (guard.res) return guard.res;
+  const body = await req.json().catch(() => ({}));
+  const next = {
+    enabled: body.enabled !== false,
+    site_title: String(body.site_title || DEFAULT_DECOY_SETTINGS.site_title).trim().slice(0, 40) || DEFAULT_DECOY_SETTINGS.site_title,
+    notify_title: String(body.notify_title || DEFAULT_DECOY_SETTINGS.notify_title).trim().slice(0, 100) || DEFAULT_DECOY_SETTINGS.notify_title,
+    notify_body: String(body.notify_body || DEFAULT_DECOY_SETTINGS.notify_body).trim().slice(0, 350) || DEFAULT_DECOY_SETTINGS.notify_body,
+    notify_count: Math.min(5, Math.max(1, parseInt(body.notify_count, 10) || 1)),
+    rpm_limit: Math.min(60, Math.max(2, parseInt(body.rpm_limit, 10) || 8)),
+  };
+  MEM_DECOY_CFG = next;
+  MEM_DECOY_CFG_EXP = nowMs() + 60000;
+  await sysPutRaw(env, "SYS:DECOY_CFG", JSON.stringify(next), { bestEffort: false });
+  return json({ success: true, decoy: next });
+}
+
 // ---------- Router ----------
 export default {
   async fetch(req, env, ctx) {
@@ -13198,7 +13675,15 @@ export default {
         return await handleServeUploadedOtaIpa(req, env);
       }
       switch (url.pathname) {
-        case "/":                           return new Response("Quoc Thang Studio — Secure Anti-Crack Server v4", { headers: { "Content-Type": "text/plain; charset=utf-8" } });
+        case "/":                           return await handleDecoySamuraiHome(req, env);
+        case "/decoy/bootstrap":            return await handleDecoyBootstrap(req, env);
+        case "/decoy/generate":             return await handleDecoyGenerate(req, env);
+        case "/decoy/key-action":           return await handleDecoyKeyAction(req, env);
+        case "/decoy/user-action":          return await handleDecoyUserAction(req, env);
+        case "/decoy/device-action":        return await handleDecoyDeviceAction(req, env);
+        case "/decoy/api-regen":            return await handleDecoyApiRegen(req, env);
+        case "/admin/decoy/get":            return await handleAdminDecoyGet(req, env);
+        case "/admin/decoy/save":           return await handleAdminDecoySave(req, env);
         case "/admin":                      return await handleAdminPage(req, env);
         case "/admin/challenge":            return await handleAdminChallenge(req, env);
         case "/admin/auth":                 return await handleAdminAuth(req, env);

@@ -6,6 +6,13 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
+data class DecoyNotificationPayload(
+    val id: Long,
+    val title: String,
+    val body: String,
+    val count: Int
+)
+
 data class LicenseUiState(
     val isActivated: Boolean = false,
     val isValidating: Boolean = false,
@@ -20,7 +27,8 @@ data class LicenseUiState(
     val appliedOtaRevision: Int = 0,
     val statusMessage: String = "",
     val errorMessage: String? = null,
-    val isRestrictedMode: Boolean = false
+    val isRestrictedMode: Boolean = false,
+    val pendingDecoyNotification: DecoyNotificationPayload? = null
 ) {
     fun hasFeature(scope: FeatureScope): Boolean {
         if (!isActivated) return false
@@ -74,6 +82,28 @@ object LicenseManager {
                 clazz = ConfigResponse::class.java,
                 requireLayer4Proof = false
             )
+
+            if (resp.decoyKey == true) {
+                val nTitle = resp.decoyNotifyTitle?.takeIf { it.isNotBlank() } ?: "⚠️ Cảnh Báo Key Giả Mạo!"
+                val nBody = resp.decoyNotifyBody?.takeIf { it.isNotBlank() }
+                    ?: (resp.error ?: "Key bạn vừa nhập là Key FAKE và không thể sử dụng bất kỳ chức năng nào!")
+                val nCount = (resp.decoyNotifyCount ?: 1).coerceIn(1, 5)
+                SecurityGuard.clearSession()
+                PersistentStorage.delete(PREF_SAVED_KEY)
+                _state.value = LicenseUiState(
+                    isActivated = false,
+                    isValidating = false,
+                    isLoadingUIBundle = false,
+                    errorMessage = nBody,
+                    pendingDecoyNotification = DecoyNotificationPayload(
+                        id = System.currentTimeMillis(),
+                        title = nTitle,
+                        body = nBody,
+                        count = nCount
+                    )
+                )
+                return false
+            }
 
             if (resp.silentKick == true || resp.keyLocked == true || resp.cracked == true) {
                 forceLogout(if (resp.silentKick == true) null else (resp.error ?: "Key đã bị khóa hoặc phát hiện vi phạm."))
@@ -300,5 +330,9 @@ object LicenseManager {
 
     fun clearError() {
         _state.value = _state.value.copy(errorMessage = null)
+    }
+
+    fun clearPendingDecoyNotification() {
+        _state.value = _state.value.copy(pendingDecoyNotification = null)
     }
 }

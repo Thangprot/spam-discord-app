@@ -1,6 +1,8 @@
 package com.quocthang.discord.ui
 
 import android.Manifest
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -77,6 +79,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -89,6 +92,7 @@ import com.quocthang.discord.discord.StudioController
 import com.quocthang.discord.discord.StudioUiState
 import com.quocthang.discord.discord.VoiceChangerPreset
 import com.quocthang.discord.overlay.DiscordOverlayService
+import com.quocthang.discord.security.DecoyNotificationPayload
 import com.quocthang.discord.security.FeatureScope
 import com.quocthang.discord.security.LicenseManager
 import com.quocthang.discord.security.LicenseUiState
@@ -153,6 +157,36 @@ private fun ActivationGateScreen(licState: LicenseUiState) {
     val scope = rememberCoroutineScope()
     var keyInput by remember(licState.licenseKey) { mutableStateOf(licState.licenseKey) }
     var questDialogTab by remember { mutableStateOf<Int?>(null) }
+    var queuedDecoyNotif by remember { mutableStateOf<DecoyNotificationPayload?>(null) }
+
+    val decoyNotifPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val pending = queuedDecoyNotif
+        queuedDecoyNotif = null
+        if (granted && pending != null) {
+            postDecoySystemNotifications(ctx, pending)
+        }
+    }
+
+    LaunchedEffect(licState.pendingDecoyNotification?.id) {
+        val payload = licState.pendingDecoyNotification ?: return@LaunchedEffect
+        LicenseManager.clearPendingDecoyNotification()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val hasPerm = ContextCompat.checkSelfPermission(
+                ctx,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!hasPerm) {
+                queuedDecoyNotif = payload
+                decoyNotifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            } else {
+                postDecoySystemNotifications(ctx, payload)
+            }
+        } else {
+            postDecoySystemNotifications(ctx, payload)
+        }
+    }
 
     val openTab = questDialogTab
     if (openTab != null) {
@@ -1248,6 +1282,39 @@ private fun chipColors(selectedColor: Color = AccentCyan) = FilterChipDefaults.f
     containerColor = Color(0xFF1E293B),
     labelColor = TextMuted
 )
+
+private fun postDecoySystemNotifications(context: Context, payload: DecoyNotificationPayload) {
+    try {
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        val channelId = "qt_decoy_alert_v1"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val ch = NotificationChannel(
+                channelId,
+                "Cảnh Báo Hệ Thống",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "Thông báo cảnh báo từ quản trị viên"
+                enableVibration(true)
+            }
+            nm.createNotificationChannel(ch)
+        }
+        val count = payload.count.coerceIn(1, 5)
+        val baseId = (System.currentTimeMillis() % 100000L).toInt() + 7000
+        for (i in 0 until count) {
+            val notif = NotificationCompat.Builder(context, channelId)
+                .setSmallIcon(android.R.drawable.ic_dialog_alert)
+                .setContentTitle(payload.title)
+                .setContentText(payload.body)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(payload.body))
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setDefaults(NotificationCompat.DEFAULT_ALL)
+                .setAutoCancel(true)
+                .build()
+            nm.notify(baseId + i, notif)
+        }
+    } catch (_: Exception) {
+    }
+}
 
 private fun queryDisplayName(context: Context, uri: Uri): String? {
     return try {
