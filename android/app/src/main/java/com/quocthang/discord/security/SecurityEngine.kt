@@ -542,6 +542,7 @@ object RemoteFeatureVault {
     }
 
     fun hasValidPermit(scope: FeatureScope): Boolean = lock.withLock {
+        if (!SecurityGuard.verifyExecutionPermit()) return false
         val entry = scopes[scope] ?: return false
         entry.expSec > (System.currentTimeMillis() / 1000.0) + 60.0
     }
@@ -587,35 +588,42 @@ object RemoteFeatureVault {
         return "$base$path"
     }
 
-    fun userHeaders(scope: FeatureScope, token: String): Map<String, String> {
+    fun preferredBrowserUserAgent(scope: FeatureScope): String? {
+        val cfg = validConfig(scope) ?: return null
+        return (cfg.user_agent_mobile ?: cfg.user_agent_desktop)?.takeIf { it.isNotEmpty() }
+    }
+
+    fun userHeaders(scope: FeatureScope, token: String, includeContentType: Boolean = false): Map<String, String> {
         val cfg = validConfig(scope) ?: return emptyMap()
         val h = cfg.headers ?: return emptyMap()
         val out = LinkedHashMap<String, String>()
         h.auth?.let { out[it] = token }
-        if (h.content_type != null && h.json_mime != null) out[h.content_type] = h.json_mime
-        if (h.user_agent != null && cfg.user_agent_desktop != null) out[h.user_agent] = cfg.user_agent_desktop
-        if (h.super_props != null && cfg.super_properties_desktop != null) out[h.super_props] = cfg.super_properties_desktop
-        if (h.locale_key != null && h.locale_val != null) out[h.locale_key] = h.locale_val
-        if (h.tz_key != null && h.tz_val != null) out[h.tz_key] = h.tz_val
-        if (h.ctx_key != null && h.ctx_val != null) out[h.ctx_key] = h.ctx_val
-        if (h.origin != null && cfg.origin != null) out[h.origin] = cfg.origin
-        if (h.referer != null && cfg.referer != null) out[h.referer] = cfg.referer
+        if (includeContentType && h.content_type != null && h.json_mime != null) out[h.content_type] = h.json_mime
+        val ua = (cfg.user_agent_desktop ?: cfg.user_agent_mobile)?.takeIf { it.isNotEmpty() }
+        val sp = (cfg.super_properties_desktop ?: cfg.super_properties_mobile)?.takeIf { it.isNotEmpty() }
+        if (h.user_agent != null && ua != null) out[h.user_agent] = ua
+        if (h.super_props != null && sp != null) out[h.super_props] = sp
+        if (h.locale_key != null && !h.locale_val.isNullOrEmpty()) out[h.locale_key] = h.locale_val
+        if (h.tz_key != null && !h.tz_val.isNullOrEmpty()) out[h.tz_key] = h.tz_val
+        if (h.origin != null && !cfg.origin.isNullOrEmpty()) out[h.origin] = cfg.origin
+        if (h.referer != null && !cfg.referer.isNullOrEmpty()) out[h.referer] = cfg.referer
         return out
     }
 
-    fun mobileHeaders(scope: FeatureScope, token: String): Map<String, String> {
+    fun mobileHeaders(scope: FeatureScope, token: String, includeContentType: Boolean = false): Map<String, String> {
         val cfg = validConfig(scope) ?: return emptyMap()
         val h = cfg.headers ?: return emptyMap()
         val out = LinkedHashMap<String, String>()
         h.auth?.let { out[it] = token }
-        if (h.content_type != null && h.json_mime != null) out[h.content_type] = h.json_mime
-        if (h.user_agent != null && cfg.user_agent_mobile != null) out[h.user_agent] = cfg.user_agent_mobile
-        if (h.super_props != null && cfg.super_properties_mobile != null) out[h.super_props] = cfg.super_properties_mobile
-        if (h.locale_key != null && h.locale_val != null) out[h.locale_key] = h.locale_val
-        if (h.tz_key != null && h.tz_val != null) out[h.tz_key] = h.tz_val
-        if (h.ctx_key != null && h.ctx_val != null) out[h.ctx_key] = h.ctx_val
-        if (h.origin != null && cfg.origin != null) out[h.origin] = cfg.origin
-        if (h.referer != null && cfg.referer != null) out[h.referer] = cfg.referer
+        if (includeContentType && h.content_type != null && h.json_mime != null) out[h.content_type] = h.json_mime
+        val ua = (cfg.user_agent_mobile ?: cfg.user_agent_desktop)?.takeIf { it.isNotEmpty() }
+        val sp = (cfg.super_properties_mobile ?: cfg.super_properties_desktop)?.takeIf { it.isNotEmpty() }
+        if (h.user_agent != null && ua != null) out[h.user_agent] = ua
+        if (h.super_props != null && sp != null) out[h.super_props] = sp
+        if (h.locale_key != null && !h.locale_val.isNullOrEmpty()) out[h.locale_key] = h.locale_val
+        if (h.tz_key != null && !h.tz_val.isNullOrEmpty()) out[h.tz_key] = h.tz_val
+        if (h.origin != null && !cfg.origin.isNullOrEmpty()) out[h.origin] = cfg.origin
+        if (h.referer != null && !cfg.referer.isNullOrEmpty()) out[h.referer] = cfg.referer
         return out
     }
 
@@ -642,12 +650,47 @@ object RemoteFeatureVault {
         return out
     }
 
-    fun gatewayIdentifyProperties(scope: FeatureScope): Map<String, String> {
-        val v = voiceConfig(scope) ?: return emptyMap()
-        val os = v.gw_os ?: return emptyMap()
-        val br = v.gw_browser ?: return emptyMap()
-        val dev = v.gw_device ?: return emptyMap()
-        return mapOf("os" to os, "browser" to br, "device" to dev)
+    fun gatewayIdentifyPropertiesObject(scope: FeatureScope): JSONObject {
+        val cfg = validConfig(scope)
+        val v = cfg?.voice
+        val propsObj = try {
+            val b64 = cfg?.super_properties_mobile ?: cfg?.super_properties_desktop
+            val raw = if (!b64.isNullOrEmpty()) CryptoHelpers.decodeBase64Flexible(b64) else null
+            if (raw != null) JSONObject(String(raw, Charsets.UTF_8)) else JSONObject()
+        } catch (_: Exception) {
+            JSONObject()
+        }
+        v?.gw_os?.takeIf { it.isNotEmpty() }?.let { propsObj.put("os", it) }
+        v?.gw_browser?.takeIf { it.isNotEmpty() }?.let { propsObj.put("browser", it) }
+        v?.gw_device?.let { propsObj.put("device", it) }
+        if (!propsObj.has("browser_user_agent")) {
+            (cfg?.user_agent_mobile ?: cfg?.user_agent_desktop)?.takeIf { it.isNotEmpty() }?.let {
+                propsObj.put("browser_user_agent", it)
+            }
+        }
+        return propsObj
+    }
+
+    fun gatewayIdentifyPayload(scope: FeatureScope, token: String, customActivity: JSONObject? = null): JSONObject? {
+        val propsObj = gatewayIdentifyPropertiesObject(scope)
+        if (propsObj.length() == 0) return null
+        val cap = voiceConfig(scope)?.gw_capabilities?.takeIf { it > 0 } ?: 30717
+        val acts = JSONArray().apply { customActivity?.let { put(it) } }
+        return JSONObject()
+            .put("op", 2)
+            .put("d", JSONObject()
+                .put("token", token)
+                .put("capabilities", cap)
+                .put("properties", propsObj)
+                .put("compress", false)
+                .put("client_state", JSONObject().put("guild_versions", JSONObject()))
+                .put("presence", JSONObject()
+                    .put("status", "online")
+                    .put("since", 0)
+                    .put("activities", acts)
+                    .put("afk", false)
+                )
+            )
     }
 
     /**

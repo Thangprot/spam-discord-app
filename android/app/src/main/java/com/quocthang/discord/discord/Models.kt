@@ -21,8 +21,30 @@ data class DiscordAccount(
         }
 
     companion object {
+        fun sanitizeToken(raw: String): String {
+            var s = raw
+                .replace("\uFEFF", "")
+                .replace("\u200B", "")
+                .replace("\u200C", "")
+                .replace("\u200D", "")
+                .trim()
+            while ((s.startsWith("\"") && s.endsWith("\"")) || (s.startsWith("'") && s.endsWith("'"))) {
+                s = s.substring(1, s.length - 1).trim()
+            }
+            if (s.startsWith("authorization:", ignoreCase = true)) {
+                s = s.substring("authorization:".length).trim()
+            }
+            if (s.startsWith("bearer ", ignoreCase = true)) {
+                s = s.substring("bearer ".length).trim()
+            }
+            while ((s.startsWith("\"") && s.endsWith("\"")) || (s.startsWith("'") && s.endsWith("'"))) {
+                s = s.substring(1, s.length - 1).trim()
+            }
+            return s.trim()
+        }
+
         fun extractUserId(token: String): String? {
-            val first = token.trim().split(".").firstOrNull() ?: return null
+            val first = sanitizeToken(token).split(".").firstOrNull() ?: return null
             if (first.isEmpty()) return null
             return try {
                 var b64 = first.replace('-', '+').replace('_', '/')

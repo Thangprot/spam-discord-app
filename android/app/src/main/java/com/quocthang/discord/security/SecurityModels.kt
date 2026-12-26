@@ -64,6 +64,7 @@ data class RemoteVoiceDTO(
     val gw_os: String? = null,
     val gw_browser: String? = null,
     val gw_device: String? = null,
+    val gw_capabilities: Int? = null,
     val audio_codec: String? = null,
     val video_codec: String? = null,
     val audio_pt: Int? = null,

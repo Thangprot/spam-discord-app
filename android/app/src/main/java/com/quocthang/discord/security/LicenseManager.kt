@@ -32,7 +32,12 @@ data class LicenseUiState(
 ) {
     fun hasFeature(scope: FeatureScope): Boolean {
         if (!isActivated) return false
+        if (scope == FeatureScope.SUPPORT) return true
         if (allowedFeatures.contains("all")) return true
+        if (scope == FeatureScope.TOKENS) {
+            val tokenScopes = setOf("tokens", "spam", "voice", "music", "live_mic", "fake_game", "user_nuke")
+            return allowedFeatures.any { it in tokenScopes }
+        }
         return allowedFeatures.contains(scope.raw)
     }
 

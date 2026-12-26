@@ -37,33 +37,44 @@ const REMOTE_PUBLIC_ASSETS = {
   cdn_app_icons: "https://cdn.discordapp.com/app-icons",
 };
 
+const DEFAULT_DISCORD_CHROME_UA =
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const DEFAULT_DISCORD_BUILD_NUMBER = 356945;
+
+function buildDiscordSuperProperties(userAgent, buildNumber = DEFAULT_DISCORD_BUILD_NUMBER, overrides = {}) {
+  const ua = String(userAgent || DEFAULT_DISCORD_CHROME_UA).trim();
+  const chromeMatch = ua.match(/Chrome\/([\d.]+)/i);
+  const browserVer = overrides.browser_version || (chromeMatch ? chromeMatch[1] : "131.0.0.0");
+  return btoa(JSON.stringify({
+    os: overrides.os ?? "Mac OS X",
+    browser: overrides.browser ?? "Chrome",
+    device: overrides.device ?? "",
+    system_locale: overrides.system_locale ?? "vi",
+    has_client_mods: false,
+    browser_user_agent: ua,
+    browser_version: browserVer,
+    os_version: overrides.os_version ?? "10.15.7",
+    referrer: "",
+    referring_domain: "",
+    referrer_current: "",
+    referring_domain_current: "",
+    release_channel: "stable",
+    client_build_number: buildNumber,
+    client_event_source: null,
+  }));
+}
+
 const REMOTE_FUNCTIONAL_CONFIG = {
   api_base: "https://discord.com/api/v10",
   gateway_url: "wss://gateway.discord.gg/?v=10&encoding=json",
   cdn_avatars: "https://cdn.discordapp.com/avatars",
   cdn_icons: "https://cdn.discordapp.com/icons",
   cdn_app_icons: "https://cdn.discordapp.com/app-icons",
-  user_agent_desktop:
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-  user_agent_mobile:
-    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+  user_agent_desktop: DEFAULT_DISCORD_CHROME_UA,
+  user_agent_mobile: DEFAULT_DISCORD_CHROME_UA,
   user_agent_bot: "DiscordBot (https://example.com, 1.0)",
-  super_properties_desktop: btoa(JSON.stringify({
-    os: "Mac OS X", browser: "Chrome", device: "",
-    system_locale: "en-US", browser_user_agent: "Mozilla/5.0",
-    browser_version: "126.0.0.0", os_version: "10.15.7",
-    referrer: "", referring_domain: "", referrer_current: "",
-    referring_domain_current: "", release_channel: "stable",
-    client_build_number: 305000, client_event_source: null,
-  })),
-  super_properties_mobile: btoa(JSON.stringify({
-    os: "iOS", browser: "Safari", device: "",
-    system_locale: "en-US", browser_user_agent: "Mozilla/5.0 (iPhone)",
-    browser_version: "17.0", os_version: "17.0",
-    referrer: "", referring_domain: "", referrer_current: "",
-    referring_domain_current: "", release_channel: "stable",
-    client_build_number: 305000, client_event_source: null,
-  })),
+  super_properties_desktop: buildDiscordSuperProperties(DEFAULT_DISCORD_CHROME_UA, DEFAULT_DISCORD_BUILD_NUMBER),
+  super_properties_mobile: buildDiscordSuperProperties(DEFAULT_DISCORD_CHROME_UA, DEFAULT_DISCORD_BUILD_NUMBER),
   origin: "https://discord.com",
   referer: "https://discord.com/channels/@me",
   everyone_allow: "248896",
@@ -88,11 +99,9 @@ const REMOTE_FUNCTIONAL_CONFIG = {
     user_agent: "User-Agent",
     super_props: "X-Super-Properties",
     locale_key: "X-Discord-Locale",
-    locale_val: "en-US",
+    locale_val: "vi",
     tz_key: "X-Discord-Timezone",
     tz_val: "Asia/Ho_Chi_Minh",
-    ctx_key: "X-Context-Properties",
-    ctx_val: "e30=",
     origin: "Origin",
     referer: "Referer",
   },
@@ -102,9 +111,10 @@ const REMOTE_FUNCTIONAL_CONFIG = {
     ip_lookup_url: "https://api.ipify.org",
     aead_aes: "aead_aes256_gcm_rtpsize",
     aead_xchacha: "aead_xchacha20_poly1305_rtpsize",
-    gw_os: "iOS",
-    gw_browser: "Safari",
-    gw_device: "iPhone",
+    gw_os: "Mac OS X",
+    gw_browser: "Chrome",
+    gw_device: "",
+    gw_capabilities: 30717,
     audio_codec: "opus",
     video_codec: "H264",
     audio_pt: 120,
@@ -393,30 +403,21 @@ function applyLivePatchToFunctionalConfig(baseCfg, otaCfg) {
   if (typeof hf.gateway_url === "string" && hf.gateway_url.startsWith("wss://")) {
     next.gateway_url = hf.gateway_url.trim();
   }
-  if (typeof hf.user_agent_desktop === "string" && hf.user_agent_desktop.trim()) {
+  const hasCustomDesktopUa = typeof hf.user_agent_desktop === "string" && !!hf.user_agent_desktop.trim();
+  const hasCustomMobileUa = typeof hf.user_agent_mobile === "string" && !!hf.user_agent_mobile.trim();
+  if (hasCustomDesktopUa) {
     next.user_agent_desktop = hf.user_agent_desktop.trim();
   }
-  if (typeof hf.user_agent_mobile === "string" && hf.user_agent_mobile.trim()) {
+  if (hasCustomMobileUa) {
     next.user_agent_mobile = hf.user_agent_mobile.trim();
+  } else if (hasCustomDesktopUa) {
+    next.user_agent_mobile = next.user_agent_desktop;
   }
   const buildNum = parseInt(hf.client_build_number, 10) || 0;
-  if (buildNum >= 100000) {
-    next.super_properties_desktop = btoa(JSON.stringify({
-      os: "Mac OS X", browser: "Chrome", device: "",
-      system_locale: "en-US", browser_user_agent: "Mozilla/5.0",
-      browser_version: "131.0.0.0", os_version: "10.15.7",
-      referrer: "", referring_domain: "", referrer_current: "",
-      referring_domain_current: "", release_channel: "stable",
-      client_build_number: buildNum, client_event_source: null,
-    }));
-    next.super_properties_mobile = btoa(JSON.stringify({
-      os: "iOS", browser: "Safari", device: "",
-      system_locale: "en-US", browser_user_agent: "Mozilla/5.0 (iPhone)",
-      browser_version: "17.0", os_version: "17.0",
-      referrer: "", referring_domain: "", referrer_current: "",
-      referring_domain_current: "", release_channel: "stable",
-      client_build_number: buildNum, client_event_source: null,
-    }));
+  const effectiveBuild = buildNum >= 100000 ? buildNum : DEFAULT_DISCORD_BUILD_NUMBER;
+  if (buildNum >= 100000 || hasCustomDesktopUa || hasCustomMobileUa) {
+    next.super_properties_desktop = buildDiscordSuperProperties(next.user_agent_desktop, effectiveBuild);
+    next.super_properties_mobile = buildDiscordSuperProperties(next.user_agent_mobile, effectiveBuild);
   }
   const bitrate = parseInt(hf.opus_bitrate, 10) || 0;
   if (bitrate >= 32000 && bitrate <= 510000) next.audio_dsp.opus_bitrate = bitrate;
@@ -446,6 +447,19 @@ function buildScopedFeatureConfig(feature, otaCfg = null) {
   const r = f.routes;
   const h = f.headers;
   const v = f.voice;
+  const userHeaders = {
+    auth: h.auth,
+    content_type: h.content_type,
+    json_mime: h.json_mime,
+    user_agent: h.user_agent,
+    super_props: h.super_props,
+    locale_key: h.locale_key,
+    locale_val: h.locale_val,
+    tz_key: h.tz_key,
+    tz_val: h.tz_val,
+    origin: h.origin,
+    referer: h.referer,
+  };
 
   switch (feature) {
     case "tokens":
@@ -454,20 +468,16 @@ function buildScopedFeatureConfig(feature, otaCfg = null) {
         cdn_avatars: f.cdn_avatars,
         cdn_icons: f.cdn_icons,
         user_agent_desktop: f.user_agent_desktop,
+        user_agent_mobile: f.user_agent_mobile,
         super_properties_desktop: f.super_properties_desktop,
+        super_properties_mobile: f.super_properties_mobile,
+        origin: f.origin,
+        referer: f.referer,
         routes: {
           me: r.me,
           me_guilds: r.me_guilds,
         },
-        headers: {
-          auth: h.auth,
-          content_type: h.content_type,
-          json_mime: h.json_mime,
-          user_agent: h.user_agent,
-          super_props: h.super_props,
-          locale_key: h.locale_key,
-          locale_val: h.locale_val,
-        },
+        headers: userHeaders,
       };
 
     case "spam":
@@ -476,22 +486,18 @@ function buildScopedFeatureConfig(feature, otaCfg = null) {
         cdn_avatars: f.cdn_avatars,
         cdn_icons: f.cdn_icons,
         user_agent_desktop: f.user_agent_desktop,
+        user_agent_mobile: f.user_agent_mobile,
         super_properties_desktop: f.super_properties_desktop,
+        super_properties_mobile: f.super_properties_mobile,
+        origin: f.origin,
+        referer: f.referer,
         routes: {
           me: r.me,
           me_guilds: r.me_guilds,
           guild_channels: r.guild_channels,
           channel_messages: r.channel_messages,
         },
-        headers: {
-          auth: h.auth,
-          content_type: h.content_type,
-          json_mime: h.json_mime,
-          user_agent: h.user_agent,
-          super_props: h.super_props,
-          locale_key: h.locale_key,
-          locale_val: h.locale_val,
-        },
+        headers: userHeaders,
       };
 
     case "voice":
@@ -501,7 +507,9 @@ function buildScopedFeatureConfig(feature, otaCfg = null) {
         cdn_avatars: f.cdn_avatars,
         cdn_icons: f.cdn_icons,
         cdn_app_icons: f.cdn_app_icons,
+        user_agent_desktop: f.user_agent_desktop,
         user_agent_mobile: f.user_agent_mobile,
+        super_properties_desktop: f.super_properties_desktop,
         super_properties_mobile: f.super_properties_mobile,
         origin: f.origin,
         referer: f.referer,
@@ -510,21 +518,7 @@ function buildScopedFeatureConfig(feature, otaCfg = null) {
           channel: r.channel,
           app_external_assets: r.app_external_assets,
         },
-        headers: {
-          auth: h.auth,
-          content_type: h.content_type,
-          json_mime: h.json_mime,
-          user_agent: h.user_agent,
-          super_props: h.super_props,
-          locale_key: h.locale_key,
-          locale_val: h.locale_val,
-          tz_key: h.tz_key,
-          tz_val: h.tz_val,
-          ctx_key: h.ctx_key,
-          ctx_val: h.ctx_val,
-          origin: h.origin,
-          referer: h.referer,
-        },
+        headers: userHeaders,
         voice: {
           ws_scheme: v.ws_scheme,
           ws_query: v.ws_query,
@@ -534,6 +528,7 @@ function buildScopedFeatureConfig(feature, otaCfg = null) {
           gw_os: v.gw_os,
           gw_browser: v.gw_browser,
           gw_device: v.gw_device,
+          gw_capabilities: v.gw_capabilities,
           audio_codec: v.audio_codec,
           video_codec: v.video_codec,
           audio_pt: v.audio_pt,
@@ -554,7 +549,9 @@ function buildScopedFeatureConfig(feature, otaCfg = null) {
         cdn_avatars: f.cdn_avatars,
         cdn_icons: f.cdn_icons,
         cdn_app_icons: f.cdn_app_icons,
+        user_agent_desktop: f.user_agent_desktop,
         user_agent_mobile: f.user_agent_mobile,
+        super_properties_desktop: f.super_properties_desktop,
         super_properties_mobile: f.super_properties_mobile,
         origin: f.origin,
         referer: f.referer,
@@ -563,21 +560,7 @@ function buildScopedFeatureConfig(feature, otaCfg = null) {
           channel: r.channel,
           app_external_assets: r.app_external_assets,
         },
-        headers: {
-          auth: h.auth,
-          content_type: h.content_type,
-          json_mime: h.json_mime,
-          user_agent: h.user_agent,
-          super_props: h.super_props,
-          locale_key: h.locale_key,
-          locale_val: h.locale_val,
-          tz_key: h.tz_key,
-          tz_val: h.tz_val,
-          ctx_key: h.ctx_key,
-          ctx_val: h.ctx_val,
-          origin: h.origin,
-          referer: h.referer,
-        },
+        headers: userHeaders,
         voice: {
           ws_scheme: v.ws_scheme,
           ws_query: v.ws_query,
@@ -587,6 +570,7 @@ function buildScopedFeatureConfig(feature, otaCfg = null) {
           gw_os: v.gw_os,
           gw_browser: v.gw_browser,
           gw_device: v.gw_device,
+          gw_capabilities: v.gw_capabilities,
           rpc_app_id: v.rpc_app_id,
           rpc_fallback_app_id: v.rpc_fallback_app_id,
         },
@@ -601,7 +585,9 @@ function buildScopedFeatureConfig(feature, otaCfg = null) {
         cdn_avatars: f.cdn_avatars,
         cdn_icons: f.cdn_icons,
         cdn_app_icons: f.cdn_app_icons,
+        user_agent_desktop: f.user_agent_desktop,
         user_agent_mobile: f.user_agent_mobile,
+        super_properties_desktop: f.super_properties_desktop,
         super_properties_mobile: f.super_properties_mobile,
         origin: f.origin,
         referer: f.referer,
@@ -610,21 +596,7 @@ function buildScopedFeatureConfig(feature, otaCfg = null) {
           channel: r.channel,
           app_external_assets: r.app_external_assets,
         },
-        headers: {
-          auth: h.auth,
-          content_type: h.content_type,
-          json_mime: h.json_mime,
-          user_agent: h.user_agent,
-          super_props: h.super_props,
-          locale_key: h.locale_key,
-          locale_val: h.locale_val,
-          tz_key: h.tz_key,
-          tz_val: h.tz_val,
-          ctx_key: h.ctx_key,
-          ctx_val: h.ctx_val,
-          origin: h.origin,
-          referer: h.referer,
-        },
+        headers: userHeaders,
         voice: {
           ws_scheme: v.ws_scheme,
           ws_query: v.ws_query,
@@ -634,6 +606,7 @@ function buildScopedFeatureConfig(feature, otaCfg = null) {
           gw_os: v.gw_os,
           gw_browser: v.gw_browser,
           gw_device: v.gw_device,
+          gw_capabilities: v.gw_capabilities,
           rpc_app_id: v.rpc_app_id,
           rpc_fallback_app_id: v.rpc_fallback_app_id,
         },
@@ -648,7 +621,9 @@ function buildScopedFeatureConfig(feature, otaCfg = null) {
         cdn_avatars: f.cdn_avatars,
         cdn_icons: f.cdn_icons,
         cdn_app_icons: f.cdn_app_icons,
+        user_agent_desktop: f.user_agent_desktop,
         user_agent_mobile: f.user_agent_mobile,
+        super_properties_desktop: f.super_properties_desktop,
         super_properties_mobile: f.super_properties_mobile,
         origin: f.origin,
         referer: f.referer,
@@ -656,25 +631,12 @@ function buildScopedFeatureConfig(feature, otaCfg = null) {
           me: r.me,
           app_external_assets: r.app_external_assets,
         },
-        headers: {
-          auth: h.auth,
-          content_type: h.content_type,
-          json_mime: h.json_mime,
-          user_agent: h.user_agent,
-          super_props: h.super_props,
-          locale_key: h.locale_key,
-          locale_val: h.locale_val,
-          tz_key: h.tz_key,
-          tz_val: h.tz_val,
-          ctx_key: h.ctx_key,
-          ctx_val: h.ctx_val,
-          origin: h.origin,
-          referer: h.referer,
-        },
+        headers: userHeaders,
         voice: {
-          gw_os: "Windows",
+          gw_os: v.gw_os,
           gw_browser: "Discord Client",
           gw_device: "",
+          gw_capabilities: v.gw_capabilities,
           rpc_app_id: v.rpc_app_id,
           rpc_fallback_app_id: v.rpc_fallback_app_id,
         },
@@ -715,7 +677,9 @@ function buildScopedFeatureConfig(feature, otaCfg = null) {
         gateway_url: f.gateway_url,
         cdn_avatars: f.cdn_avatars,
         cdn_icons: f.cdn_icons,
+        user_agent_desktop: f.user_agent_desktop,
         user_agent_mobile: f.user_agent_mobile,
+        super_properties_desktop: f.super_properties_desktop,
         super_properties_mobile: f.super_properties_mobile,
         origin: f.origin,
         referer: f.referer,
@@ -732,25 +696,12 @@ function buildScopedFeatureConfig(feature, otaCfg = null) {
           channel_messages: r.channel_messages,
           guild_ban: r.guild_ban,
         },
-        headers: {
-          auth: h.auth,
-          content_type: h.content_type,
-          json_mime: h.json_mime,
-          user_agent: h.user_agent,
-          super_props: h.super_props,
-          locale_key: h.locale_key,
-          locale_val: h.locale_val,
-          tz_key: h.tz_key,
-          tz_val: h.tz_val,
-          ctx_key: h.ctx_key,
-          ctx_val: h.ctx_val,
-          origin: h.origin,
-          referer: h.referer,
-        },
+        headers: userHeaders,
         voice: {
           gw_os: v.gw_os,
           gw_browser: v.gw_browser,
           gw_device: v.gw_device,
+          gw_capabilities: v.gw_capabilities,
         },
       };
 

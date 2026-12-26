@@ -39,6 +39,7 @@ import androidx.compose.ui.window.DialogProperties
 fun DiscordWebLoginDialog(
     loginUrl: String,
     authHeaderName: String,
+    customUserAgent: String? = null,
     onTokenCaptured: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -89,19 +90,44 @@ fun DiscordWebLoginDialog(
                         settings.javaScriptEnabled = true
                         settings.domStorageEnabled = true
                         settings.databaseEnabled = true
+                        // Loại bỏ dấu hiệu WebView nhúng "; wv" & đồng bộ User-Agent với luồng API để Discord không khóa Token vừa đăng nhập!
+                        val resolvedUa = customUserAgent?.takeIf { it.isNotBlank() }
+                            ?: settings.userAgentString
+                                .replace("; wv)", ")")
+                                .replace("; wv;", ";")
+                                .replace(Regex("""Version/\d+\.\d+\s+"""), "")
+                        settings.userAgentString = resolvedUa
+
                         webViewClient = object : WebViewClient() {
                             override fun shouldInterceptRequest(
                                 view: WebView?,
                                 request: WebResourceRequest?
                             ): WebResourceResponse? {
                                 if (!capturedOnce && request != null) {
-                                    val hdrs = request.requestHeaders
-                                    val tok = hdrs[authHeaderName]
-                                        ?: hdrs[authHeaderName.lowercase()]
-                                        ?: hdrs.entries.firstOrNull { it.key.equals(authHeaderName, ignoreCase = true) }?.value
-                                    if (!tok.isNullOrBlank() && tok.length > 35 && !tok.startsWith("Bot ", ignoreCase = true)) {
-                                        capturedOnce = true
-                                        post { onTokenCaptured(tok.trim()) }
+                                    val reqUrl = request.url?.toString().orEmpty()
+                                    val isAuthenticatedApiCall = reqUrl.contains("/api/v", ignoreCase = true) &&
+                                        !reqUrl.contains("/auth/", ignoreCase = true)
+                                    if (isAuthenticatedApiCall) {
+                                        val hdrs = request.requestHeaders
+                                        val rawTok = (hdrs[authHeaderName]
+                                            ?: hdrs[authHeaderName.lowercase()]
+                                            ?: hdrs.entries.firstOrNull { it.key.equals(authHeaderName, ignoreCase = true) }?.value)
+                                            ?.trim()
+                                        if (!rawTok.isNullOrBlank() &&
+                                            rawTok.length > 40 &&
+                                            rawTok.contains('.') &&
+                                            !rawTok.startsWith("Bot ", ignoreCase = true) &&
+                                            !rawTok.startsWith("Bearer ", ignoreCase = true) &&
+                                            !rawTok.equals("undefined", ignoreCase = true) &&
+                                            !rawTok.equals("null", ignoreCase = true)
+                                        ) {
+                                            capturedOnce = true
+                                            // Đợi 650ms cho phiên cookie đăng nhập của Discord hoàn tất ổn định trước khi đóng WebView
+                                            postDelayed({
+                                                try { stopLoading() } catch (_: Exception) {}
+                                                onTokenCaptured(rawTok)
+                                            }, 650L)
+                                        }
                                     }
                                 }
                                 return super.shouldInterceptRequest(view, request)

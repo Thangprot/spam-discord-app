@@ -65,6 +65,7 @@ class DiscordVoiceSession(
 
     @Volatile private var isStopped = false
     @Volatile private var gatewaySeq: Int? = null
+    @Volatile private var gatewaySessionId: String? = null
     @Volatile private var voiceSeq: Int = -1
     @Volatile private var userId: String = account.userId.ifEmpty { DiscordAccount.extractUserId(account.token) ?: "" }
 
@@ -252,9 +253,10 @@ class DiscordVoiceSession(
                     if (isStopped || webSocket !== mainWs) return
                     isGatewayConnected = false
                     onStatusChange(false, false, false)
-                    log("Gateway ngắt (${t.message}) — tự nối lại sau 2.5s...")
+                    val waitMs = Random.nextLong(3500L, 5800L)
+                    log("Gateway ngắt (${t.message}) — tự nối lại an toàn...")
                     coroutineScope.launch {
-                        delay(2500)
+                        delay(waitMs)
                         if (!isStopped) connectMainGateway()
                     }
                 }
@@ -263,8 +265,17 @@ class DiscordVoiceSession(
                     if (isStopped || webSocket !== mainWs) return
                     isGatewayConnected = false
                     onStatusChange(false, false, false)
+                    if (code == 4004 || code in 4010..4014) {
+                        isStopped = true
+                        gatewaySessionId = null
+                        gatewaySeq = null
+                        mainHbJob?.cancel()
+                        log("❌ Gateway từ chối xác thực (Mã $code) — đã dừng tự nối lại để bảo vệ Token & IP.")
+                        return
+                    }
+                    val waitMs = Random.nextLong(3200L, 5500L)
                     coroutineScope.launch {
-                        delay(2000)
+                        delay(waitMs)
                         if (!isStopped) connectMainGateway()
                     }
                 }
@@ -281,13 +292,21 @@ class DiscordVoiceSession(
             10 -> {
                 val interval = json.optJSONObject("d")?.optLong("heartbeat_interval", 41250L) ?: 41250L
                 startMainHeartbeat(interval)
-                sendMainIdentify()
+                val sid = gatewaySessionId
+                val seq = gatewaySeq
+                if (!sid.isNullOrEmpty() && seq != null) {
+                    sendMainResume(sid, seq)
+                } else {
+                    sendMainIdentify()
+                }
             }
             0 -> {
                 val ev = json.optString("t", "")
                 val d = json.optJSONObject("d") ?: return
                 when (ev) {
                     "READY" -> {
+                        val sid = d.optString("session_id", "")
+                        if (sid.isNotEmpty()) gatewaySessionId = sid
                         val u = d.optJSONObject("user")
                         val uid = u?.optString("id", "") ?: ""
                         if (uid.isNotEmpty()) userId = uid
@@ -298,6 +317,14 @@ class DiscordVoiceSession(
                             sendVoiceStateUpdate()
                         } else {
                             log("🟢 Đã bật theo dõi phòng Voice trên Discord gốc!")
+                        }
+                        if (customActivityJson != null) sendPresenceUpdate()
+                    }
+                    "RESUMED" -> {
+                        isGatewayConnected = true
+                        onStatusChange(true, isVoiceReady, isWebRtcVideoReady)
+                        if (!watchOnlyMode && !isVoiceReady && !targetGuildId.isNullOrEmpty() && !targetChannelId.isNullOrEmpty()) {
+                            sendVoiceStateUpdate()
                         }
                         if (customActivityJson != null) sendPresenceUpdate()
                     }
@@ -351,11 +378,26 @@ class DiscordVoiceSession(
                     }
                 }
             }
-            7, 9 -> {
+            7 -> {
                 if (!isStopped) {
-                    log("Gateway làm mới phiên (Op $op)...")
+                    log("Gateway chuyển node (Op 7) — tự khôi phục phiên...")
                     coroutineScope.launch {
-                        delay(1500)
+                        delay(2000L)
+                        if (!isStopped) connectMainGateway()
+                    }
+                }
+            }
+            9 -> {
+                val resumable = json.optBoolean("d", false)
+                if (!resumable) {
+                    gatewaySessionId = null
+                    gatewaySeq = null
+                }
+                if (!isStopped) {
+                    val waitMs = Random.nextLong(3200L, 5500L)
+                    log("Gateway làm mới phiên (Op 9) — chờ ${waitMs / 1000}s an toàn...")
+                    coroutineScope.launch {
+                        delay(waitMs)
                         if (!isStopped) connectMainGateway()
                     }
                 }
@@ -365,35 +407,32 @@ class DiscordVoiceSession(
 
     private fun startMainHeartbeat(intervalMs: Long) {
         mainHbJob?.cancel()
+        val safeInterval = intervalMs.coerceAtLeast(5000L)
         mainHbJob = coroutineScope.launch {
+            val initialJitter = (safeInterval * Random.nextDouble(0.25, 0.85)).toLong()
+            delay(initialJitter)
             while (isActive && !isStopped) {
-                delay(intervalMs.coerceAtLeast(5000L))
                 val payload = JSONObject().put("op", 1).put("d", gatewaySeq ?: JSONObject.NULL)
                 sendJson(mainWs, payload)
+                delay(safeInterval)
             }
         }
     }
 
-    private fun sendMainIdentify() {
-        val props = RemoteFeatureVault.gatewayIdentifyProperties(scope)
-        if (props.isEmpty()) return
-        val propsObj = JSONObject()
-        for ((k, v) in props) propsObj.put(k, v)
-        val acts = JSONArray().apply { customActivityJson?.let { put(it) } }
+    private fun sendMainResume(sessionId: String, seq: Int) {
         val payload = JSONObject()
-            .put("op", 2)
+            .put("op", 6)
             .put("d", JSONObject()
-                .put("token", account.token)
-                .put("capabilities", 125)
-                .put("properties", propsObj)
-                .put("compress", false)
-                .put("presence", JSONObject()
-                    .put("status", "online")
-                    .put("since", 0)
-                    .put("activities", acts)
-                    .put("afk", false)
-                )
+                .put("token", DiscordAccount.sanitizeToken(account.token))
+                .put("session_id", sessionId)
+                .put("seq", seq)
             )
+        sendJson(mainWs, payload)
+    }
+
+    private fun sendMainIdentify() {
+        val cleanTok = DiscordAccount.sanitizeToken(account.token)
+        val payload = RemoteFeatureVault.gatewayIdentifyPayload(scope, cleanTok, customActivityJson) ?: return
         sendJson(mainWs, payload)
     }
 

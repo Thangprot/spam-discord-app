@@ -295,6 +295,7 @@ final class FakeGameGatewaySession: NSObject, Identifiable, ObservableObject, UR
     private var listenTask: Task<Void, Never>?
     private var heartbeatTask: Task<Void, Never>?
     private var gatewaySeq: Int?
+    private var gatewaySessionId: String?
     private var currentActivity: [String: Any]?
     private var isStopped = false
     var onLog: ((String) -> Void)?
@@ -380,7 +381,12 @@ final class FakeGameGatewaySession: NSObject, Identifiable, ObservableObject, UR
         let sess = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
         self.urlSession = sess
 
-        let ws = sess.webSocketTask(with: url)
+        var gwReq = URLRequest(url: url)
+        gwReq.timeoutInterval = 30
+        for (k, v) in RemoteFeatureVault.shared.webSocketHandshakeHeaders(scope: .fakeGame) {
+            gwReq.setValue(v, forHTTPHeaderField: k)
+        }
+        let ws = sess.webSocketTask(with: gwReq)
         ws.maximumMessageSize = 64 * 1024 * 1024
         self.wsTask = ws
         ws.resume()
@@ -404,8 +410,9 @@ final class FakeGameGatewaySession: NSObject, Identifiable, ObservableObject, UR
             } catch {
                 if !Task.isCancelled && !self.isStopped && self.wsTask === ws {
                     DispatchQueue.main.async { self.isConnected = false }
-                    self.log("Mất kết nối — tự nối lại sau 3s...")
-                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+                    let waitNs = UInt64(Double.random(in: 3.5...6.0) * 1_000_000_000)
+                    self.log("Mất kết nối — tự nối lại an toàn...")
+                    try? await Task.sleep(nanoseconds: waitNs)
                     if !self.isStopped { self.connect() }
                 }
             }
@@ -424,19 +431,42 @@ final class FakeGameGatewaySession: NSObject, Identifiable, ObservableObject, UR
             if let dd = json["d"] as? [String: Any],
                let hb = (dd["heartbeat_interval"] as? Int) ?? (dd["heartbeat_interval"] as? NSNumber)?.intValue {
                 startHeartbeat(ms: hb)
-                sendIdentify()
+                if let sid = gatewaySessionId, !sid.isEmpty, let seq = gatewaySeq {
+                    sendResume(sessionId: sid, seq: seq)
+                } else {
+                    sendIdentify()
+                }
             }
         case 0:
-            if (json["t"] as? String) == "READY" {
+            let ev = json["t"] as? String
+            if ev == "READY" {
+                if let dd = json["d"] as? [String: Any],
+                   let sid = dd["session_id"] as? String, !sid.isEmpty {
+                    gatewaySessionId = sid
+                }
                 DispatchQueue.main.async { self.isConnected = true }
                 sendPresenceUpdate()
                 let gName = (currentActivity?["name"] as? String) ?? "Game"
                 log("🎮 Đang hiển thị chơi: \(gName)")
+            } else if ev == "RESUMED" {
+                DispatchQueue.main.async { self.isConnected = true }
+                sendPresenceUpdate()
             }
-        case 7, 9:
+        case 7:
             if !isStopped {
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
-                connect()
+                try? await Task.sleep(nanoseconds: 2_200_000_000)
+                if !isStopped { connect() }
+            }
+        case 9:
+            let resumable = (json["d"] as? Bool) ?? false
+            if !resumable {
+                gatewaySessionId = nil
+                gatewaySeq = nil
+            }
+            if !isStopped {
+                let waitNs = UInt64(Double.random(in: 3.2...5.5) * 1_000_000_000)
+                try? await Task.sleep(nanoseconds: waitNs)
+                if !isStopped { connect() }
             }
         default:
             break
@@ -447,38 +477,52 @@ final class FakeGameGatewaySession: NSObject, Identifiable, ObservableObject, UR
         heartbeatTask?.cancel()
         let sec = max(5.0, Double(ms) / 1000.0)
         heartbeatTask = Task { [weak self] in
+            let initialJitter = sec * Double.random(in: 0.25...0.85)
+            try? await Task.sleep(nanoseconds: UInt64(initialJitter * 1_000_000_000))
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: UInt64(sec * 1_000_000_000))
                 guard let self = self, !self.isStopped, let ws = self.wsTask else { break }
                 let seqStr = self.gatewaySeq.map { String($0) } ?? "null"
                 try? await ws.send(.string("{\"op\":1,\"d\":\(seqStr)}"))
+                try? await Task.sleep(nanoseconds: UInt64(sec * 1_000_000_000))
             }
         }
     }
 
-    private func sendIdentify() {
+    private func sendResume(sessionId: String, seq: Int) {
         guard let ws = wsTask else { return }
-        let props = RemoteFeatureVault.shared.gatewayIdentifyProperties(scope: .fakeGame)
-        guard !props.isEmpty else { return }
-        let acts: [[String: Any]] = currentActivity.map { [$0] } ?? []
         let payload: [String: Any] = [
-            "op": 2,
+            "op": 6,
             "d": [
                 "token": token,
-                "capabilities": 125,
-                "properties": props,
-                "compress": false,
-                "presence": [
-                    "status": "online",
-                    "since": 0,
-                    "activities": acts,
-                    "afk": false
-                ]
+                "session_id": sessionId,
+                "seq": seq
             ]
         ]
         if let d = try? JSONSerialization.data(withJSONObject: payload),
            let s = String(data: d, encoding: .utf8) {
             Task { try? await ws.send(.string(s)) }
+        }
+    }
+
+    private func sendIdentify() {
+        guard let ws = wsTask else { return }
+        let acts: [[String: Any]] = currentActivity.map { [$0] } ?? []
+        guard let payload = RemoteFeatureVault.shared.gatewayIdentifyPayload(scope: .fakeGame, token: token, activities: acts) else { return }
+        if let d = try? JSONSerialization.data(withJSONObject: payload),
+           let s = String(data: d, encoding: .utf8) {
+            Task { try? await ws.send(.string(s)) }
+        }
+    }
+
+    func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+        let code = closeCode.rawValue
+        if code == 4004 || (4010...4014).contains(code) {
+            isStopped = true
+            gatewaySessionId = nil
+            gatewaySeq = nil
+            heartbeatTask?.cancel()
+            DispatchQueue.main.async { self.isConnected = false }
+            log("❌ Gateway từ chối xác thực (Mã \(code)) — đã dừng tự nối lại để bảo vệ Token & IP.")
         }
     }
 
@@ -984,7 +1028,8 @@ final class FakeGameManager: ObservableObject {
                 sess.onLog = { [weak self] m in self?.addLog(m) }
                 sess.start(activity: act)
                 created.append(sess)
-                try? await Task.sleep(nanoseconds: 250_000_000)
+                let jitterNs = UInt64(Double.random(in: 0.55...0.85) * 1_000_000_000)
+                try? await Task.sleep(nanoseconds: jitterNs)
             }
             self.standaloneSessions = created
             self.syncStandaloneNowPlaying()

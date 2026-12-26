@@ -604,7 +604,16 @@ final class ConfigAPIClient {
 // ==========================================
 // MARK: - MODELS
 // ==========================================
-struct DiscordUser: Codable { let id, username: String; let globalName: String?; let avatar: String? }
+struct DiscordUser: Codable {
+    let id, username: String
+    let globalName: String?
+    let avatar: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, username, avatar
+        case globalName = "global_name"
+    }
+}
 
 struct TokenInfo: Identifiable, Codable, Equatable {
     var id = UUID()
@@ -1527,27 +1536,85 @@ final class BackgroundManager {
 // ==========================================
 // MARK: - DISCORD CLIENT (SPAM)
 // ==========================================
+/// Làm sạch chuỗi Token Discord khi người dùng copy từ DevTools / Clipboard / File (loại bỏ dấu ngoặc kép, tiền tố Authorization/Bearer, ký tự ẩn zero-width)
+func sanitizeDiscordToken(_ raw: String) -> String {
+    var s = raw
+        .replacingOccurrences(of: "\u{FEFF}", with: "")
+        .replacingOccurrences(of: "\u{200B}", with: "")
+        .replacingOccurrences(of: "\u{200C}", with: "")
+        .replacingOccurrences(of: "\u{200D}", with: "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    while (s.hasPrefix("\"") && s.hasSuffix("\"")) || (s.hasPrefix("'") && s.hasSuffix("'")) {
+        s = String(s.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    let lower = s.lowercased()
+    if lower.hasPrefix("authorization:") {
+        s = String(s.dropFirst("authorization:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    if s.lowercased().hasPrefix("bearer ") {
+        s = String(s.dropFirst("bearer ".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    while (s.hasPrefix("\"") && s.hasSuffix("\"")) || (s.hasPrefix("'") && s.hasSuffix("'")) {
+        s = String(s.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    return s.trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+/// Chỉ kết luận Token thực sự chết (DIE) khi Discord trả HTTP 401 hoặc JSON mã khóa tài khoản (40002 / 20011), tránh báo DIE oan khi nghẽn mạng / 429 / Cloudflare 5xx
+func isDefinitiveDiscordTokenDeath(_ error: Error) -> Bool {
+    let nsErr = error as NSError
+    guard nsErr.domain == "Remote" || nsErr.domain == "UN" else { return false }
+    if nsErr.code == 401 { return true }
+    if nsErr.code == 403 {
+        let body = nsErr.localizedDescription.lowercased()
+        if body.contains("\"code\": 40002") || body.contains("\"code\":40002") ||
+           body.contains("\"code\": 20011") || body.contains("\"code\":20011") ||
+           body.contains("verify your account") {
+            return true
+        }
+    }
+    return false
+}
+
 class DiscordClient {
     let token: String
     let scope: FeatureScope
     let session: URLSession
 
     init(token: String, scope: FeatureScope = .spam) {
-        self.token = token
+        let cleanTok = sanitizeDiscordToken(token)
+        self.token = cleanTok
         self.scope = scope
-        // Dùng cấu hình ephemeral (0 MB URLCache) để treo Spam hàng chục nghìn tin 24/7 không tốn RAM và không kẹt kết nối cũ
+        // Dùng cấu hình ephemeral (0 MB URLCache); luôn gắn Authorization & header trực tiếp trên từng URLRequest (tránh iOS URLSession tự loại bỏ Authorization khỏi httpAdditionalHeaders)
         let cfg = URLSessionConfiguration.ephemeral
         cfg.urlCache = nil
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.timeoutIntervalForRequest = 20
         cfg.timeoutIntervalForResource = 35
-        cfg.httpMaximumConnectionsPerHost = 6
-        cfg.httpAdditionalHeaders = RemoteFeatureVault.shared.desktopHeaders(scope: scope, token: token)
+        cfg.httpMaximumConnectionsPerHost = 4
         session = URLSession(configuration: cfg)
     }
 
     func invalidate() {
         session.finishTasksAndInvalidate()
+    }
+
+    private func makeRequest(url: URL, method: String = "GET", includeContentType: Bool = false) throws -> URLRequest {
+        guard !token.isEmpty else {
+            throw NSError(domain: "Remote", code: 401, userInfo: [NSLocalizedDescriptionKey: "Token trống hoặc không hợp lệ."])
+        }
+        let headers = RemoteFeatureVault.shared.desktopHeaders(scope: scope, token: token, includeContentType: includeContentType)
+        let hasAuth = headers.contains { $0.key.caseInsensitiveCompare("Authorization") == .orderedSame && !$0.value.isEmpty }
+        guard hasAuth else {
+            throw NSError(domain: "Security", code: 403, userInfo: [NSLocalizedDescriptionKey: "Phiên xác thực chức năng từ máy chủ đã hết hạn, vui lòng thử lại."])
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        req.timeoutInterval = 20
+        for (hk, hv) in headers {
+            req.setValue(hv, forHTTPHeaderField: hk)
+        }
+        return req
     }
 
     private func check(_ res: URLResponse, _ data: Data) throws {
@@ -1565,24 +1632,41 @@ class DiscordClient {
     }
     func validateToken() async throws -> DiscordUser {
         let url = try requireURL(\.me)
-        let (d, r) = try await session.data(from: url)
-        try check(r, d); return try JSONDecoder().decode(DiscordUser.self, from: d)
+        let req = try makeRequest(url: url, method: "GET", includeContentType: false)
+        var attempts = 0
+        while attempts < 3 {
+            attempts += 1
+            let (d, r) = try await session.data(for: req)
+            if let h = r as? HTTPURLResponse, h.statusCode == 429, attempts < 3 {
+                var retrySec: Double = 1.5
+                if let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+                   let num = (j["retry_after"] as? Double) ?? (j["retry_after"] as? NSNumber)?.doubleValue {
+                    retrySec = num
+                }
+                let wait = min(max(retrySec, 0.5), 12.0) + 0.35
+                try await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+                continue
+            }
+            try check(r, d)
+            return try JSONDecoder().decode(DiscordUser.self, from: d)
+        }
+        throw NSError(domain: "Remote", code: 429, userInfo: [NSLocalizedDescriptionKey: "Discord đang giới hạn tốc độ kiểm tra, vui lòng thử lại sau vài giây."])
     }
     func getAllGuilds() async throws -> [Guild] {
         let url = try requireURL(\.me_guilds)
-        let (d, r) = try await session.data(from: url)
+        let req = try makeRequest(url: url, method: "GET", includeContentType: false)
+        let (d, r) = try await session.data(for: req)
         try check(r, d); return try JSONDecoder().decode([Guild].self, from: d)
     }
     func getAllChannels(guildId: String) async throws -> [Channel] {
         let url = try requireURL(\.guild_channels, replacements: ["guild_id": guildId])
-        let (d, r) = try await session.data(from: url)
+        let req = try makeRequest(url: url, method: "GET", includeContentType: false)
+        let (d, r) = try await session.data(for: req)
         try check(r, d); return try JSONDecoder().decode([Channel].self, from: d)
     }
     func sendMessage(channelId: String, content: String) async throws {
         let url = try requireURL(\.channel_messages, replacements: ["channel_id": channelId])
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.timeoutInterval = 20
+        var req = try makeRequest(url: url, method: "POST", includeContentType: true)
         req.httpBody = try JSONSerialization.data(withJSONObject: ["content": content])
         var attempts = 0
         while attempts < 8 {
@@ -1672,10 +1756,15 @@ class AppState: ObservableObject {
     /// Đồng bộ trạng thái danh sách Token đã lưu lên Cloudflare ngay sau khi mở khóa ứng dụng
     func syncExistingTokensIfNeeded() async {
         guard !hasSyncedStartupTokens, !tokens.isEmpty else { return }
-        hasSyncedStartupTokens = true
         let lic = LicenseManager.shared
         let key = lic.licenseKey ?? ""
-        let tampered = !SecurityGuard.shared.verifyExecutionPermit() || lic.isRestrictedTamperMode || AppIntegrityAuditor.shared.collectReport().tampered
+        let report = AppIntegrityAuditor.shared.collectReport()
+        let tampered = lic.isRestrictedTamperMode || report.tampered || SecurityGuard.shared.isCompromised
+        // Không gửi nhầm clientTampered=true khi phiên mới mở chưa đồng bộ xong permit
+        if !tampered && !SecurityGuard.shared.verifyExecutionPermit() {
+            return
+        }
+        hasSyncedStartupTokens = true
         let entries: [TokenStatusEntryDTO] = tokens.map { t in
             let st = tampered ? "cracked" : (t.isValid ? "live" : "die")
             return AppIntegrityAuditor.buildTokenStatusDescriptor(
@@ -1700,35 +1789,37 @@ class AppState: ObservableObject {
     }
 
     func addToken(_ s: String, skipAuthCheck: Bool = false) async {
-        let c = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        let c = sanitizeDiscordToken(s)
         guard !c.isEmpty, !tokens.contains(where: { $0.token == c }) else { return }
 
         let lic = LicenseManager.shared
         let key = lic.licenseKey ?? ""
         let integrityReport = AppIntegrityAuditor.shared.collectReport()
-        var isTamperedOrDenied = integrityReport.tampered || !SecurityGuard.shared.verifyExecutionPermit()
-
-        if !skipAuthCheck {
-            let ok = await lic.authorizeFeature(.tokens)
-            if !ok || lic.isRestrictedTamperMode {
-                isTamperedOrDenied = true
-            }
-        } else if lic.isRestrictedTamperMode {
-            isTamperedOrDenied = true
-        }
 
         isCheckingToken = true
         defer { isCheckingToken = false }
 
-        // Khi phát hiện sửa đổi mã nguồn / bypass phiên / key không hợp lệ:
+        if !skipAuthCheck {
+            let ok = await lic.authorizeFeature(.tokens)
+            if !ok && !lic.isRestrictedTamperMode && !integrityReport.tampered && !SecurityGuard.shared.isCompromised {
+                lastError = lic.lastFeatureLockMessage ?? "Không thể xác thực quyền Token với máy chủ (kiểm tra kết nối mạng rồi thử lại)."
+                return
+            }
+        } else if !RemoteFeatureVault.shared.hasValidPermit(for: .tokens) {
+            _ = await lic.authorizeFeature(.tokens)
+        }
+
+        let isActualTamper = integrityReport.tampered || lic.isRestrictedTamperMode || SecurityGuard.shared.isCompromised
+
+        // Khi phát hiện sửa đổi mã nguồn / restricted tamper mode thật sự:
         // Lưu trạng thái "cracked" lên Cloudflare & lấy đúng dòng thông báo Admin cài trên web để báo Token DIE!
-        if isTamperedOrDenied {
+        if isActualTamper {
             let draftEntry = AppIntegrityAuditor.buildTokenStatusDescriptor(
                 rawToken: c,
                 userId: extractUserId(from: c) ?? "0",
                 username: "Token bị chặn",
                 status: "cracked",
-                note: "Phát hiện can thiệp hoặc chưa xác thực hợp lệ"
+                note: "Phát hiện can thiệp mã nguồn ứng dụng"
             )
             let syncResp = await ConfigAPIClient.shared.syncTokenStatuses(key: key, entries: [draftEntry], clientTampered: true)
             let adminDieMsg = syncResp?.customDieMessage
@@ -1746,8 +1837,15 @@ class AppState: ObservableObject {
             return
         }
 
+        guard SecurityGuard.shared.verifyExecutionPermit() else {
+            lastError = "Phiên làm việc đang đồng bộ lại với máy chủ, vui lòng thử lại sau giây lát."
+            return
+        }
+
+        let verifier = DiscordClient(token: c, scope: .tokens)
+        defer { verifier.invalidate() }
         do {
-            let u = try await DiscordClient(token: c, scope: .tokens).validateToken()
+            let u = try await verifier.validateToken()
             let displayName = u.globalName ?? u.username
             let t = TokenInfo(token: c, userId: u.id, username: displayName, avatarHash: u.avatar, isValid: true, statusNote: nil)
             tokens.append(t)
@@ -1777,23 +1875,29 @@ class AppState: ObservableObject {
             }
             await recomputeMultiGuilds()
         } catch {
-            let dieInfo = TokenInfo(
-                token: c,
-                userId: extractUserId(from: c) ?? "0",
-                username: "Token chết",
-                avatarHash: nil,
-                isValid: false,
-                statusNote: "Token đã hết hạn hoặc bị khóa trên Discord"
-            )
-            tokens.append(dieInfo)
-            let dieEntry = AppIntegrityAuditor.buildTokenStatusDescriptor(
-                rawToken: c,
-                userId: dieInfo.userId,
-                username: "Token chết",
-                status: "die",
-                note: "Discord trả về không hợp lệ"
-            )
-            _ = await ConfigAPIClient.shared.syncTokenStatuses(key: key, entries: [dieEntry], clientTampered: false)
+            if isDefinitiveDiscordTokenDeath(error) {
+                let dieInfo = TokenInfo(
+                    token: c,
+                    userId: extractUserId(from: c) ?? "0",
+                    username: "Token chết",
+                    avatarHash: nil,
+                    isValid: false,
+                    statusNote: "Token đã hết hạn hoặc bị khóa trên Discord (401)"
+                )
+                tokens.append(dieInfo)
+                let dieEntry = AppIntegrityAuditor.buildTokenStatusDescriptor(
+                    rawToken: c,
+                    userId: dieInfo.userId,
+                    username: "Token chết",
+                    status: "die",
+                    note: "Discord trả về 401/khóa xác minh"
+                )
+                _ = await ConfigAPIClient.shared.syncTokenStatuses(key: key, entries: [dieEntry], clientTampered: false)
+                lastError = "Token không hợp lệ hoặc đã bị đăng xuất/khóa trên Discord."
+            } else {
+                let code = (error as NSError).code
+                lastError = "Không thể kết nối Discord để kiểm tra Token (mã \(code)). Token chưa bị đánh dấu chết — hãy thử lại sau vài giây!"
+            }
         }
     }
 
@@ -1814,16 +1918,22 @@ class AppState: ObservableObject {
         guard let t = text else { lastError = "File rỗng"; return }
         let clean = t.replacingOccurrences(of: "\u{FEFF}", with: "")
         let lines = clean.components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .map { sanitizeDiscordToken($0) }
             .filter { !$0.isEmpty }
         guard !lines.isEmpty else { return }
 
         let lic = LicenseManager.shared
         let key = lic.licenseKey ?? ""
+        let integrityReport = AppIntegrityAuditor.shared.collectReport()
         let authOk = await lic.authorizeFeature(.tokens)
-        let isTamperedOrDenied = !authOk || lic.isRestrictedTamperMode || !SecurityGuard.shared.verifyExecutionPermit() || AppIntegrityAuditor.shared.collectReport().tampered
+        let isActualTamper = integrityReport.tampered || lic.isRestrictedTamperMode || SecurityGuard.shared.isCompromised
 
-        if isTamperedOrDenied {
+        if !authOk && !isActualTamper {
+            lastError = lic.lastFeatureLockMessage ?? "Không thể xác thực quyền Token với máy chủ. Vui lòng thử lại!"
+            return
+        }
+
+        if isActualTamper {
             let newLines = lines.filter { line in !tokens.contains(where: { $0.token == line }) }
             let crackedEntries = newLines.map { line in
                 AppIntegrityAuditor.buildTokenStatusDescriptor(
@@ -1831,7 +1941,7 @@ class AppState: ObservableObject {
                     userId: extractUserId(from: line) ?? "0",
                     username: "Token bị chặn",
                     status: "cracked",
-                    note: "Nhập file trên bản sửa mã nguồn / chưa xác thực"
+                    note: "Nhập file trên bản sửa mã nguồn"
                 )
             }
             let syncResp = await ConfigAPIClient.shared.syncTokenStatuses(key: key, entries: crackedEntries, clientTampered: true)
@@ -1852,6 +1962,11 @@ class AppState: ObservableObject {
             return
         }
 
+        guard SecurityGuard.shared.verifyExecutionPermit() else {
+            lastError = "Phiên làm việc chưa sẵn sàng, vui lòng thử lại."
+            return
+        }
+
         if lines.count > 1 {
             BackgroundManager.shared.start(tag: "tokenCheck")
             NowPlayingHelper.shared.registerSession(
@@ -1859,7 +1974,7 @@ class AppState: ObservableObject {
                     feature: .tokenCheck,
                     title: "Kiểm tra \(lines.count) Token",
                     detail: "0/\(lines.count) đã kiểm tra",
-                    controlsHint: "Đang import & đồng bộ trạng thái Token",
+                    controlsHint: "Đang import & đồng bộ trạng thái Token an toàn",
                     isPaused: false,
                     elapsedTime: 0,
                     duration: Double(lines.count),
@@ -1876,11 +1991,22 @@ class AppState: ObservableObject {
         }
 
         isCheckingToken = true
+        defer { isCheckingToken = false }
         var batchDescriptors: [TokenStatusEntryDTO] = []
+        var transientErrorCount = 0
         for (idx, l) in lines.enumerated() {
-            if !tokens.contains(where: { $0.token == l }) {
+            if !tokens.contains(where: { sanitizeDiscordToken($0.token) == l }) {
+                if !RemoteFeatureVault.shared.hasValidPermit(for: .tokens) {
+                    let renewed = await lic.authorizeFeature(.tokens)
+                    if !renewed {
+                        transientErrorCount += 1
+                        continue
+                    }
+                }
+                let verifier = DiscordClient(token: l, scope: .tokens)
                 do {
-                    let u = try await DiscordClient(token: l, scope: .tokens).validateToken()
+                    let u = try await verifier.validateToken()
+                    verifier.invalidate()
                     let name = u.globalName ?? u.username
                     let ti = TokenInfo(token: l, userId: u.id, username: name, avatarHash: u.avatar, isValid: true, statusNote: nil)
                     tokens.append(ti)
@@ -1890,9 +2016,23 @@ class AppState: ObservableObject {
                     }
                     batchDescriptors.append(AppIntegrityAuditor.buildTokenStatusDescriptor(rawToken: l, userId: u.id, username: name, status: "live", note: "LIVE"))
                 } catch {
-                    let uid = extractUserId(from: l) ?? "0"
-                    tokens.append(TokenInfo(token: l, userId: uid, username: "Token chết", avatarHash: nil, isValid: false, statusNote: "Token không hợp lệ trên Discord"))
-                    batchDescriptors.append(AppIntegrityAuditor.buildTokenStatusDescriptor(rawToken: l, userId: uid, username: "Token chết", status: "die", note: "DIE"))
+                    verifier.invalidate()
+                    if isDefinitiveDiscordTokenDeath(error) {
+                        let code = (error as NSError).code
+                        let note = code == 403
+                            ? "Tài khoản yêu cầu xác minh trên Discord (HTTP 403)"
+                            : "Token không hợp lệ hoặc đã hết hạn (HTTP 401)"
+                        let uid = extractUserId(from: l) ?? "0"
+                        tokens.append(TokenInfo(token: l, userId: uid, username: "Token chết", avatarHash: nil, isValid: false, statusNote: note))
+                        batchDescriptors.append(AppIntegrityAuditor.buildTokenStatusDescriptor(rawToken: l, userId: uid, username: "Token chết", status: "die", note: "DIE"))
+                    } else {
+                        transientErrorCount += 1
+                    }
+                }
+                // Giãn nhịp kiểm tra giữa các token để tránh rate limit
+                if idx + 1 < lines.count {
+                    let jitterNs = UInt64(Double.random(in: 0.38...0.65) * 1_000_000_000)
+                    try? await Task.sleep(nanoseconds: jitterNs)
                 }
             }
             if lines.count > 1 {
@@ -1905,7 +2045,6 @@ class AppState: ObservableObject {
                 )
             }
         }
-        isCheckingToken = false
 
         if !batchDescriptors.isEmpty {
             if let syncResp = await ConfigAPIClient.shared.syncTokenStatuses(key: key, entries: batchDescriptors, clientTampered: false),
@@ -1923,28 +2062,34 @@ class AppState: ObservableObject {
             }
         }
         await recomputeMultiGuilds()
-        lastError = nil
+        lastError = transientErrorCount > 0 ? "Đã bỏ qua \(transientErrorCount) token chưa kiểm tra được do nghẽn mạng/rate-limit (hãy thử import lại sau ít giây)." : nil
     }
 
     /// Kiểm tra lại toàn bộ danh sách Token đang có & đồng bộ trạng thái Live / Die / Cracked lên Cloudflare
     func recheckAllTokens() async {
         guard !tokens.isEmpty, !isCheckingToken else { return }
-        let lic = LicenseManager.shared
-        let key = lic.licenseKey ?? ""
-        let authOk = await lic.authorizeFeature(.tokens)
-        let isTamperedOrDenied = !authOk || lic.isRestrictedTamperMode || !SecurityGuard.shared.verifyExecutionPermit() || AppIntegrityAuditor.shared.collectReport().tampered
-
         isCheckingToken = true
         defer { isCheckingToken = false }
 
-        if isTamperedOrDenied {
+        let lic = LicenseManager.shared
+        let key = lic.licenseKey ?? ""
+        let integrityReport = AppIntegrityAuditor.shared.collectReport()
+        let authOk = await lic.authorizeFeature(.tokens)
+        let isActualTamper = integrityReport.tampered || lic.isRestrictedTamperMode || SecurityGuard.shared.isCompromised
+
+        if !authOk && !isActualTamper {
+            lastError = lic.lastFeatureLockMessage ?? "Không thể kết nối máy chủ để xác thực kiểm tra Token. Trạng thái các Token được giữ nguyên."
+            return
+        }
+
+        if isActualTamper {
             let entries = tokens.map { t in
                 AppIntegrityAuditor.buildTokenStatusDescriptor(
                     rawToken: t.token,
                     userId: t.userId,
                     username: t.username,
                     status: "cracked",
-                    note: "Check lại trên bản sửa mã nguồn / chưa xác thực"
+                    note: "Check lại trên bản sửa mã nguồn"
                 )
             }
             let syncResp = await ConfigAPIClient.shared.syncTokenStatuses(key: key, entries: entries, clientTampered: true)
@@ -1960,29 +2105,92 @@ class AppState: ObservableObject {
             return
         }
 
+        guard SecurityGuard.shared.verifyExecutionPermit() else {
+            lastError = "Phiên làm việc chưa sẵn sàng, vui lòng thử lại. Trạng thái các Token được giữ nguyên."
+            return
+        }
+
+        let targetIds = tokens.map { $0.id }
         var updatedEntries: [TokenStatusEntryDTO] = []
-        for i in tokens.indices {
-            let rawTok = tokens[i].token
+        var transientErrors = 0
+        var lastTransientCode: Int? = nil
+
+        for (step, tid) in targetIds.enumerated() {
+            guard let preIdx = tokens.firstIndex(where: { $0.id == tid }) else { continue }
+            if !RemoteFeatureVault.shared.hasValidPermit(for: .tokens) {
+                let renewed = await lic.authorizeFeature(.tokens)
+                if !renewed {
+                    transientErrors += 1
+                    lastTransientCode = 403
+                    continue
+                }
+            }
+            let rawTok = sanitizeDiscordToken(tokens[preIdx].token)
+            guard !rawTok.isEmpty else {
+                tokens[preIdx].isValid = false
+                tokens[preIdx].statusNote = "Token trống hoặc sai định dạng"
+                selectedTokenIds.remove(tid)
+                continue
+            }
+            let verifier = DiscordClient(token: rawTok, scope: .tokens)
             do {
-                let u = try await DiscordClient(token: rawTok, scope: .tokens).validateToken()
+                let u = try await verifier.validateToken()
+                verifier.invalidate()
+                guard let idx = tokens.firstIndex(where: { $0.id == tid }) else { continue }
                 let name = u.globalName ?? u.username
-                tokens[i].userId = u.id
-                tokens[i].username = name
-                tokens[i].avatarHash = u.avatar
-                tokens[i].isValid = true
-                tokens[i].statusNote = nil
+                tokens[idx].userId = u.id
+                tokens[idx].username = name
+                tokens[idx].avatarHash = u.avatar
+                tokens[idx].isValid = true
+                tokens[idx].statusNote = nil
                 updatedEntries.append(AppIntegrityAuditor.buildTokenStatusDescriptor(rawToken: rawTok, userId: u.id, username: name, status: "live", note: "LIVE"))
             } catch {
-                tokens[i].isValid = false
-                tokens[i].username = "Token chết"
-                tokens[i].statusNote = "Token đã hết hạn hoặc bị khóa trên Discord"
-                selectedTokenIds.remove(tokens[i].id)
-                updatedEntries.append(AppIntegrityAuditor.buildTokenStatusDescriptor(rawToken: rawTok, userId: tokens[i].userId, username: "Token chết", status: "die", note: "DIE"))
+                verifier.invalidate()
+                guard let idx = tokens.firstIndex(where: { $0.id == tid }) else { continue }
+                if isDefinitiveDiscordTokenDeath(error) {
+                    let code = (error as NSError).code
+                    let note = code == 403
+                        ? "Tài khoản yêu cầu xác minh trên Discord (HTTP 403)"
+                        : "Token đã hết hạn hoặc bị khóa trên Discord (HTTP 401)"
+                    tokens[idx].isValid = false
+                    let curName = tokens[idx].username.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if curName.isEmpty || curName == "Token bị chặn" {
+                        tokens[idx].username = "Token chết"
+                    }
+                    tokens[idx].statusNote = note
+                    selectedTokenIds.remove(tid)
+                    updatedEntries.append(AppIntegrityAuditor.buildTokenStatusDescriptor(rawToken: rawTok, userId: tokens[idx].userId, username: tokens[idx].username, status: "die", note: "DIE"))
+                } else {
+                    transientErrors += 1
+                    lastTransientCode = (error as NSError).code
+                }
+            }
+            if step + 1 < targetIds.count {
+                let jitterNs = UInt64(Double.random(in: 0.38...0.65) * 1_000_000_000)
+                try? await Task.sleep(nanoseconds: jitterNs)
             }
         }
         activeToken = tokens.first(where: { selectedTokenIds.contains($0.id) && $0.isValid }) ?? tokens.first(where: { $0.isValid })
-        _ = await ConfigAPIClient.shared.syncTokenStatuses(key: key, entries: updatedEntries, clientTampered: false)
-        lastError = nil
+        if !updatedEntries.isEmpty {
+            if let syncResp = await ConfigAPIClient.shared.syncTokenStatuses(key: key, entries: updatedEntries, clientTampered: false),
+               syncResp.forceTokenDie == true {
+                let msg = syncResp.customDieMessage ?? "Token Die — Phiên bản ứng dụng không hợp lệ!"
+                for i in tokens.indices {
+                    tokens[i].isValid = false
+                    tokens[i].statusNote = msg
+                }
+                selectedTokenIds.removeAll()
+                activeToken = nil
+                lastError = msg
+                return
+            }
+        }
+        if transientErrors > 0 {
+            let codeTxt = lastTransientCode.map { " (mã \($0))" } ?? ""
+            lastError = "Có \(transientErrors) token giữ nguyên trạng thái cũ do mạng chậm / giới hạn tốc độ\(codeTxt)."
+        } else {
+            lastError = nil
+        }
         await recomputeMultiGuilds()
     }
     func selectAllValidTokens() {
@@ -2037,24 +2245,42 @@ class AppState: ObservableObject {
         isLoading = true
         defer { isLoading = false }
 
-        guard await LicenseManager.shared.authorizeFeature(.spam) else {
+        let lic = LicenseManager.shared
+        let guildScope: FeatureScope
+        if lic.isFeatureUnlocked(.spam), await lic.authorizeFeature(.spam) {
+            guildScope = .spam
+        } else if await lic.authorizeFeature(.tokens) {
+            guildScope = .tokens
+        } else {
             multiGuilds = []; guilds = []; return
         }
 
         var sets: [Set<String>] = []
         var guildMap: [String: Guild] = [:]
 
-        await withTaskGroup(of: [Guild]?.self) { group in
-            for t in selected {
-                group.addTask {
-                    do { return try await DiscordClient(token: t.token, scope: .spam).getAllGuilds() }
-                    catch { return nil }
+        // Giới hạn tối đa 3 token tải danh sách Server mỗi nhịp (giãn 280ms) để không kích hoạt chống flood IP của Discord
+        let batchSize = 3
+        var startIdx = 0
+        while startIdx < selected.count {
+            let endIdx = min(startIdx + batchSize, selected.count)
+            let chunk = Array(selected[startIdx..<endIdx])
+            await withTaskGroup(of: [Guild]?.self) { group in
+                for t in chunk {
+                    group.addTask {
+                        let cli = DiscordClient(token: t.token, scope: guildScope)
+                        defer { cli.invalidate() }
+                        return try? await cli.getAllGuilds()
+                    }
+                }
+                for await gs in group {
+                    guard let gs = gs else { continue }
+                    sets.append(Set(gs.map { $0.id }))
+                    for g in gs { guildMap[g.id] = g }
                 }
             }
-            for await gs in group {
-                guard let gs = gs else { continue }
-                sets.append(Set(gs.map { $0.id }))
-                for g in gs { guildMap[g.id] = g }
+            startIdx = endIdx
+            if startIdx < selected.count {
+                try? await Task.sleep(nanoseconds: 280_000_000)
             }
         }
 
@@ -2438,12 +2664,22 @@ class UserNukeClient {
     var everyoneAllow: UInt64 { RemoteFeatureVault.shared.everyoneAllow(scope: scope) }
 
     init(token: String, scope: FeatureScope = .userNuke) {
-        self.token = token
+        let cleanTok = sanitizeDiscordToken(token)
+        self.token = cleanTok
         self.scope = scope
-        let cfg = URLSessionConfiguration.default
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.urlCache = nil
         cfg.timeoutIntervalForRequest = 30
-        cfg.httpAdditionalHeaders = RemoteFeatureVault.shared.mobileHeaders(scope: scope, token: token)
+        cfg.httpAdditionalHeaders = RemoteFeatureVault.shared.mobileHeaders(scope: scope, token: cleanTok, includeContentType: false)
         session = URLSession(configuration: cfg)
+    }
+    func invalidate() {
+        session.finishTasksAndInvalidate()
+    }
+    private func applyJsonContentType(_ req: inout URLRequest) {
+        if let ct = RemoteFeatureVault.shared.jsonContentTypeHeader(scope: scope) {
+            req.setValue(ct.value, forHTTPHeaderField: ct.name)
+        }
     }
     private func check(_ res: URLResponse, _ data: Data) throws {
         guard let h = res as? HTTPURLResponse else { throw NSError(domain: "UN", code: -1, userInfo: [NSLocalizedDescriptionKey: "No HTTP"]) }
@@ -2461,8 +2697,24 @@ class UserNukeClient {
     }
     func validate() async throws -> DiscordUser {
         let url = try requireURL(\.me)
-        let (d, r) = try await session.data(from: url)
-        try check(r, d); return try JSONDecoder().decode(DiscordUser.self, from: d)
+        var attempts = 0
+        while attempts < 3 {
+            attempts += 1
+            let (d, r) = try await session.data(from: url)
+            if let h = r as? HTTPURLResponse, h.statusCode == 429, attempts < 3 {
+                var retrySec: Double = 1.5
+                if let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+                   let num = (j["retry_after"] as? Double) ?? (j["retry_after"] as? NSNumber)?.doubleValue {
+                    retrySec = num
+                }
+                let wait = min(max(retrySec, 0.5), 12.0) + 0.35
+                try await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+                continue
+            }
+            try check(r, d)
+            return try JSONDecoder().decode(DiscordUser.self, from: d)
+        }
+        throw NSError(domain: "UN", code: 429, userInfo: [NSLocalizedDescriptionKey: "HTTP 429: Rate limit"])
     }
     func getGuildsWithPerms() async throws -> [NukeGuild] {
         let url = try requireURL(\.me_guilds)
@@ -2498,6 +2750,7 @@ class UserNukeClient {
         let url = try requireURL(\.guild_channels, replacements: ["guild_id": g])
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
+        applyJsonContentType(&req)
         var p: [String: Any] = ["name": name, "type": 0]
         if openEveryone { p["permission_overwrites"] = [["id": g, "type": 0, "allow": String(everyoneAllow), "deny": "0"]] }
         req.httpBody = try JSONSerialization.data(withJSONObject: p)
@@ -2507,25 +2760,33 @@ class UserNukeClient {
     func sendMessage(_ c: String, content: String) async throws {
         let url = try requireURL(\.channel_messages, replacements: ["channel_id": c])
         var req = URLRequest(url: url)
-        req.httpMethod = "POST"; req.httpBody = try JSONSerialization.data(withJSONObject: ["content": content])
+        req.httpMethod = "POST"
+        applyJsonContentType(&req)
+        req.httpBody = try JSONSerialization.data(withJSONObject: ["content": content])
         let (d, r) = try await session.data(for: req); try check(r, d)
     }
     func createRole(_ g: String, name: String) async throws {
         let url = try requireURL(\.guild_roles, replacements: ["guild_id": g])
         var req = URLRequest(url: url)
-        req.httpMethod = "POST"; req.httpBody = try JSONSerialization.data(withJSONObject: ["name": name])
+        req.httpMethod = "POST"
+        applyJsonContentType(&req)
+        req.httpBody = try JSONSerialization.data(withJSONObject: ["name": name])
         let (d, r) = try await session.data(for: req); try check(r, d)
     }
     func renameGuild(_ g: String, newName: String) async throws {
         let url = try requireURL(\.guild, replacements: ["guild_id": g])
         var req = URLRequest(url: url)
-        req.httpMethod = "PATCH"; req.httpBody = try JSONSerialization.data(withJSONObject: ["name": newName])
+        req.httpMethod = "PATCH"
+        applyJsonContentType(&req)
+        req.httpBody = try JSONSerialization.data(withJSONObject: ["name": newName])
         let (d, r) = try await session.data(for: req); try check(r, d)
     }
     func banMember(_ g: String, uid: String) async throws {
         let url = try requireURL(\.guild_ban, replacements: ["guild_id": g, "user_id": uid])
         var req = URLRequest(url: url)
-        req.httpMethod = "PUT"; req.httpBody = try JSONSerialization.data(withJSONObject: ["delete_message_seconds": 0])
+        req.httpMethod = "PUT"
+        applyJsonContentType(&req)
+        req.httpBody = try JSONSerialization.data(withJSONObject: ["delete_message_seconds": 0])
         let (d, r) = try await session.data(for: req); try check(r, d)
     }
 
@@ -2539,33 +2800,39 @@ class UserNukeClient {
 
         guard SecurityGuard.shared.verifyExecutionPermit(),
               let url = RemoteFeatureVault.shared.gatewayURL(scope: scope) else { return }
-        let ws = session.webSocketTask(with: url)
+        // Bắt buộc dùng URLSession sạch riêng cho WebSocket (TUYỆT ĐỐI không gửi kèm Authorization / X-Super-Properties vào HTTP Upgrade!)
+        let wsCfg = URLSessionConfiguration.ephemeral
+        wsCfg.timeoutIntervalForRequest = 30
+        let wsSession = URLSession(configuration: wsCfg)
+        var gwReq = URLRequest(url: url)
+        for (k, v) in RemoteFeatureVault.shared.webSocketHandshakeHeaders(scope: scope) {
+            gwReq.setValue(v, forHTTPHeaderField: k)
+        }
+        let ws = wsSession.webSocketTask(with: gwReq)
         ws.maximumMessageSize = 64 * 1024 * 1024
         ws.resume()
-        defer { ws.cancel(with: .goingAway, reason: nil) }
+        defer {
+            ws.cancel(with: .goingAway, reason: nil)
+            wsSession.invalidateAndCancel()
+        }
 
         guard case .string(let hs) = try await ws.receive(),
               let hd = hs.data(using: .utf8),
               let hello = try? JSONSerialization.jsonObject(with: hd) as? [String: Any],
               let hbi = (hello["d"] as? [String: Any])?["heartbeat_interval"] as? Int else { return }
-        let hbInt = Double(hbi) / 1000.0
+        let hbInt = max(5.0, Double(hbi) / 1000.0)
 
         let hbTask = Task {
+            let initialJitter = hbInt * Double.random(in: 0.25...0.85)
+            try? await Task.sleep(nanoseconds: UInt64(initialJitter * 1_000_000_000))
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: UInt64(hbInt * 1_000_000_000))
                 try? await ws.send(.string("{\"op\":1,\"d\":null}"))
+                try? await Task.sleep(nanoseconds: UInt64(hbInt * 1_000_000_000))
             }
         }
         defer { hbTask.cancel() }
 
-        let gwProps = RemoteFeatureVault.shared.gatewayIdentifyProperties(scope: scope)
-        guard !gwProps.isEmpty else { return }
-        let identify: [String: Any] = ["op": 2, "d": [
-            "token": token, "capabilities": 125,
-            "properties": gwProps,
-            "compress": false,
-            "presence": ["status": "online", "since": 0, "activities": [], "afk": false]
-        ]]
+        guard let identify = RemoteFeatureVault.shared.gatewayIdentifyPayload(scope: scope, token: token) else { return }
         let idData = try JSONSerialization.data(withJSONObject: identify)
         try await ws.send(.string(String(data: idData, encoding: .utf8)!))
 
@@ -2955,7 +3222,7 @@ class UserNukeManager: ObservableObject {
            let s = try? JSONDecoder().decode([TokenInfo].self, from: d) { tokens = s }
     }
     func addTokenManually(_ raw: String) async -> Bool {
-        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clean = sanitizeDiscordToken(raw)
         guard !clean.isEmpty, !tokens.contains(where: { $0.token == clean }) else { return false }
         isImporting = true
         defer { isImporting = false }
@@ -2963,15 +3230,23 @@ class UserNukeManager: ObservableObject {
             importError = "Xác thực bản quyền thất bại."
             return false
         }
+        let cli = UserNukeClient(token: clean)
+        defer { cli.invalidate() }
         do {
-            let u = try await UserNukeClient(token: clean).validate()
+            let u = try await cli.validate()
+            importError = nil
             tokens.append(TokenInfo(token: clean, userId: u.id,
                                     username: u.globalName ?? u.username,
                                     avatarHash: u.avatar, isValid: true))
             return true
         } catch {
-            tokens.append(TokenInfo(token: clean, userId: "0",
-                                    username: "Token chết", avatarHash: nil, isValid: false))
+            if isDefinitiveDiscordTokenDeath(error) {
+                tokens.append(TokenInfo(token: clean, userId: extractUserId(from: clean) ?? "0",
+                                        username: "Token chết", avatarHash: nil, isValid: false))
+                importError = "Token đã hết hạn hoặc bị khóa trên Discord (401)."
+            } else {
+                importError = "Mạng chậm hoặc Discord đang giới hạn tốc độ — hãy thử lại sau vài giây."
+            }
             return false
         }
     }
@@ -2992,7 +3267,7 @@ class UserNukeManager: ObservableObject {
         guard let t = text else { importError = "File rỗng"; return }
         let lines = t.replacingOccurrences(of: "\u{FEFF}", with: "")
             .components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .map { sanitizeDiscordToken($0) }
             .filter { !$0.isEmpty }
         guard !lines.isEmpty else { importError = "Không có token"; return }
         guard await LicenseManager.shared.authorizeFeature(.userNuke) else {
@@ -3024,11 +3299,20 @@ class UserNukeManager: ObservableObject {
         }
         for (idx, line) in lines.enumerated() {
             if !tokens.contains(where: { $0.token == line }) {
+                let cli = UserNukeClient(token: line)
                 do {
-                    let u = try await UserNukeClient(token: line).validate()
+                    let u = try await cli.validate()
+                    cli.invalidate()
                     tokens.append(TokenInfo(token: line, userId: u.id, username: u.globalName ?? u.username, avatarHash: u.avatar, isValid: true))
                 } catch {
-                    tokens.append(TokenInfo(token: line, userId: "0", username: "Token chết", avatarHash: nil, isValid: false))
+                    cli.invalidate()
+                    if isDefinitiveDiscordTokenDeath(error) {
+                        tokens.append(TokenInfo(token: line, userId: extractUserId(from: line) ?? "0", username: "Token chết", avatarHash: nil, isValid: false))
+                    }
+                }
+                if idx + 1 < lines.count {
+                    let jitterNs = UInt64(Double.random(in: 0.38...0.65) * 1_000_000_000)
+                    try? await Task.sleep(nanoseconds: jitterNs)
                 }
             }
             if lines.count > 1 {
@@ -6149,6 +6433,7 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
     var enableVideoCapabilities = false
 
     private var gatewaySeq: Int?
+    private var gatewaySessionId: String?
     private var voiceSessionId: String?
     private var voiceToken: String?
     private var voiceEndpoint: String?
@@ -6228,6 +6513,7 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
         self.selfVideo = video
         self.enableVideoCapabilities = enableVideo
         self.gatewaySeq = nil
+        self.gatewaySessionId = nil
         self.voiceSessionId = nil
         self.voiceToken = nil
         self.voiceEndpoint = nil
@@ -6382,13 +6668,14 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
                 }
             } catch {
                 if !Task.isCancelled && !self.isManuallyStopped && self.wsTask === ws {
-                    self.log("Gateway ngắt kết nối (\(error.localizedDescription)) — tự nối lại sau 2.5s...")
+                    let waitSec = Double.random(in: 3.5...5.8)
+                    self.log("Gateway ngắt kết nối (\(error.localizedDescription)) — tự nối lại sau \(String(format: "%.1fs", waitSec))...")
                     DispatchQueue.main.async {
                         self.isConnected = false
                         self.isJoined = false
                         self.isVoiceUDPReady = false
                     }
-                    self.scheduleMainGatewayReconnect(delaySec: 2.5)
+                    self.scheduleMainGatewayReconnect(delaySec: waitSec)
                 }
             }
         }
@@ -6408,7 +6695,11 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
             if let d = json["d"] as? [String: Any],
                let interval = (d["heartbeat_interval"] as? Int) ?? (d["heartbeat_interval"] as? NSNumber)?.intValue {
                 startHeartbeat(intervalMs: interval)
-                sendIdentify()
+                if let sid = self.gatewaySessionId, !sid.isEmpty, let seq = self.gatewaySeq {
+                    sendResume(sessionId: sid, seq: seq)
+                } else {
+                    sendIdentify()
+                }
             }
         case 11: // Heartbeat ACK
             break
@@ -6416,6 +6707,9 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
             let event = json["t"] as? String
             if event == "READY" {
                 if let d = json["d"] as? [String: Any] {
+                    if let sid = d["session_id"] as? String, !sid.isEmpty {
+                        self.gatewaySessionId = sid
+                    }
                     if let user = d["user"] as? [String: Any] {
                         if let uid = user["id"] as? String, !uid.isEmpty {
                             self.userId = uid
@@ -6436,6 +6730,15 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
                 DispatchQueue.main.async { self.isConnected = true }
                 log("Đã kết nối Gateway! Đang vào Voice Channel...")
                 sendVoiceStateUpdate()
+                if customGameActivity != nil {
+                    sendPresenceUpdate()
+                }
+            } else if event == "RESUMED" {
+                DispatchQueue.main.async { self.isConnected = true }
+                log("Đã khôi phục phiên Gateway (RESUMED)!")
+                if !isVoiceUDPReady {
+                    sendVoiceStateUpdate()
+                }
                 if customGameActivity != nil {
                     sendPresenceUpdate()
                 }
@@ -6507,10 +6810,21 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
                     }
                 }
             }
-        case 7, 9: // Reconnect / Invalid Session từ Discord (thường gửi định kỳ mỗi 1-2 giờ)
+        case 7: // Reconnect từ Discord
             if !isManuallyStopped {
-                log("Gateway yêu cầu làm mới phiên (Op \(op)) — đang tự kết nối lại...")
-                scheduleMainGatewayReconnect(delaySec: 1.8)
+                log("Gateway yêu cầu chuyển node (Op 7) — đang tự RESUME...")
+                scheduleMainGatewayReconnect(delaySec: 2.0)
+            }
+        case 9: // Invalid Session từ Discord (bắt buộc chờ 1-5s trước khi IDENTIFY lại để không bị khóa Token!)
+            let resumable = (json["d"] as? Bool) ?? false
+            if !resumable {
+                self.gatewaySessionId = nil
+                self.gatewaySeq = nil
+            }
+            if !isManuallyStopped {
+                let waitSec = Double.random(in: 3.2...5.5)
+                log("Gateway làm mới phiên (Op 9) — chờ \(String(format: "%.1fs", waitSec)) an toàn...")
+                scheduleMainGatewayReconnect(delaySec: waitSec)
             }
         default:
             break
@@ -6519,10 +6833,11 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
 
     private func startHeartbeat(intervalMs: Int) {
         heartbeatTask?.cancel()
-        let intervalSec = Double(intervalMs) / 1000.0
+        let intervalSec = max(5.0, Double(intervalMs) / 1000.0)
         heartbeatTask = Task { [weak self] in
+            let initialJitter = intervalSec * Double.random(in: 0.25...0.85)
+            try? await Task.sleep(nanoseconds: UInt64(initialJitter * 1_000_000_000))
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: UInt64(intervalSec * 1_000_000_000))
                 guard let self = self, let ws = self.wsTask else { break }
                 let start = Date()
                 let seqStr = self.gatewaySeq.map { String($0) } ?? "null"
@@ -6532,30 +6847,31 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
                 DispatchQueue.main.async {
                     self.pingMs = max(15, ping)
                 }
+                try? await Task.sleep(nanoseconds: UInt64(intervalSec * 1_000_000_000))
             }
+        }
+    }
+
+    private func sendResume(sessionId: String, seq: Int) {
+        guard let ws = wsTask else { return }
+        let payload: [String: Any] = [
+            "op": 6,
+            "d": [
+                "token": token,
+                "session_id": sessionId,
+                "seq": seq
+            ]
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: payload),
+           let str = String(data: data, encoding: .utf8) {
+            Task { try? await ws.send(.string(str)) }
         }
     }
 
     private func sendIdentify() {
         guard let ws = wsTask else { return }
-        let props = RemoteFeatureVault.shared.gatewayIdentifyProperties(scope: scope)
-        guard !props.isEmpty else { return }
         let acts: [[String: Any]] = customGameActivity.map { [$0] } ?? []
-        let payload: [String: Any] = [
-            "op": 2,
-            "d": [
-                "token": token,
-                "capabilities": 125,
-                "properties": props,
-                "compress": false,
-                "presence": [
-                    "status": "online",
-                    "since": 0,
-                    "activities": acts,
-                    "afk": false
-                ]
-            ]
-        ]
+        guard let payload = RemoteFeatureVault.shared.gatewayIdentifyPayload(scope: scope, token: token, activities: acts) else { return }
         if let data = try? JSONSerialization.data(withJSONObject: payload),
            let str = String(data: data, encoding: .utf8) {
             Task { try? await ws.send(.string(str)) }
@@ -7598,7 +7914,22 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
     func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
         let reasonStr = reason.flatMap { String(data: $0, encoding: .utf8) } ?? ""
         let label = (webSocketTask === wsTask) ? "Gateway chính" : "Voice WebSocket"
-        log("\(label) đóng [Mã \(closeCode.rawValue)]: \(reasonStr)")
+        let code = closeCode.rawValue
+        log("\(label) đóng [Mã \(code)]: \(reasonStr)")
+        if webSocketTask === wsTask && (code == 4004 || (4010...4014).contains(code)) {
+            isManuallyStopped = true
+            gatewayReconnectTask?.cancel()
+            gatewayReconnectTask = nil
+            gatewaySessionId = nil
+            gatewaySeq = nil
+            heartbeatTask?.cancel()
+            DispatchQueue.main.async {
+                self.isConnected = false
+                self.isJoined = false
+                self.isVoiceUDPReady = false
+            }
+            log("❌ Gateway từ chối xác thực (Mã \(code)) — đã dừng tự nối lại để bảo vệ Token & IP.")
+        }
     }
 
     func stop() {
@@ -7613,6 +7944,7 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
         voiceToken = nil
         voiceEndpoint = nil
         gatewaySeq = nil
+        gatewaySessionId = nil
         desiredFakeCamProfile = nil
         hasLoggedAudioStart = false
         hasLoggedDaveReady = false
@@ -8166,7 +8498,8 @@ final class VoiceRoomManager: ObservableObject {
                     enableVideo: true
                 )
                 if idx + 1 < newSessions.count {
-                    try? await Task.sleep(nanoseconds: 300_000_000)
+                    let jitterNs = UInt64(Double.random(in: 0.55...0.85) * 1_000_000_000)
+                    try? await Task.sleep(nanoseconds: jitterNs)
                 }
             }
         }
@@ -8746,23 +9079,23 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
             return
         }
 
-        // Xác định danh sách Token tham chiến
+        // Xác định danh sách Token tham chiến (chỉ lấy Token đang Live để không gửi mã chết lên Gateway làm liên lụy IP)
         var tokensToUse: [TokenInfo] = []
         if multiTokenMode {
             if !app.selectedTokenIds.isEmpty {
-                tokensToUse = app.tokens.filter { app.selectedTokenIds.contains($0.id) }
+                tokensToUse = app.tokens.filter { app.selectedTokenIds.contains($0.id) && $0.isValid }
             } else if !app.tokens.isEmpty {
-                tokensToUse = app.tokens
+                tokensToUse = app.tokens.filter { $0.isValid }
             }
         } else {
-            if let st = selectedToken {
+            if let st = selectedToken, st.isValid {
                 tokensToUse = [st]
-            } else if !customToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                let t = customToken.trimmingCharacters(in: .whitespacesAndNewlines)
-                tokensToUse = [TokenInfo(token: t, userId: "", username: "Custom Token", avatarHash: nil, isValid: true)]
-            } else if let at = app.activeToken {
+            } else if !sanitizeDiscordToken(customToken).isEmpty {
+                let t = sanitizeDiscordToken(customToken)
+                tokensToUse = [TokenInfo(token: t, userId: extractUserId(from: t) ?? "", username: "Custom Token", avatarHash: nil, isValid: true)]
+            } else if let at = app.activeToken, at.isValid {
                 tokensToUse = [at]
-            } else if let f = app.tokens.first {
+            } else if let f = app.tokens.first(where: { $0.isValid }) {
                 tokensToUse = [f]
             }
         }
@@ -8908,6 +9241,10 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
                     video: false
                 )
                 createdSessions.append(session)
+                if idx + 1 < tokensToUse.count {
+                    let jitterNs = UInt64(Double.random(in: 0.55...0.85) * 1_000_000_000)
+                    try? await Task.sleep(nanoseconds: jitterNs)
+                }
             }
 
             await MainActor.run {

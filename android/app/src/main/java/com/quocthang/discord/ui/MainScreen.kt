@@ -566,12 +566,14 @@ private fun AccountsTab(licState: LicenseUiState, st: StudioUiState) {
     var busy by remember { mutableStateOf(false) }
     var showWebLogin by remember { mutableStateOf(false) }
     var webLoginUrl by remember { mutableStateOf("") }
+    var webLoginUa by remember { mutableStateOf<String?>(null) }
     var authHdrName by remember { mutableStateOf("Authorization") }
 
     if (showWebLogin && webLoginUrl.isNotEmpty()) {
         DiscordWebLoginDialog(
             loginUrl = webLoginUrl,
             authHeaderName = authHdrName,
+            customUserAgent = webLoginUa,
             onTokenCaptured = { tok ->
                 showWebLogin = false
                 scope.launch {
@@ -617,6 +619,7 @@ private fun AccountsTab(licState: LicenseUiState, st: StudioUiState) {
                             val origin = cfg?.origin
                             if (ok && !origin.isNullOrEmpty()) {
                                 webLoginUrl = "$origin/login"
+                                webLoginUa = RemoteFeatureVault.preferredBrowserUserAgent(FeatureScope.TOKENS)
                                 authHdrName = cfg.headers?.auth ?: "Authorization"
                                 showWebLogin = true
                             } else {
@@ -647,12 +650,26 @@ private fun AccountsTab(licState: LicenseUiState, st: StudioUiState) {
                         scope.launch {
                             busy = true
                             var okCount = 0
-                            for (ln in lines) {
-                                if (StudioController.addAndVerifyToken(ln).isSuccess) okCount++
+                            var lastErr: String? = null
+                            for ((idx, ln) in lines.withIndex()) {
+                                val r = StudioController.addAndVerifyToken(ln)
+                                if (r.isSuccess) {
+                                    okCount++
+                                } else {
+                                    lastErr = r.exceptionOrNull()?.message
+                                }
+                                if (idx + 1 < lines.size) {
+                                    kotlinx.coroutines.delay(450L)
+                                }
                             }
                             busy = false
-                            tokenInput = ""
-                            Toast.makeText(ctx, "Đã xác thực thành công $okCount/${lines.size} tài khoản!", Toast.LENGTH_SHORT).show()
+                            if (okCount > 0) tokenInput = ""
+                            val toastMsg = if (okCount == lines.size) {
+                                "✅ Đã xác thực thành công $okCount/${lines.size} tài khoản!"
+                            } else {
+                                "Đã thêm $okCount/${lines.size} tài khoản${if (!lastErr.isNullOrEmpty()) " • $lastErr" else ""}"
+                            }
+                            Toast.makeText(ctx, toastMsg, Toast.LENGTH_LONG).show()
                         }
                     },
                     enabled = !busy && tokenInput.isNotBlank(),

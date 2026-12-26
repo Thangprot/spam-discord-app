@@ -16,6 +16,7 @@ import com.quocthang.discord.security.RemoteGamePresetDTO
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -117,10 +118,12 @@ object StudioController {
     }
 
     suspend fun addAndVerifyToken(rawToken: String): Result<DiscordAccount> {
-        val clean = rawToken.trim().removeSurrounding("\"")
+        val clean = DiscordAccount.sanitizeToken(rawToken)
         if (clean.isEmpty()) return Result.failure(IllegalArgumentException("Token trống"))
-        val verified = DiscordApiClient.verifyAccount(clean, FeatureScope.TOKENS)
-            ?: return Result.failure(IllegalStateException("Token không hợp lệ hoặc chưa mở quyền Token"))
+        val verifyRes = DiscordApiClient.verifyAccountResult(clean, FeatureScope.TOKENS)
+        val verified = verifyRes.getOrElse { err ->
+            return Result.failure(err)
+        }
 
         val existing = _state.value.accounts.filterNot { it.token == clean || it.userId == verified.userId }
         val next = listOf(verified) + existing
@@ -130,8 +133,15 @@ object StudioController {
             primaryAccountId = _state.value.primaryAccountId ?: verified.id
         )
         addLog("✅ Đã thêm tài khoản: ${verified.username}")
-        ensurePassiveVoiceWatcher()
+        // Giãn nhịp giữa bước kiểm tra Token, tải danh sách Server và mở kết nối Gateway để Discord không đánh dấu bất thường
+        delay(350L)
         refreshGuilds()
+        scope.launch {
+            delay(900L)
+            if (!_state.value.isVoiceActive) {
+                ensurePassiveVoiceWatcher()
+            }
+        }
         return Result.success(verified)
     }
 
@@ -324,12 +334,20 @@ object StudioController {
                 return@launch
             }
 
-            stopVoiceStudio(keepLogs = true)
+            stopVoiceStudio(keepLogs = true, resumePassiveWatcher = false)
+            // Tạm ngắt passiveWatcher nếu tài khoản chính cũng tham gia phiên Voice Studio để KHÔNG mở 2 kết nối Gateway trùng nhau trên cùng 1 Token!
+            val primaryId = cur.primaryAccount?.id
+            if (primaryId != null && accountsToRun.any { it.id == primaryId }) {
+                passiveWatcher?.disconnectAll()
+                passiveWatcher = null
+            }
+
             _state.value = _state.value.copy(isVoiceActive = true)
             addLog("🚀 Kết nối ${accountsToRun.size} acc vào phòng [$channelId] (${cfg.sourceMode.labelVi} • ${cfg.voicePreset.labelVi})...")
 
             val created = mutableListOf<DiscordVoiceSession>()
-            for (acc in accountsToRun) {
+            for ((idx, acc) in accountsToRun.withIndex()) {
+                val isPrimaryAcc = (acc.id == primaryId)
                 val sess = DiscordVoiceSession(
                     account = acc,
                     scope = primaryScope,
@@ -341,6 +359,11 @@ object StudioController {
                             isVoiceUdpReady = anyUdp || udpReady,
                             isFakeCamStreaming = anyVid || videoReady
                         )
+                    },
+                    onDetectedOwnVoiceRoom = { room ->
+                        if (isPrimaryAcc) {
+                            _state.value = _state.value.copy(detectedRoom = room)
+                        }
                     },
                     onRequestVideoKeyFrame = {
                         fakeCamEngine?.requestKeyFrame()
@@ -356,6 +379,9 @@ object StudioController {
                     enableVideoTransport = needCam
                 )
                 created.add(sess)
+                if (idx + 1 < accountsToRun.size) {
+                    delay(450L)
+                }
             }
             synchronized(activeVoiceSessions) {
                 activeVoiceSessions.clear()
@@ -395,7 +421,7 @@ object StudioController {
         }
     }
 
-    fun stopVoiceStudio(keepLogs: Boolean = false) {
+    fun stopVoiceStudio(keepLogs: Boolean = false, resumePassiveWatcher: Boolean = true) {
         audioEngine?.stop()
         audioEngine = null
         fakeCamEngine?.stop()
@@ -411,6 +437,14 @@ object StudioController {
             micLevel = 0f
         )
         if (!keepLogs) addLog("⏹ Đã ngắt Voice Studio.")
+        if (resumePassiveWatcher && _state.value.primaryAccount != null) {
+            scope.launch {
+                delay(1200L)
+                if (!_state.value.isVoiceActive) {
+                    ensurePassiveVoiceWatcher()
+                }
+            }
+        }
     }
 
     fun applyFakeGamePreset(preset: RemoteGamePresetDTO?) {

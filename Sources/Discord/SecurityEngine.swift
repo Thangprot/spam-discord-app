@@ -76,6 +76,7 @@ struct RemoteVoiceDTO: Codable {
     let gw_os: String?
     let gw_browser: String?
     let gw_device: String?
+    let gw_capabilities: Int?
     let audio_codec: String?
     let video_codec: String?
     let audio_pt: Int?
@@ -526,6 +527,7 @@ final class RemoteFeatureVault {
     }
 
     func hasValidPermit(for scope: FeatureScope) -> Bool {
+        guard SecurityGuard.shared.verifyExecutionPermit() else { return false }
         lock.lock()
         defer { lock.unlock() }
         guard let entry = _scopes[scope] else { return false }
@@ -701,7 +703,7 @@ final class RemoteFeatureVault {
         }
         lock.unlock()
 
-        let headers = mobileHeaders(scope: scope, token: token)
+        let headers = mobileHeaders(scope: scope, token: token, includeContentType: true)
         guard !headers.isEmpty else { return ("", lockedGameAppId) }
 
         let sessionCfg = URLSessionConfiguration.ephemeral
@@ -735,29 +737,39 @@ final class RemoteFeatureVault {
         return ("", lockedGameAppId)
     }
 
-    func desktopHeaders(scope: FeatureScope, token: String) -> [String: String] {
+    func jsonContentTypeHeader(scope: FeatureScope) -> (name: String, value: String)? {
+        guard let cfg = validConfig(for: scope),
+              let h = cfg.headers,
+              let k = h.content_type, !k.isEmpty,
+              let v = h.json_mime, !v.isEmpty else { return nil }
+        return (k, v)
+    }
+
+    func desktopHeaders(scope: FeatureScope, token: String, includeContentType: Bool = false) -> [String: String] {
         guard let cfg = validConfig(for: scope), let h = cfg.headers else { return [:] }
         var out: [String: String] = [:]
         if let k = h.auth { out[k] = token }
-        if let k = h.content_type, let v = h.json_mime { out[k] = v }
-        if let k = h.user_agent, let v = cfg.user_agent_desktop { out[k] = v }
-        if let k = h.super_props, let v = cfg.super_properties_desktop { out[k] = v }
-        if let k = h.locale_key, let v = h.locale_val { out[k] = v }
+        if includeContentType, let k = h.content_type, let v = h.json_mime { out[k] = v }
+        if let k = h.user_agent, let v = (cfg.user_agent_desktop ?? cfg.user_agent_mobile), !v.isEmpty { out[k] = v }
+        if let k = h.super_props, let v = (cfg.super_properties_desktop ?? cfg.super_properties_mobile), !v.isEmpty { out[k] = v }
+        if let k = h.locale_key, let v = h.locale_val, !v.isEmpty { out[k] = v }
+        if let k = h.tz_key, let v = h.tz_val, !v.isEmpty { out[k] = v }
+        if let k = h.origin, let v = cfg.origin, !v.isEmpty { out[k] = v }
+        if let k = h.referer, let v = cfg.referer, !v.isEmpty { out[k] = v }
         return out
     }
 
-    func mobileHeaders(scope: FeatureScope, token: String) -> [String: String] {
+    func mobileHeaders(scope: FeatureScope, token: String, includeContentType: Bool = false) -> [String: String] {
         guard let cfg = validConfig(for: scope), let h = cfg.headers else { return [:] }
         var out: [String: String] = [:]
         if let k = h.auth { out[k] = token }
-        if let k = h.content_type, let v = h.json_mime { out[k] = v }
-        if let k = h.user_agent, let v = cfg.user_agent_mobile { out[k] = v }
-        if let k = h.super_props, let v = cfg.super_properties_mobile { out[k] = v }
-        if let k = h.locale_key, let v = h.locale_val { out[k] = v }
-        if let k = h.tz_key, let v = h.tz_val { out[k] = v }
-        if let k = h.ctx_key, let v = h.ctx_val { out[k] = v }
-        if let k = h.origin, let v = cfg.origin { out[k] = v }
-        if let k = h.referer, let v = cfg.referer { out[k] = v }
+        if includeContentType, let k = h.content_type, let v = h.json_mime { out[k] = v }
+        if let k = h.user_agent, let v = (cfg.user_agent_mobile ?? cfg.user_agent_desktop), !v.isEmpty { out[k] = v }
+        if let k = h.super_props, let v = (cfg.super_properties_mobile ?? cfg.super_properties_desktop), !v.isEmpty { out[k] = v }
+        if let k = h.locale_key, let v = h.locale_val, !v.isEmpty { out[k] = v }
+        if let k = h.tz_key, let v = h.tz_val, !v.isEmpty { out[k] = v }
+        if let k = h.origin, let v = cfg.origin, !v.isEmpty { out[k] = v }
+        if let k = h.referer, let v = cfg.referer, !v.isEmpty { out[k] = v }
         return out
     }
 
@@ -885,10 +897,56 @@ final class RemoteFeatureVault {
         return out
     }
 
-    func gatewayIdentifyProperties(scope: FeatureScope) -> [String: String] {
-        guard let v = voiceConfig(scope: scope),
-              let os = v.gw_os, let br = v.gw_browser, let dev = v.gw_device else { return [:] }
-        return ["os": os, "browser": br, "device": dev]
+    func gatewayIdentifyProperties(scope: FeatureScope) -> [String: Any] {
+        let cfg = validConfig(for: scope)
+        let v = cfg?.voice
+        var props: [String: Any] = [:]
+
+        if let b64 = (cfg?.super_properties_mobile ?? cfg?.super_properties_desktop),
+           let raw = Data(base64Encoded: b64),
+           let decoded = try? JSONSerialization.jsonObject(with: raw) as? [String: Any] {
+            props = decoded
+        }
+
+        if let os = v?.gw_os, !os.isEmpty { props["os"] = os }
+        if let br = v?.gw_browser, !br.isEmpty { props["browser"] = br }
+        if let dev = v?.gw_device { props["device"] = dev }
+
+        if props["browser_user_agent"] == nil,
+           let ua = (cfg?.user_agent_mobile ?? cfg?.user_agent_desktop), !ua.isEmpty {
+            props["browser_user_agent"] = ua
+        }
+        return props
+    }
+
+    func gatewayCapabilities(scope: FeatureScope) -> Int {
+        if let cap = voiceConfig(scope: scope)?.gw_capabilities, cap > 0 {
+            return cap
+        }
+        return 30717
+    }
+
+    func gatewayIdentifyPayload(scope: FeatureScope, token: String, activities: [[String: Any]] = []) -> [String: Any]? {
+        let props = gatewayIdentifyProperties(scope: scope)
+        guard !props.isEmpty else { return nil }
+        return [
+            "op": 2,
+            "d": [
+                "token": token,
+                "capabilities": gatewayCapabilities(scope: scope),
+                "properties": props,
+                "compress": false,
+                "client_state": [
+                    "guild_versions": [String: Int]()
+                ],
+                "presence": [
+                    "status": "online",
+                    "since": 0,
+                    "activities": activities,
+                    "afk": false
+                ]
+            ]
+        ]
     }
 
     func webrtcCodecs(scope: FeatureScope) -> [[String: Any]] {
