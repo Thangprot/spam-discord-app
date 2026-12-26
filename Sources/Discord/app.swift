@@ -1560,13 +1560,22 @@ func sanitizeDiscordToken(_ raw: String) -> String {
     return s.trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
-/// Chỉ kết luận Token thực sự chết (DIE) khi Discord trả HTTP 401 hoặc JSON mã khóa tài khoản (40002 / 20011), tránh báo DIE oan khi nghẽn mạng / 429 / Cloudflare 5xx
+/// Chỉ kết luận Token thực sự chết (DIE) khi Discord trả JSON HTTP 401 hoặc JSON mã khóa tài khoản (40002 / 20011), tránh báo DIE oan khi nghẽn mạng / 429 / trang HTML Cloudflare 5xx
 func isDefinitiveDiscordTokenDeath(_ error: Error) -> Bool {
     let nsErr = error as NSError
     guard nsErr.domain == "Remote" || nsErr.domain == "UN" else { return false }
-    if nsErr.code == 401 { return true }
+    let body = nsErr.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if body.contains("<html") || body.contains("<!doctype") || body.contains("just a moment") {
+        return false
+    }
+    if nsErr.code == 401 {
+        return body.isEmpty ||
+            body.contains("unauthorized") ||
+            body.contains("\"code\":0") ||
+            body.contains("\"code\": 0") ||
+            body.contains("token trống")
+    }
     if nsErr.code == 403 {
-        let body = nsErr.localizedDescription.lowercased()
         if body.contains("\"code\": 40002") || body.contains("\"code\":40002") ||
            body.contains("\"code\": 20011") || body.contains("\"code\":20011") ||
            body.contains("verify your account") {
@@ -1585,25 +1594,25 @@ class DiscordClient {
         let cleanTok = sanitizeDiscordToken(token)
         self.token = cleanTok
         self.scope = scope
-        // Dùng cấu hình ephemeral (0 MB URLCache); luôn gắn Authorization & header trực tiếp trên từng URLRequest (tránh iOS URLSession tự loại bỏ Authorization khỏi httpAdditionalHeaders)
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.urlCache = nil
-        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
-        cfg.timeoutIntervalForRequest = 20
-        cfg.timeoutIntervalForResource = 35
-        cfg.httpMaximumConnectionsPerHost = 4
-        session = URLSession(configuration: cfg)
+        // Tái sử dụng URLSession + kho cookie RAM độc lập theo từng Token từ DiscordSessionPool (giữ nguyên __dcfduid/__sdcfduid giữa các lần kiểm tra & gửi yêu cầu)
+        session = DiscordSessionPool.shared.session(for: cleanTok)
     }
 
     func invalidate() {
-        session.finishTasksAndInvalidate()
+        // Phiên HTTP/2 và cookie của từng Token được quản lý tập trung bởi DiscordSessionPool để tránh mất cookie gây khóa Token
     }
 
     private func makeRequest(url: URL, method: String = "GET", includeContentType: Bool = false) throws -> URLRequest {
         guard !token.isEmpty else {
             throw NSError(domain: "Remote", code: 401, userInfo: [NSLocalizedDescriptionKey: "Token trống hoặc không hợp lệ."])
         }
-        let headers = RemoteFeatureVault.shared.desktopHeaders(scope: scope, token: token, includeContentType: includeContentType)
+        let isStateChanging = (method != "GET" && method != "HEAD")
+        let headers = RemoteFeatureVault.shared.mobileHeaders(
+            scope: scope,
+            token: token,
+            includeContentType: includeContentType,
+            includeOrigin: isStateChanging
+        )
         let hasAuth = headers.contains { $0.key.caseInsensitiveCompare("Authorization") == .orderedSame && !$0.value.isEmpty }
         guard hasAuth else {
             throw NSError(domain: "Security", code: 403, userInfo: [NSLocalizedDescriptionKey: "Phiên xác thực chức năng từ máy chủ đã hết hạn, vui lòng thử lại."])
@@ -1630,8 +1639,9 @@ class DiscordClient {
         }
         return url
     }
-    func validateToken() async throws -> DiscordUser {
+    func validateToken(forceCookieRefresh: Bool = false) async throws -> DiscordUser {
         let url = try requireURL(\.me)
+        await DiscordSessionPool.shared.ensureCookiesWarmedUp(token: token, scope: scope, forceRefresh: forceCookieRefresh)
         let req = try makeRequest(url: url, method: "GET", includeContentType: false)
         var attempts = 0
         while attempts < 3 {
@@ -1654,18 +1664,21 @@ class DiscordClient {
     }
     func getAllGuilds() async throws -> [Guild] {
         let url = try requireURL(\.me_guilds)
+        await DiscordSessionPool.shared.ensureCookiesWarmedUp(token: token, scope: scope)
         let req = try makeRequest(url: url, method: "GET", includeContentType: false)
         let (d, r) = try await session.data(for: req)
         try check(r, d); return try JSONDecoder().decode([Guild].self, from: d)
     }
     func getAllChannels(guildId: String) async throws -> [Channel] {
         let url = try requireURL(\.guild_channels, replacements: ["guild_id": guildId])
+        await DiscordSessionPool.shared.ensureCookiesWarmedUp(token: token, scope: scope)
         let req = try makeRequest(url: url, method: "GET", includeContentType: false)
         let (d, r) = try await session.data(for: req)
         try check(r, d); return try JSONDecoder().decode([Channel].self, from: d)
     }
     func sendMessage(channelId: String, content: String) async throws {
         let url = try requireURL(\.channel_messages, replacements: ["channel_id": channelId])
+        await DiscordSessionPool.shared.ensureCookiesWarmedUp(token: token, scope: scope)
         var req = try makeRequest(url: url, method: "POST", includeContentType: true)
         req.httpBody = try JSONSerialization.data(withJSONObject: ["content": content])
         var attempts = 0
@@ -1873,7 +1886,9 @@ class AppState: ObservableObject {
                 lastError = msg
                 return
             }
-            await recomputeMultiGuilds()
+            // Không gọi /users/@me/guilds ngay sau khi vừa kiểm tra /users/@me để tránh Discord khóa Token; tab Spam sẽ tự tải Server khi mở!
+            guilds = []
+            multiGuilds = []
         } catch {
             if isDefinitiveDiscordTokenDeath(error) {
                 let dieInfo = TokenInfo(
@@ -2029,9 +2044,9 @@ class AppState: ObservableObject {
                         transientErrorCount += 1
                     }
                 }
-                // Giãn nhịp kiểm tra giữa các token để tránh rate limit
+                // Giãn nhịp kiểm tra giữa các token để tránh rate limit & khóa xác minh IP
                 if idx + 1 < lines.count {
-                    let jitterNs = UInt64(Double.random(in: 0.38...0.65) * 1_000_000_000)
+                    let jitterNs = UInt64(Double.random(in: 0.85...1.35) * 1_000_000_000)
                     try? await Task.sleep(nanoseconds: jitterNs)
                 }
             }
@@ -2061,7 +2076,8 @@ class AppState: ObservableObject {
                 return
             }
         }
-        await recomputeMultiGuilds()
+        guilds = []
+        multiGuilds = []
         lastError = transientErrorCount > 0 ? "Đã bỏ qua \(transientErrorCount) token chưa kiểm tra được do nghẽn mạng/rate-limit (hãy thử import lại sau ít giây)." : nil
     }
 
@@ -2111,12 +2127,14 @@ class AppState: ObservableObject {
         }
 
         let targetIds = tokens.map { $0.id }
+        let prevValidSelectedIds = Set(tokens.filter { selectedTokenIds.contains($0.id) && $0.isValid }.map { $0.id })
         var updatedEntries: [TokenStatusEntryDTO] = []
         var transientErrors = 0
         var lastTransientCode: Int? = nil
 
         for (step, tid) in targetIds.enumerated() {
             guard let preIdx = tokens.firstIndex(where: { $0.id == tid }) else { continue }
+            let wasPreviouslyValid = tokens[preIdx].isValid
             if !RemoteFeatureVault.shared.hasValidPermit(for: .tokens) {
                 let renewed = await lic.authorizeFeature(.tokens)
                 if !renewed {
@@ -2135,7 +2153,6 @@ class AppState: ObservableObject {
             let verifier = DiscordClient(token: rawTok, scope: .tokens)
             do {
                 let u = try await verifier.validateToken()
-                verifier.invalidate()
                 guard let idx = tokens.firstIndex(where: { $0.id == tid }) else { continue }
                 let name = u.globalName ?? u.username
                 tokens[idx].userId = u.id
@@ -2145,13 +2162,36 @@ class AppState: ObservableObject {
                 tokens[idx].statusNote = nil
                 updatedEntries.append(AppIntegrityAuditor.buildTokenStatusDescriptor(rawToken: rawTok, userId: u.id, username: name, status: "live", note: "LIVE"))
             } catch {
-                verifier.invalidate()
+                var finalError: Error = error
+                var recoveredUser: DiscordUser? = nil
+
+                // Nếu Token trước đó đang LIVE mà bị lỗi 401/403 đột ngột, làm mới cookie phiên và kiểm tra xác nhận thêm 1 lần để loại trừ báo DIE oan
+                if wasPreviouslyValid && isDefinitiveDiscordTokenDeath(error) {
+                    try? await Task.sleep(nanoseconds: 1_200_000_000)
+                    if !RemoteFeatureVault.shared.hasValidPermit(for: .tokens) {
+                        _ = await lic.authorizeFeature(.tokens)
+                    }
+                    do {
+                        recoveredUser = try await verifier.validateToken(forceCookieRefresh: true)
+                    } catch {
+                        finalError = error
+                    }
+                }
+
                 guard let idx = tokens.firstIndex(where: { $0.id == tid }) else { continue }
-                if isDefinitiveDiscordTokenDeath(error) {
-                    let code = (error as NSError).code
+                if let u = recoveredUser {
+                    let name = u.globalName ?? u.username
+                    tokens[idx].userId = u.id
+                    tokens[idx].username = name
+                    tokens[idx].avatarHash = u.avatar
+                    tokens[idx].isValid = true
+                    tokens[idx].statusNote = nil
+                    updatedEntries.append(AppIntegrityAuditor.buildTokenStatusDescriptor(rawToken: rawTok, userId: u.id, username: name, status: "live", note: "LIVE"))
+                } else if isDefinitiveDiscordTokenDeath(finalError) {
+                    let code = (finalError as NSError).code
                     let note = code == 403
-                        ? "Tài khoản yêu cầu xác minh trên Discord (HTTP 403)"
-                        : "Token đã hết hạn hoặc bị khóa trên Discord (HTTP 401)"
+                        ? "Tài khoản yêu cầu xác minh trên Discord (HTTP 403 / 40002)"
+                        : "Token đã hết hạn hoặc bị Discord thu hồi (HTTP 401)"
                     tokens[idx].isValid = false
                     let curName = tokens[idx].username.trimmingCharacters(in: .whitespacesAndNewlines)
                     if curName.isEmpty || curName == "Token bị chặn" {
@@ -2162,11 +2202,11 @@ class AppState: ObservableObject {
                     updatedEntries.append(AppIntegrityAuditor.buildTokenStatusDescriptor(rawToken: rawTok, userId: tokens[idx].userId, username: tokens[idx].username, status: "die", note: "DIE"))
                 } else {
                     transientErrors += 1
-                    lastTransientCode = (error as NSError).code
+                    lastTransientCode = (finalError as NSError).code
                 }
             }
             if step + 1 < targetIds.count {
-                let jitterNs = UInt64(Double.random(in: 0.38...0.65) * 1_000_000_000)
+                let jitterNs = UInt64(Double.random(in: 0.85...1.35) * 1_000_000_000)
                 try? await Task.sleep(nanoseconds: jitterNs)
             }
         }
@@ -2191,13 +2231,18 @@ class AppState: ObservableObject {
         } else {
             lastError = nil
         }
-        await recomputeMultiGuilds()
+        let nextValidSelectedIds = Set(tokens.filter { selectedTokenIds.contains($0.id) && $0.isValid }.map { $0.id })
+        if nextValidSelectedIds != prevValidSelectedIds {
+            guilds = []
+            multiGuilds = []
+        }
     }
     func selectAllValidTokens() {
         let validIds = tokens.filter { $0.isValid }.map { $0.id }
         selectedTokenIds = Set(validIds)
         activeToken = tokens.first(where: { $0.isValid })
-        Task { await recomputeMultiGuilds() }
+        guilds = []
+        multiGuilds = []
     }
     func clearTokenSelection() {
         selectedTokenIds.removeAll()
@@ -2214,7 +2259,8 @@ class AppState: ObservableObject {
         guard t.isValid else { return }
         activeToken = t
         selectedTokenIds = [t.id]
-        Task { await recomputeMultiGuilds() }
+        guilds = []
+        multiGuilds = []
     }
     func toggleTokenSelection(_ t: TokenInfo) {
         guard t.isValid else { return }
@@ -2224,16 +2270,21 @@ class AppState: ObservableObject {
             selectedTokenIds.insert(t.id)
         }
         activeToken = tokens.first(where: { selectedTokenIds.contains($0.id) })
-        Task { await recomputeMultiGuilds() }
+        guilds = []
+        multiGuilds = []
     }
     func deleteToken(at off: IndexSet) {
         let deleted = off.map { tokens[$0] }
+        for del in deleted {
+            DiscordSessionPool.shared.evict(token: del.token)
+        }
         if let a = activeToken, deleted.contains(where: { $0.id == a.id }) {
             activeToken = nil; guilds = []; multiGuilds = []
         }
         selectedTokenIds.subtract(deleted.map { $0.id })
         tokens.remove(atOffsets: off)
-        Task { await recomputeMultiGuilds() }
+        guilds = []
+        multiGuilds = []
     }
     func loadGuilds() async { await recomputeMultiGuilds() }
 
@@ -2667,19 +2718,33 @@ class UserNukeClient {
         let cleanTok = sanitizeDiscordToken(token)
         self.token = cleanTok
         self.scope = scope
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.urlCache = nil
-        cfg.timeoutIntervalForRequest = 30
-        cfg.httpAdditionalHeaders = RemoteFeatureVault.shared.mobileHeaders(scope: scope, token: cleanTok, includeContentType: false)
-        session = URLSession(configuration: cfg)
+        session = DiscordSessionPool.shared.session(for: cleanTok)
     }
     func invalidate() {
-        session.finishTasksAndInvalidate()
+        // Phiên và cookie của từng Token được quản lý bởi DiscordSessionPool
     }
-    private func applyJsonContentType(_ req: inout URLRequest) {
-        if let ct = RemoteFeatureVault.shared.jsonContentTypeHeader(scope: scope) {
-            req.setValue(ct.value, forHTTPHeaderField: ct.name)
+    private func makeRequest(url: URL, method: String = "GET", includeContentType: Bool = false) throws -> URLRequest {
+        guard !token.isEmpty else {
+            throw NSError(domain: "UN", code: 401, userInfo: [NSLocalizedDescriptionKey: "Token trống hoặc không hợp lệ."])
         }
+        let isStateChanging = (method != "GET" && method != "HEAD")
+        let headers = RemoteFeatureVault.shared.mobileHeaders(
+            scope: scope,
+            token: token,
+            includeContentType: includeContentType,
+            includeOrigin: isStateChanging
+        )
+        let hasAuth = headers.contains { $0.key.caseInsensitiveCompare("Authorization") == .orderedSame && !$0.value.isEmpty }
+        guard hasAuth else {
+            throw NSError(domain: "UN", code: 403, userInfo: [NSLocalizedDescriptionKey: "Chưa xác thực chức năng từ máy chủ."])
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        req.timeoutInterval = 30
+        for (hk, hv) in headers {
+            req.setValue(hv, forHTTPHeaderField: hk)
+        }
+        return req
     }
     private func check(_ res: URLResponse, _ data: Data) throws {
         guard let h = res as? HTTPURLResponse else { throw NSError(domain: "UN", code: -1, userInfo: [NSLocalizedDescriptionKey: "No HTTP"]) }
@@ -2697,10 +2762,12 @@ class UserNukeClient {
     }
     func validate() async throws -> DiscordUser {
         let url = try requireURL(\.me)
+        await DiscordSessionPool.shared.ensureCookiesWarmedUp(token: token, scope: scope)
+        let req = try makeRequest(url: url, method: "GET", includeContentType: false)
         var attempts = 0
         while attempts < 3 {
             attempts += 1
-            let (d, r) = try await session.data(from: url)
+            let (d, r) = try await session.data(for: req)
             if let h = r as? HTTPURLResponse, h.statusCode == 429, attempts < 3 {
                 var retrySec: Double = 1.5
                 if let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
@@ -2718,39 +2785,43 @@ class UserNukeClient {
     }
     func getGuildsWithPerms() async throws -> [NukeGuild] {
         let url = try requireURL(\.me_guilds)
-        let (d, r) = try await session.data(from: url)
+        await DiscordSessionPool.shared.ensureCookiesWarmedUp(token: token, scope: scope)
+        let req = try makeRequest(url: url, method: "GET", includeContentType: false)
+        let (d, r) = try await session.data(for: req)
         try check(r, d); return try JSONDecoder().decode([NukeGuild].self, from: d)
     }
     func getGuildDetail(_ g: String) async throws -> [String: Any] {
         let url = try requireURL(\.guild, replacements: ["guild_id": g])
-        let (d, r) = try await session.data(from: url)
+        let req = try makeRequest(url: url, method: "GET", includeContentType: false)
+        let (d, r) = try await session.data(for: req)
         try check(r, d); return (try JSONSerialization.jsonObject(with: d) as? [String: Any]) ?? [:]
     }
     func getRoles(_ g: String) async throws -> [GuildRole] {
         let url = try requireURL(\.guild_roles, replacements: ["guild_id": g])
-        let (d, r) = try await session.data(from: url)
+        let req = try makeRequest(url: url, method: "GET", includeContentType: false)
+        let (d, r) = try await session.data(for: req)
         try check(r, d); return try JSONDecoder().decode([GuildRole].self, from: d)
     }
     func getMember(_ g: String, uid: String) async throws -> BotMember {
         let url = try requireURL(\.guild_member, replacements: ["guild_id": g, "user_id": uid])
-        let (d, r) = try await session.data(from: url)
+        let req = try makeRequest(url: url, method: "GET", includeContentType: false)
+        let (d, r) = try await session.data(for: req)
         try check(r, d); return try JSONDecoder().decode(BotMember.self, from: d)
     }
     func getChannels(_ g: String) async throws -> [Channel] {
         let url = try requireURL(\.guild_channels, replacements: ["guild_id": g])
-        let (d, r) = try await session.data(from: url)
+        let req = try makeRequest(url: url, method: "GET", includeContentType: false)
+        let (d, r) = try await session.data(for: req)
         try check(r, d); return try JSONDecoder().decode([Channel].self, from: d)
     }
     func deleteChannel(_ c: String) async throws {
         let url = try requireURL(\.channel, replacements: ["channel_id": c])
-        var req = URLRequest(url: url)
-        req.httpMethod = "DELETE"; let (d, r) = try await session.data(for: req); try check(r, d)
+        let req = try makeRequest(url: url, method: "DELETE", includeContentType: false)
+        let (d, r) = try await session.data(for: req); try check(r, d)
     }
     func createChannel(_ g: String, name: String, openEveryone: Bool) async throws -> String? {
         let url = try requireURL(\.guild_channels, replacements: ["guild_id": g])
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        applyJsonContentType(&req)
+        var req = try makeRequest(url: url, method: "POST", includeContentType: true)
         var p: [String: Any] = ["name": name, "type": 0]
         if openEveryone { p["permission_overwrites"] = [["id": g, "type": 0, "allow": String(everyoneAllow), "deny": "0"]] }
         req.httpBody = try JSONSerialization.data(withJSONObject: p)
@@ -2759,33 +2830,25 @@ class UserNukeClient {
     }
     func sendMessage(_ c: String, content: String) async throws {
         let url = try requireURL(\.channel_messages, replacements: ["channel_id": c])
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        applyJsonContentType(&req)
+        var req = try makeRequest(url: url, method: "POST", includeContentType: true)
         req.httpBody = try JSONSerialization.data(withJSONObject: ["content": content])
         let (d, r) = try await session.data(for: req); try check(r, d)
     }
     func createRole(_ g: String, name: String) async throws {
         let url = try requireURL(\.guild_roles, replacements: ["guild_id": g])
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        applyJsonContentType(&req)
+        var req = try makeRequest(url: url, method: "POST", includeContentType: true)
         req.httpBody = try JSONSerialization.data(withJSONObject: ["name": name])
         let (d, r) = try await session.data(for: req); try check(r, d)
     }
     func renameGuild(_ g: String, newName: String) async throws {
         let url = try requireURL(\.guild, replacements: ["guild_id": g])
-        var req = URLRequest(url: url)
-        req.httpMethod = "PATCH"
-        applyJsonContentType(&req)
+        var req = try makeRequest(url: url, method: "PATCH", includeContentType: true)
         req.httpBody = try JSONSerialization.data(withJSONObject: ["name": newName])
         let (d, r) = try await session.data(for: req); try check(r, d)
     }
     func banMember(_ g: String, uid: String) async throws {
         let url = try requireURL(\.guild_ban, replacements: ["guild_id": g, "user_id": uid])
-        var req = URLRequest(url: url)
-        req.httpMethod = "PUT"
-        applyJsonContentType(&req)
+        var req = try makeRequest(url: url, method: "PUT", includeContentType: true)
         req.httpBody = try JSONSerialization.data(withJSONObject: ["delete_message_seconds": 0])
         let (d, r) = try await session.data(for: req); try check(r, d)
     }
@@ -4162,6 +4225,7 @@ final class LicenseManager: ObservableObject {
             if let sTok = res.sessionToken {
                 _ = SecurityGuard.shared.updateSessionToken(sTok, ephemeralKey: res.ephemeralKey)
             }
+            isRestrictedTamperMode = false
             if let af = res.allowedFeatures {
                 applyAllowedFeatures(af)
             }
@@ -5140,21 +5204,24 @@ func resolveHostToIPv4(_ host: String) -> String? {
 func fetchGuildIdForChannel(token: String, channelId: String, scope: FeatureScope = .voice) async -> String? {
     guard SecurityGuard.shared.verifyExecutionPermit(),
           let url = RemoteFeatureVault.shared.makeURL(scope: scope, route: \.channel, replacements: ["channel_id": channelId]) else { return nil }
+    let cleanTok = sanitizeDiscordToken(token)
+    await DiscordSessionPool.shared.ensureCookiesWarmedUp(token: cleanTok, scope: scope)
     var req = URLRequest(url: url)
     req.timeoutInterval = 12
-    var headers = RemoteFeatureVault.shared.mobileHeaders(scope: scope, token: token)
+    var headers = RemoteFeatureVault.shared.mobileHeaders(scope: scope, token: cleanTok, includeContentType: false, includeOrigin: false)
     if headers.isEmpty {
-        headers = RemoteFeatureVault.shared.desktopHeaders(scope: scope, token: token)
+        headers = RemoteFeatureVault.shared.desktopHeaders(scope: scope, token: cleanTok, includeContentType: false, includeOrigin: false)
     }
     if headers.isEmpty {
-        headers = RemoteFeatureVault.shared.basicAuthHeaders(scope: scope, token: token)
+        headers = RemoteFeatureVault.shared.basicAuthHeaders(scope: scope, token: cleanTok)
     }
     for (k, v) in headers {
         if k.lowercased() == "content-type" { continue }
         req.setValue(v, forHTTPHeaderField: k)
     }
     do {
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let sess = DiscordSessionPool.shared.session(for: cleanTok)
+        let (data, resp) = try await sess.data(for: req)
         if let http = resp as? HTTPURLResponse, http.statusCode == 200 {
             if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
                 return json["guild_id"] as? String

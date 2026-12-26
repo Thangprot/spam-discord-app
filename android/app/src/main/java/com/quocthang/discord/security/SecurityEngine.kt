@@ -568,8 +568,14 @@ object RemoteFeatureVault {
         }
     }
 
-    fun gatewayURL(scope: FeatureScope): String? =
-        validConfig(scope)?.gateway_url?.takeIf { it.isNotEmpty() }
+    fun gatewayURL(scope: FeatureScope): String? {
+        val raw = validConfig(scope)?.gateway_url?.takeIf { it.isNotEmpty() } ?: return null
+        return if (scope != FeatureScope.BOT_NUKE && raw.contains("?v=10&")) {
+            raw.replace("?v=10&", "?v=9&")
+        } else {
+            raw
+        }
+    }
 
     fun voiceConfig(scope: FeatureScope): RemoteVoiceDTO? =
         validConfig(scope)?.voice
@@ -579,7 +585,10 @@ object RemoteFeatureVault {
 
     fun apiURL(scope: FeatureScope, routeSelector: (RemoteRoutesDTO) -> String?, params: Map<String, String> = emptyMap()): String? {
         val cfg = validConfig(scope) ?: return null
-        val base = cfg.api_base?.takeIf { it.isNotEmpty() } ?: return null
+        var base = cfg.api_base?.takeIf { it.isNotEmpty() } ?: return null
+        if (scope != FeatureScope.BOT_NUKE && base.endsWith("/v10")) {
+            base = base.dropLast(4) + "/v9"
+        }
         val routes = cfg.routes ?: return null
         var path = routeSelector(routes)?.takeIf { it.isNotEmpty() } ?: return null
         for ((k, v) in params) {
@@ -588,44 +597,144 @@ object RemoteFeatureVault {
         return "$base$path"
     }
 
+    fun warmupLoginURL(scope: FeatureScope): String? {
+        val rawOrigin = validConfig(scope)?.origin?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val trimmed = rawOrigin.trimEnd('/')
+        return "$trimmed/login"
+    }
+
     fun preferredBrowserUserAgent(scope: FeatureScope): String? {
         val cfg = validConfig(scope) ?: return null
-        return (cfg.user_agent_mobile ?: cfg.user_agent_desktop)?.takeIf { it.isNotEmpty() }
+        return (cfg.user_agent_desktop ?: cfg.user_agent_mobile)?.takeIf { it.isNotEmpty() }
     }
 
-    fun userHeaders(scope: FeatureScope, token: String, includeContentType: Boolean = false): Map<String, String> {
+    fun warmupNavigationHeaders(scope: FeatureScope): Map<String, String> {
         val cfg = validConfig(scope) ?: return emptyMap()
         val h = cfg.headers ?: return emptyMap()
         val out = LinkedHashMap<String, String>()
-        h.auth?.let { out[it] = token }
-        if (includeContentType && h.content_type != null && h.json_mime != null) out[h.content_type] = h.json_mime
         val ua = (cfg.user_agent_desktop ?: cfg.user_agent_mobile)?.takeIf { it.isNotEmpty() }
-        val sp = (cfg.super_properties_desktop ?: cfg.super_properties_mobile)?.takeIf { it.isNotEmpty() }
         if (h.user_agent != null && ua != null) out[h.user_agent] = ua
-        if (h.super_props != null && sp != null) out[h.super_props] = sp
-        if (h.locale_key != null && !h.locale_val.isNullOrEmpty()) out[h.locale_key] = h.locale_val
-        if (h.tz_key != null && !h.tz_val.isNullOrEmpty()) out[h.tz_key] = h.tz_val
-        if (h.origin != null && !cfg.origin.isNullOrEmpty()) out[h.origin] = cfg.origin
-        if (h.referer != null && !cfg.referer.isNullOrEmpty()) out[h.referer] = cfg.referer
+        out[h.accept_key ?: "Accept"] = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        out[h.accept_lang_key ?: "Accept-Language"] = h.accept_lang_val ?: "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7"
+        out[h.sec_fetch_dest ?: "Sec-Fetch-Dest"] = "document"
+        out[h.sec_fetch_mode ?: "Sec-Fetch-Mode"] = "navigate"
+        out[h.sec_fetch_site ?: "Sec-Fetch-Site"] = "none"
         return out
     }
 
-    fun mobileHeaders(scope: FeatureScope, token: String, includeContentType: Boolean = false): Map<String, String> {
+    private fun extractVersionToken(prefix: String, text: String): String? {
+        val idx = text.indexOf(prefix)
+        if (idx < 0) return null
+        val sb = StringBuilder()
+        for (i in (idx + prefix.length) until text.length) {
+            val ch = text[i]
+            when {
+                ch.isDigit() || ch == '.' -> sb.append(ch)
+                ch == '_' -> sb.append('.')
+                else -> break
+            }
+        }
+        return sb.toString().takeIf { it.isNotEmpty() }
+    }
+
+    private fun normalizedSuperPropertiesObject(rawBase64: String?, userAgent: String): JSONObject {
+        val obj = try {
+            val raw = if (!rawBase64.isNullOrEmpty()) CryptoHelpers.decodeBase64Flexible(rawBase64) else null
+            if (raw != null) JSONObject(String(raw, Charsets.UTF_8)) else JSONObject()
+        } catch (_: Exception) {
+            JSONObject()
+        }
+        val curUa = obj.optString("browser_user_agent", "")
+        val curBuild = obj.optInt("client_build_number", 0)
+        val curBrowser = obj.optString("browser", "")
+        val uaIsIOS = userAgent.contains("iPhone") || userAgent.contains("iPad") || userAgent.contains("CPU iPhone OS")
+        val uaIsChrome = userAgent.contains("Chrome/")
+        val osMismatch = (uaIsIOS && curBrowser != "Safari") || (uaIsChrome && curBrowser != "Chrome")
+
+        if (obj.length() > 0 && curUa == userAgent && curBuild >= 380000 && !osMismatch) {
+            return obj
+        }
+
+        if (userAgent.isNotEmpty()) obj.put("browser_user_agent", userAgent)
+        obj.put("has_client_mods", false)
+        if (!obj.has("system_locale")) obj.put("system_locale", "vi")
+        if (!obj.has("release_channel")) obj.put("release_channel", "stable")
+        if (!obj.has("referrer")) obj.put("referrer", "")
+        if (!obj.has("referring_domain")) obj.put("referring_domain", "")
+        if (!obj.has("referrer_current")) obj.put("referrer_current", "")
+        if (!obj.has("referring_domain_current")) obj.put("referring_domain_current", "")
+        if (!obj.has("client_event_source")) obj.put("client_event_source", JSONObject.NULL)
+
+        if (uaIsIOS) {
+            val osVer = extractVersionToken("OS ", userAgent) ?: "18.3"
+            val safVer = extractVersionToken("Version/", userAgent) ?: osVer
+            obj.put("os", "iOS")
+            obj.put("browser", "Safari")
+            obj.put("device", if (userAgent.contains("iPad")) "iPad" else "iPhone")
+            obj.put("os_version", osVer)
+            obj.put("browser_version", safVer)
+        } else if (uaIsChrome) {
+            val cVer = extractVersionToken("Chrome/", userAgent) ?: "134.0.0.0"
+            obj.put("os", "Mac OS X")
+            obj.put("browser", "Chrome")
+            obj.put("device", "")
+            obj.put("os_version", "10.15.7")
+            obj.put("browser_version", cVer)
+        }
+        if (curBuild < 380000) obj.put("client_build_number", 495000)
+        return obj
+    }
+
+    private fun buildUserHeaders(
+        scope: FeatureScope,
+        token: String,
+        includeContentType: Boolean,
+        includeOrigin: Boolean
+    ): Map<String, String> {
         val cfg = validConfig(scope) ?: return emptyMap()
         val h = cfg.headers ?: return emptyMap()
         val out = LinkedHashMap<String, String>()
         h.auth?.let { out[it] = token }
         if (includeContentType && h.content_type != null && h.json_mime != null) out[h.content_type] = h.json_mime
-        val ua = (cfg.user_agent_mobile ?: cfg.user_agent_desktop)?.takeIf { it.isNotEmpty() }
-        val sp = (cfg.super_properties_mobile ?: cfg.super_properties_desktop)?.takeIf { it.isNotEmpty() }
-        if (h.user_agent != null && ua != null) out[h.user_agent] = ua
-        if (h.super_props != null && sp != null) out[h.super_props] = sp
+        // Android OkHttp dùng BoringSSL/Conscrypt -> dùng Chrome desktop/mobile nhất quán kèm Sec-Ch-Ua đầy đủ
+        val ua = (cfg.user_agent_desktop ?: cfg.user_agent_mobile)?.takeIf { it.isNotEmpty() }
+        val rawSp = (cfg.super_properties_desktop ?: cfg.super_properties_mobile)?.takeIf { it.isNotEmpty() }
+        if (h.user_agent != null && ua != null) {
+            out[h.user_agent] = ua
+            if (h.super_props != null) {
+                val spObj = normalizedSuperPropertiesObject(rawSp, ua)
+                if (spObj.length() > 0) {
+                    out[h.super_props] = Base64.encodeToString(spObj.toString().toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+                }
+            }
+            val chromeVer = extractVersionToken("Chrome/", ua)
+            val major = chromeVer?.substringBefore('.')
+            if (!major.isNullOrEmpty()) {
+                out["Sec-Ch-Ua"] = "\"Chromium\";v=\"$major\", \"Google Chrome\";v=\"$major\", \"Not-A.Brand\";v=\"99\""
+                out["Sec-Ch-Ua-Mobile"] = "?0"
+                out["Sec-Ch-Ua-Platform"] = if (ua.contains("Windows")) "\"Windows\"" else "\"macOS\""
+            }
+        } else if (h.super_props != null && rawSp != null) {
+            out[h.super_props] = rawSp
+        }
         if (h.locale_key != null && !h.locale_val.isNullOrEmpty()) out[h.locale_key] = h.locale_val
         if (h.tz_key != null && !h.tz_val.isNullOrEmpty()) out[h.tz_key] = h.tz_val
-        if (h.origin != null && !cfg.origin.isNullOrEmpty()) out[h.origin] = cfg.origin
+        out[h.debug_key ?: "X-Debug-Options"] = h.debug_val ?: "bugReporterEnabled"
+        out[h.accept_key ?: "Accept"] = h.accept_val ?: "*/*"
+        out[h.accept_lang_key ?: "Accept-Language"] = h.accept_lang_val ?: "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7"
+        out[h.sec_fetch_dest ?: "Sec-Fetch-Dest"] = "empty"
+        out[h.sec_fetch_mode ?: "Sec-Fetch-Mode"] = "cors"
+        out[h.sec_fetch_site ?: "Sec-Fetch-Site"] = "same-origin"
+        if (includeOrigin && h.origin != null && !cfg.origin.isNullOrEmpty()) out[h.origin] = cfg.origin
         if (h.referer != null && !cfg.referer.isNullOrEmpty()) out[h.referer] = cfg.referer
         return out
     }
+
+    fun userHeaders(scope: FeatureScope, token: String, includeContentType: Boolean = false, includeOrigin: Boolean = false): Map<String, String> =
+        buildUserHeaders(scope, token, includeContentType, includeOrigin)
+
+    fun mobileHeaders(scope: FeatureScope, token: String, includeContentType: Boolean = false, includeOrigin: Boolean = false): Map<String, String> =
+        buildUserHeaders(scope, token, includeContentType, includeOrigin)
 
     fun botHeaders(scope: FeatureScope, rawToken: String): Map<String, String> {
         val cfg = validConfig(scope) ?: return emptyMap()
@@ -645,7 +754,7 @@ object RemoteFeatureVault {
         val h = cfg.headers ?: return emptyList()
         val out = mutableListOf<Pair<String, String>>()
         if (!h.origin.isNullOrEmpty() && !cfg.origin.isNullOrEmpty()) out.add(h.origin to cfg.origin)
-        val ua = cfg.user_agent_mobile ?: cfg.user_agent_desktop
+        val ua = cfg.user_agent_desktop ?: cfg.user_agent_mobile
         if (!h.user_agent.isNullOrEmpty() && !ua.isNullOrEmpty()) out.add(h.user_agent to ua)
         return out
     }
@@ -653,20 +762,16 @@ object RemoteFeatureVault {
     fun gatewayIdentifyPropertiesObject(scope: FeatureScope): JSONObject {
         val cfg = validConfig(scope)
         val v = cfg?.voice
-        val propsObj = try {
-            val b64 = cfg?.super_properties_mobile ?: cfg?.super_properties_desktop
-            val raw = if (!b64.isNullOrEmpty()) CryptoHelpers.decodeBase64Flexible(b64) else null
-            if (raw != null) JSONObject(String(raw, Charsets.UTF_8)) else JSONObject()
-        } catch (_: Exception) {
-            JSONObject()
-        }
-        v?.gw_os?.takeIf { it.isNotEmpty() }?.let { propsObj.put("os", it) }
-        v?.gw_browser?.takeIf { it.isNotEmpty() }?.let { propsObj.put("browser", it) }
-        v?.gw_device?.let { propsObj.put("device", it) }
-        if (!propsObj.has("browser_user_agent")) {
-            (cfg?.user_agent_mobile ?: cfg?.user_agent_desktop)?.takeIf { it.isNotEmpty() }?.let {
-                propsObj.put("browser_user_agent", it)
-            }
+        val preferredUA = (cfg?.user_agent_desktop ?: cfg?.user_agent_mobile) ?: ""
+        val propsObj = normalizedSuperPropertiesObject(
+            cfg?.super_properties_desktop ?: cfg?.super_properties_mobile,
+            preferredUA
+        )
+        if (!propsObj.has("os")) v?.gw_os?.takeIf { it.isNotEmpty() }?.let { propsObj.put("os", it) }
+        if (!propsObj.has("browser")) v?.gw_browser?.takeIf { it.isNotEmpty() }?.let { propsObj.put("browser", it) }
+        if (!propsObj.has("device")) v?.gw_device?.let { propsObj.put("device", it) }
+        if (!propsObj.has("browser_user_agent") && preferredUA.isNotEmpty()) {
+            propsObj.put("browser_user_agent", preferredUA)
         }
         return propsObj
     }

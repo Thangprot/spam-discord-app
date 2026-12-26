@@ -6,22 +6,124 @@ import com.quocthang.discord.security.RemoteFeatureVault
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import okhttp3.Cookie
+import okhttp3.CookieJar
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
 object DiscordApiClient {
+    private class IsolatedTokenCookieJar : CookieJar {
+        private val lock = Any()
+        private val store = LinkedHashMap<String, Cookie>()
+
+        override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+            synchronized(lock) {
+                val now = System.currentTimeMillis()
+                for (c in cookies) {
+                    val key = "${c.domain}|${c.path}|${c.name}"
+                    if (c.expiresAt <= now) {
+                        store.remove(key)
+                    } else {
+                        store[key] = c
+                    }
+                }
+            }
+        }
+
+        override fun loadForRequest(url: HttpUrl): List<Cookie> {
+            synchronized(lock) {
+                val now = System.currentTimeMillis()
+                val it = store.entries.iterator()
+                val matched = mutableListOf<Cookie>()
+                while (it.hasNext()) {
+                    val c = it.next().value
+                    if (c.expiresAt <= now) {
+                        it.remove()
+                    } else if (c.matches(url)) {
+                        matched.add(c)
+                    }
+                }
+                return matched
+            }
+        }
+
+        fun hasCookiesFor(urlStr: String): Boolean {
+            val u = urlStr.toHttpUrlOrNull() ?: return false
+            return loadForRequest(u).isNotEmpty()
+        }
+    }
+
+    private data class TokenSessionEntry(
+        val client: OkHttpClient,
+        val jar: IsolatedTokenCookieJar,
+        var warmedHost: String? = null
+    )
+
     private val client = OkHttpClient.Builder()
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
         .build()
 
+    private val poolLock = Any()
+    private val tokenPool = LinkedHashMap<String, TokenSessionEntry>(32, 0.75f, true)
+    private const val MAX_POOL = 48
+
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
+
+    private fun tokenKey(cleanTok: String): String {
+        val dig = MessageDigest.getInstance("SHA-256").digest(cleanTok.toByteArray(Charsets.UTF_8))
+        return dig.joinToString("") { "%02x".format(it) }
+    }
+
+    private fun sessionForToken(cleanTok: String): TokenSessionEntry {
+        val k = tokenKey(cleanTok)
+        synchronized(poolLock) {
+            tokenPool[k]?.let { return it }
+            val jar = IsolatedTokenCookieJar()
+            val perTokenClient = client.newBuilder().cookieJar(jar).build()
+            val entry = TokenSessionEntry(perTokenClient, jar, null)
+            tokenPool[k] = entry
+            if (tokenPool.size > MAX_POOL) {
+                val eldestKey = tokenPool.keys.firstOrNull()
+                if (eldestKey != null && eldestKey != k) tokenPool.remove(eldestKey)
+            }
+            return entry
+        }
+    }
+
+    fun evictTokenSession(rawToken: String) {
+        val clean = DiscordAccount.sanitizeToken(rawToken)
+        if (clean.isEmpty()) return
+        val k = tokenKey(clean)
+        synchronized(poolLock) {
+            tokenPool.remove(k)
+        }
+    }
+
+    private fun ensureCookiesWarmedUp(entry: TokenSessionEntry, scope: FeatureScope) {
+        val loginUrl = RemoteFeatureVault.warmupLoginURL(scope) ?: return
+        val host = loginUrl.toHttpUrlOrNull()?.host ?: return
+        if (entry.warmedHost == host && entry.jar.hasCookiesFor(loginUrl)) return
+        val navHeaders = RemoteFeatureVault.warmupNavigationHeaders(scope)
+        val req = Request.Builder().url(loginUrl).get().apply { applyHeaders(this, navHeaders) }.build()
+        try {
+            entry.client.newCall(req).execute().use { resp ->
+                if (resp.code in 200..399) {
+                    entry.warmedHost = host
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
 
     private fun applyHeaders(builder: Request.Builder, headers: Map<String, String>) {
         for ((k, v) in headers) {
@@ -46,17 +148,19 @@ object DiscordApiClient {
         }
         val url = RemoteFeatureVault.apiURL(scope, { it.me })
             ?: return@withContext Result.failure(IllegalStateException("Không nhận được cấu hình API từ máy chủ"))
-        val headers = RemoteFeatureVault.mobileHeaders(scope, tok, includeContentType = false)
+        val headers = RemoteFeatureVault.mobileHeaders(scope, tok, includeContentType = false, includeOrigin = false)
         // Chặn tuyệt đối trường hợp gửi request trần bằng User-Agent mặc định của OkHttp làm Discord khóa Token!
         if (!hasSafeBrowserHeaders(headers)) {
             return@withContext Result.failure(IllegalStateException("Thiếu cấu hình bảo vệ trình duyệt từ Cloudflare — vui lòng thử lại sau giây lát"))
         }
+        val sess = sessionForToken(tok)
+        ensureCookiesWarmedUp(sess, scope)
         val req = Request.Builder().url(url).get().apply { applyHeaders(this, headers) }.build()
         var attempts = 0
         while (attempts < 3) {
             attempts++
             try {
-                val retryDelayMs: Long? = client.newCall(req).execute().use { resp ->
+                val retryDelayMs: Long? = sess.client.newCall(req).execute().use { resp ->
                     val code = resp.code
                     val body = resp.body?.string() ?: ""
                     if (code == 429 && attempts < 3) {
@@ -114,11 +218,13 @@ object DiscordApiClient {
         val cleanTok = DiscordAccount.sanitizeToken(token)
         if (!LicenseManager.authorizeFeature(scope)) return@withContext emptyList()
         val url = RemoteFeatureVault.apiURL(scope, { it.me_guilds }) ?: return@withContext emptyList()
-        val headers = RemoteFeatureVault.mobileHeaders(scope, cleanTok, includeContentType = false)
+        val headers = RemoteFeatureVault.mobileHeaders(scope, cleanTok, includeContentType = false, includeOrigin = false)
         if (!hasSafeBrowserHeaders(headers)) return@withContext emptyList()
+        val sess = sessionForToken(cleanTok)
+        ensureCookiesWarmedUp(sess, scope)
         val req = Request.Builder().url(url).get().apply { applyHeaders(this, headers) }.build()
         try {
-            client.newCall(req).execute().use { resp ->
+            sess.client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@withContext emptyList()
                 val arr = JSONArray(resp.body?.string() ?: "[]")
                 val out = mutableListOf<GuildItem>()
@@ -141,11 +247,13 @@ object DiscordApiClient {
         if (!LicenseManager.authorizeFeature(scope)) return@withContext emptyList()
         val url = RemoteFeatureVault.apiURL(scope, { it.guild_channels }, mapOf("guild_id" to guildId))
             ?: return@withContext emptyList()
-        val headers = RemoteFeatureVault.mobileHeaders(scope, cleanTok, includeContentType = false)
+        val headers = RemoteFeatureVault.mobileHeaders(scope, cleanTok, includeContentType = false, includeOrigin = false)
         if (!hasSafeBrowserHeaders(headers)) return@withContext emptyList()
+        val sess = sessionForToken(cleanTok)
+        ensureCookiesWarmedUp(sess, scope)
         val req = Request.Builder().url(url).get().apply { applyHeaders(this, headers) }.build()
         try {
-            client.newCall(req).execute().use { resp ->
+            sess.client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@withContext emptyList()
                 val arr = JSONArray(resp.body?.string() ?: "[]")
                 val out = mutableListOf<ChannelItem>()
@@ -168,11 +276,13 @@ object DiscordApiClient {
         if (!LicenseManager.authorizeFeature(scope)) return@withContext Pair(null, "")
         val url = RemoteFeatureVault.apiURL(scope, { it.channel }, mapOf("channel_id" to channelId))
             ?: return@withContext Pair(null, "")
-        val headers = RemoteFeatureVault.mobileHeaders(scope, cleanTok, includeContentType = false)
+        val headers = RemoteFeatureVault.mobileHeaders(scope, cleanTok, includeContentType = false, includeOrigin = false)
         if (!hasSafeBrowserHeaders(headers)) return@withContext Pair(null, "")
+        val sess = sessionForToken(cleanTok)
+        ensureCookiesWarmedUp(sess, scope)
         val req = Request.Builder().url(url).get().apply { applyHeaders(this, headers) }.build()
         try {
-            client.newCall(req).execute().use { resp ->
+            sess.client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@withContext Pair(null, "")
                 val o = JSONObject(resp.body?.string() ?: "{}")
                 val gid = o.optString("guild_id").takeIf { it.isNotEmpty() && it != "null" }
@@ -189,8 +299,10 @@ object DiscordApiClient {
         if (!LicenseManager.authorizeFeature(scope)) return@withContext null
         val url = RemoteFeatureVault.apiURL(scope, { it.app_external_assets }, mapOf("app_id" to appId))
             ?: return@withContext null
-        val headers = RemoteFeatureVault.mobileHeaders(scope, cleanTok, includeContentType = true)
+        val headers = RemoteFeatureVault.mobileHeaders(scope, cleanTok, includeContentType = true, includeOrigin = true)
         if (!hasSafeBrowserHeaders(headers)) return@withContext null
+        val sess = sessionForToken(cleanTok)
+        ensureCookiesWarmedUp(sess, scope)
         val body = JSONObject().put("urls", JSONArray().put(imageUrl)).toString()
         val req = Request.Builder()
             .url(url)
@@ -198,7 +310,7 @@ object DiscordApiClient {
             .apply { applyHeaders(this, headers) }
             .build()
         try {
-            client.newCall(req).execute().use { resp ->
+            sess.client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@withContext null
                 val arr = JSONArray(resp.body?.string() ?: "[]")
                 val path = arr.optJSONObject(0)?.optString("external_asset_path")

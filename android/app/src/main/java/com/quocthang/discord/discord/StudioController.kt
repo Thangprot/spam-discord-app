@@ -134,10 +134,10 @@ object StudioController {
         )
         addLog("✅ Đã thêm tài khoản: ${verified.username}")
         // Giãn nhịp giữa bước kiểm tra Token, tải danh sách Server và mở kết nối Gateway để Discord không đánh dấu bất thường
-        delay(350L)
+        delay(1200L)
         refreshGuilds()
         scope.launch {
-            delay(900L)
+            delay(1800L)
             if (!_state.value.isVoiceActive) {
                 ensurePassiveVoiceWatcher()
             }
@@ -146,6 +146,10 @@ object StudioController {
     }
 
     fun removeAccount(id: String) {
+        val removed = _state.value.accounts.firstOrNull { it.id == id }
+        if (removed != null) {
+            DiscordApiClient.evictTokenSession(removed.token)
+        }
         val next = _state.value.accounts.filterNot { it.id == id }
         persistAccounts(next)
         _state.value = _state.value.copy(

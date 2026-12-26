@@ -60,7 +60,7 @@ struct MainTabView: View {
                 if loadedTabs.contains(0) {
                     Group {
                         if license.isFeatureUnlocked(.spam) {
-                            SpamView()
+                            SpamView(isActive: selectedTab == 0)
                         } else {
                             FeatureLockedOverlayView(featureTitle: uiVault.tab(index: 0)?.locked_title ?? "", icon: uiVault.tab(index: 0)?.icon ?? "lock.fill", color: .blue)
                         }
@@ -2618,6 +2618,7 @@ struct AddTokenSheet: View {
 // ==============================================================================
 struct SpamView: View {
     @EnvironmentObject var app: AppState
+    var isActive: Bool = true
     @State private var searchText = ""
 
     var displayedGuilds: [Guild] { app.multiGuilds }
@@ -2734,8 +2735,13 @@ struct SpamView: View {
             .toolbar(.hidden, for: .navigationBar)
             .navigationDestination(for: Guild.self) { ChannelListView(guild: $0) }
             .task {
-                if app.multiGuilds.isEmpty && !app.selectedTokenIds.isEmpty {
+                if isActive && app.multiGuilds.isEmpty && !app.selectedTokenIds.isEmpty && !app.isLoading {
                     await app.recomputeMultiGuilds()
+                }
+            }
+            .onChange(of: isActive) { active in
+                if active && app.multiGuilds.isEmpty && !app.selectedTokenIds.isEmpty && !app.isLoading {
+                    Task { await app.recomputeMultiGuilds() }
                 }
             }
         }

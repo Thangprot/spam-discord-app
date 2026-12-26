@@ -38,13 +38,99 @@ const REMOTE_PUBLIC_ASSETS = {
 };
 
 const DEFAULT_DISCORD_CHROME_UA =
-  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-const DEFAULT_DISCORD_BUILD_NUMBER = 356945;
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+const DEFAULT_DISCORD_IOS_SAFARI_UA =
+  "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1";
+const DEFAULT_DISCORD_BUILD_NUMBER = 495000;
+
+let MEM_DISCORD_BUILD_NUM = 0;
+let MEM_DISCORD_BUILD_EXP = 0;
+
+async function getLiveDiscordBuildNumber() {
+  const now = Date.now();
+  if (MEM_DISCORD_BUILD_NUM >= 300000 && now < MEM_DISCORD_BUILD_EXP) {
+    return MEM_DISCORD_BUILD_NUM;
+  }
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 2400);
+  try {
+    const res = await fetch("https://discord.com/login", {
+      headers: {
+        "User-Agent": DEFAULT_DISCORD_CHROME_UA,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7",
+      },
+      signal: ac.signal,
+    });
+    if (res.ok) {
+      const html = await res.text();
+      let found = 0;
+      const directMatch =
+        html.match(/BUILD_NUMBER\D+(\d{6,7})/) ||
+        html.match(/"build_number"\s*:\s*"?(\d{6,7})"?/);
+      if (directMatch) {
+        found = parseInt(directMatch[1], 10) || 0;
+      }
+      if (!found) {
+        const scriptMatches = Array.from(html.matchAll(/src="(\/assets\/[^"\\]+\.js)"/g)).slice(-3);
+        for (const m of scriptMatches.reverse()) {
+          const jsRes = await fetch(`https://discord.com${m[1]}`, {
+            headers: { "User-Agent": DEFAULT_DISCORD_CHROME_UA },
+            signal: ac.signal,
+          }).catch(() => null);
+          if (jsRes && jsRes.ok) {
+            const jsText = await jsRes.text();
+            const jm = jsText.match(/buildNumber"\s*:\s*"(\d{6,7})"/) || jsText.match(/build_number"\s*:\s*"?(\d{6,7})"?/);
+            if (jm) {
+              found = parseInt(jm[1], 10) || 0;
+              break;
+            }
+          }
+        }
+      }
+      if (found >= 300000 && found <= 2000000) {
+        MEM_DISCORD_BUILD_NUM = found;
+        MEM_DISCORD_BUILD_EXP = now + 6 * 3600 * 1000;
+        return found;
+      }
+    }
+  } catch {
+    // Fallback an toàn về build hiện đại nếu timeout
+  } finally {
+    clearTimeout(timer);
+  }
+  MEM_DISCORD_BUILD_EXP = now + 20 * 60 * 1000;
+  return MEM_DISCORD_BUILD_NUM >= 300000 ? MEM_DISCORD_BUILD_NUM : DEFAULT_DISCORD_BUILD_NUMBER;
+}
 
 function buildDiscordSuperProperties(userAgent, buildNumber = DEFAULT_DISCORD_BUILD_NUMBER, overrides = {}) {
   const ua = String(userAgent || DEFAULT_DISCORD_CHROME_UA).trim();
+  const isIOS = /iPhone|iPad|CPU (?:iPhone )?OS/i.test(ua);
+  if (isIOS) {
+    const iosVerMatch = ua.match(/OS\s+(\d+)[_.](\d+)/i);
+    const safVerMatch = ua.match(/Version\/([\d.]+)/i);
+    const osVer = overrides.os_version || (iosVerMatch ? `${iosVerMatch[1]}.${iosVerMatch[2]}` : "18.3");
+    const browserVer = overrides.browser_version || (safVerMatch ? safVerMatch[1] : osVer);
+    return btoa(JSON.stringify({
+      os: overrides.os ?? "iOS",
+      browser: overrides.browser ?? "Safari",
+      device: overrides.device ?? (/iPad/i.test(ua) ? "iPad" : "iPhone"),
+      system_locale: overrides.system_locale ?? "vi",
+      has_client_mods: false,
+      browser_user_agent: ua,
+      browser_version: browserVer,
+      os_version: osVer,
+      referrer: "",
+      referring_domain: "",
+      referrer_current: "",
+      referring_domain_current: "",
+      release_channel: "stable",
+      client_build_number: buildNumber,
+      client_event_source: null,
+    }));
+  }
   const chromeMatch = ua.match(/Chrome\/([\d.]+)/i);
-  const browserVer = overrides.browser_version || (chromeMatch ? chromeMatch[1] : "131.0.0.0");
+  const browserVer = overrides.browser_version || (chromeMatch ? chromeMatch[1] : "134.0.0.0");
   return btoa(JSON.stringify({
     os: overrides.os ?? "Mac OS X",
     browser: overrides.browser ?? "Chrome",
@@ -65,16 +151,17 @@ function buildDiscordSuperProperties(userAgent, buildNumber = DEFAULT_DISCORD_BU
 }
 
 const REMOTE_FUNCTIONAL_CONFIG = {
-  api_base: "https://discord.com/api/v10",
-  gateway_url: "wss://gateway.discord.gg/?v=10&encoding=json",
+  api_base: "https://discord.com/api/v9",
+  bot_api_base: "https://discord.com/api/v10",
+  gateway_url: "wss://gateway.discord.gg/?v=9&encoding=json",
   cdn_avatars: "https://cdn.discordapp.com/avatars",
   cdn_icons: "https://cdn.discordapp.com/icons",
   cdn_app_icons: "https://cdn.discordapp.com/app-icons",
   user_agent_desktop: DEFAULT_DISCORD_CHROME_UA,
-  user_agent_mobile: DEFAULT_DISCORD_CHROME_UA,
+  user_agent_mobile: DEFAULT_DISCORD_IOS_SAFARI_UA,
   user_agent_bot: "DiscordBot (https://example.com, 1.0)",
   super_properties_desktop: buildDiscordSuperProperties(DEFAULT_DISCORD_CHROME_UA, DEFAULT_DISCORD_BUILD_NUMBER),
-  super_properties_mobile: buildDiscordSuperProperties(DEFAULT_DISCORD_CHROME_UA, DEFAULT_DISCORD_BUILD_NUMBER),
+  super_properties_mobile: buildDiscordSuperProperties(DEFAULT_DISCORD_IOS_SAFARI_UA, DEFAULT_DISCORD_BUILD_NUMBER),
   origin: "https://discord.com",
   referer: "https://discord.com/channels/@me",
   everyone_allow: "248896",
@@ -102,6 +189,15 @@ const REMOTE_FUNCTIONAL_CONFIG = {
     locale_val: "vi",
     tz_key: "X-Discord-Timezone",
     tz_val: "Asia/Ho_Chi_Minh",
+    debug_key: "X-Debug-Options",
+    debug_val: "bugReporterEnabled",
+    accept_key: "Accept",
+    accept_val: "*/*",
+    accept_lang_key: "Accept-Language",
+    accept_lang_val: "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7",
+    sec_fetch_dest: "Sec-Fetch-Dest",
+    sec_fetch_mode: "Sec-Fetch-Mode",
+    sec_fetch_site: "Sec-Fetch-Site",
     origin: "Origin",
     referer: "Referer",
   },
@@ -111,9 +207,9 @@ const REMOTE_FUNCTIONAL_CONFIG = {
     ip_lookup_url: "https://api.ipify.org",
     aead_aes: "aead_aes256_gcm_rtpsize",
     aead_xchacha: "aead_xchacha20_poly1305_rtpsize",
-    gw_os: "Mac OS X",
-    gw_browser: "Chrome",
-    gw_device: "",
+    gw_os: "iOS",
+    gw_browser: "Safari",
+    gw_device: "iPhone",
     gw_capabilities: 30717,
     audio_codec: "opus",
     video_codec: "H264",
@@ -382,12 +478,13 @@ function formatDurationTotalVi(ms) {
 
 const VALID_FEATURES = new Set(["tokens", "spam", "voice", "music", "live_mic", "fake_game", "bot_nuke", "user_nuke", "support"]);
 
-function applyLivePatchToFunctionalConfig(baseCfg, otaCfg) {
-  if (!otaCfg || otaCfg.enabled === false) return baseCfg;
-  const hf = (otaCfg.hotfix && typeof otaCfg.hotfix === "object") ? otaCfg.hotfix : {};
-  const extraGames = Array.isArray(otaCfg.extra_game_presets) ? otaCfg.extra_game_presets : [];
+function applyLivePatchToFunctionalConfig(baseCfg, otaCfg, liveBuildNumber = 0) {
+  const activeOta = (otaCfg && otaCfg.enabled !== false) ? otaCfg : null;
+  const hf = (activeOta && activeOta.hotfix && typeof activeOta.hotfix === "object") ? activeOta.hotfix : {};
+  const extraGames = (activeOta && Array.isArray(activeOta.extra_game_presets)) ? activeOta.extra_game_presets : [];
+  const validLiveBuild = (Number(liveBuildNumber) >= 300000 && Number(liveBuildNumber) <= 2000000) ? parseInt(liveBuildNumber, 10) : 0;
   const hasHf = Boolean(
-    hf.api_base || hf.gateway_url || hf.user_agent_desktop || hf.user_agent_mobile ||
+    validLiveBuild || hf.api_base || hf.gateway_url || hf.user_agent_desktop || hf.user_agent_mobile ||
     (Number(hf.client_build_number) > 0) || (Number(hf.opus_bitrate) > 0) ||
     (Number(hf.max_boost_db) > 0) || (Number(hf.default_mic_gain_db) > 0) || extraGames.length > 0
   );
@@ -410,12 +507,10 @@ function applyLivePatchToFunctionalConfig(baseCfg, otaCfg) {
   }
   if (hasCustomMobileUa) {
     next.user_agent_mobile = hf.user_agent_mobile.trim();
-  } else if (hasCustomDesktopUa) {
-    next.user_agent_mobile = next.user_agent_desktop;
   }
   const buildNum = parseInt(hf.client_build_number, 10) || 0;
-  const effectiveBuild = buildNum >= 100000 ? buildNum : DEFAULT_DISCORD_BUILD_NUMBER;
-  if (buildNum >= 100000 || hasCustomDesktopUa || hasCustomMobileUa) {
+  const effectiveBuild = buildNum >= 100000 ? buildNum : (validLiveBuild || DEFAULT_DISCORD_BUILD_NUMBER);
+  if (buildNum >= 100000 || validLiveBuild || hasCustomDesktopUa || hasCustomMobileUa) {
     next.super_properties_desktop = buildDiscordSuperProperties(next.user_agent_desktop, effectiveBuild);
     next.super_properties_mobile = buildDiscordSuperProperties(next.user_agent_mobile, effectiveBuild);
   }
@@ -442,8 +537,8 @@ function applyLivePatchToFunctionalConfig(baseCfg, otaCfg) {
 }
 
 // Trả về CHÍNH XÁC thông tin cấu hình cho từng chức năng yêu cầu (người dùng dùng chức năng nào trả về chức năng đó)
-function buildScopedFeatureConfig(feature, otaCfg = null) {
-  const f = applyLivePatchToFunctionalConfig(REMOTE_FUNCTIONAL_CONFIG, otaCfg);
+function buildScopedFeatureConfig(feature, otaCfg = null, liveBuildNumber = 0) {
+  const f = applyLivePatchToFunctionalConfig(REMOTE_FUNCTIONAL_CONFIG, otaCfg, liveBuildNumber);
   const r = f.routes;
   const h = f.headers;
   const v = f.voice;
@@ -457,6 +552,15 @@ function buildScopedFeatureConfig(feature, otaCfg = null) {
     locale_val: h.locale_val,
     tz_key: h.tz_key,
     tz_val: h.tz_val,
+    debug_key: h.debug_key,
+    debug_val: h.debug_val,
+    accept_key: h.accept_key,
+    accept_val: h.accept_val,
+    accept_lang_key: h.accept_lang_key,
+    accept_lang_val: h.accept_lang_val,
+    sec_fetch_dest: h.sec_fetch_dest,
+    sec_fetch_mode: h.sec_fetch_mode,
+    sec_fetch_site: h.sec_fetch_site,
     origin: h.origin,
     referer: h.referer,
   };
@@ -634,8 +738,8 @@ function buildScopedFeatureConfig(feature, otaCfg = null) {
         headers: userHeaders,
         voice: {
           gw_os: v.gw_os,
-          gw_browser: "Discord Client",
-          gw_device: "",
+          gw_browser: v.gw_browser,
+          gw_device: v.gw_device,
           gw_capabilities: v.gw_capabilities,
           rpc_app_id: v.rpc_app_id,
           rpc_fallback_app_id: v.rpc_fallback_app_id,
@@ -645,7 +749,7 @@ function buildScopedFeatureConfig(feature, otaCfg = null) {
 
     case "bot_nuke":
       return {
-        api_base: f.api_base,
+        api_base: f.bot_api_base || "https://discord.com/api/v10",
         cdn_avatars: f.cdn_avatars,
         cdn_icons: f.cdn_icons,
         user_agent_bot: f.user_agent_bot,
@@ -6518,7 +6622,10 @@ async function handleFeatureAuth(req, env) {
       };
     }
 
-    const scopedConfig = buildScopedFeatureConfig(feature, otaCfg);
+    const liveBuildNumber = (feature !== "support" && feature !== "bot_nuke")
+      ? await getLiveDiscordBuildNumber()
+      : 0;
+    const scopedConfig = buildScopedFeatureConfig(feature, otaCfg, liveBuildNumber);
     if (!scopedConfig) {
       return { valid: false, error: "Không tìm thấy cấu hình cho chức năng yêu cầu." };
     }

@@ -61,6 +61,15 @@ struct RemoteHeadersDTO: Codable {
     let locale_val: String?
     let tz_key: String?
     let tz_val: String?
+    let debug_key: String?
+    let debug_val: String?
+    let accept_key: String?
+    let accept_val: String?
+    let accept_lang_key: String?
+    let accept_lang_val: String?
+    let sec_fetch_dest: String?
+    let sec_fetch_mode: String?
+    let sec_fetch_site: String?
     let ctx_key: String?
     let ctx_val: String?
     let origin: String?
@@ -549,6 +558,7 @@ final class RemoteFeatureVault {
         _externalAssetCache.removeAll()
         _latestGamePresets.removeAll()
         lock.unlock()
+        DiscordSessionPool.shared.evictAll()
     }
 
     func clearInactiveScopes(keeping active: Set<FeatureScope>) {
@@ -596,10 +606,14 @@ final class RemoteFeatureVault {
     // Dynamic URL builder từ route template server cấp riêng cho từng chức năng
     func makeURL(scope: FeatureScope, route: KeyPath<RemoteRoutesDTO, String?>, replacements: [String: String] = [:]) -> URL? {
         guard let cfg = validConfig(for: scope),
-              let base = cfg.api_base, !base.isEmpty,
+              var base = cfg.api_base, !base.isEmpty,
               let r = cfg.routes,
               var path = r[keyPath: route], !path.isEmpty else {
             return nil
+        }
+        // User-token client chuẩn dùng API v9 (giống trình duyệt/app gốc); chỉ Bot mới dùng v10
+        if scope != .botNuke, base.hasSuffix("/v10") {
+            base = String(base.dropLast(4)) + "/v9"
         }
         for (k, v) in replacements {
             path = path.replacingOccurrences(of: "{\(k)}", with: v)
@@ -609,8 +623,33 @@ final class RemoteFeatureVault {
 
     func gatewayURL(scope: FeatureScope) -> URL? {
         guard let cfg = validConfig(for: scope),
-              let raw = cfg.gateway_url, !raw.isEmpty else { return nil }
+              var raw = cfg.gateway_url, !raw.isEmpty else { return nil }
+        if scope != .botNuke, raw.contains("?v=10&") {
+            raw = raw.replacingOccurrences(of: "?v=10&", with: "?v=9&")
+        }
         return URL(string: raw)
+    }
+
+    func warmupLoginURL(scope: FeatureScope) -> URL? {
+        guard let cfg = validConfig(for: scope),
+              let rawOrigin = cfg.origin?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawOrigin.isEmpty else { return nil }
+        let trimmed = rawOrigin.hasSuffix("/") ? String(rawOrigin.dropLast()) : rawOrigin
+        return URL(string: "\(trimmed)/login")
+    }
+
+    func warmupNavigationHeaders(scope: FeatureScope) -> [String: String] {
+        guard let cfg = validConfig(for: scope), let h = cfg.headers else { return [:] }
+        var out: [String: String] = [:]
+        if let k = h.user_agent, let v = (cfg.user_agent_mobile ?? cfg.user_agent_desktop), !v.isEmpty {
+            out[k] = v
+        }
+        out[h.accept_key ?? "Accept"] = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        out[h.accept_lang_key ?? "Accept-Language"] = h.accept_lang_val ?? "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7"
+        out[h.sec_fetch_dest ?? "Sec-Fetch-Dest"] = "document"
+        out[h.sec_fetch_mode ?? "Sec-Fetch-Mode"] = "navigate"
+        out[h.sec_fetch_site ?? "Sec-Fetch-Site"] = "none"
+        return out
     }
 
     func everyoneAllow(scope: FeatureScope) -> UInt64 {
@@ -703,12 +742,12 @@ final class RemoteFeatureVault {
         }
         lock.unlock()
 
-        let headers = mobileHeaders(scope: scope, token: token, includeContentType: true)
+        let cleanTok = sanitizeDiscordToken(token)
+        let headers = mobileHeaders(scope: scope, token: cleanTok, includeContentType: true, includeOrigin: true)
         guard !headers.isEmpty else { return ("", lockedGameAppId) }
 
-        let sessionCfg = URLSessionConfiguration.ephemeral
-        sessionCfg.timeoutIntervalForRequest = 12
-        let session = URLSession(configuration: sessionCfg)
+        await DiscordSessionPool.shared.ensureCookiesWarmedUp(token: cleanTok, scope: scope)
+        let session = DiscordSessionPool.shared.session(for: cleanTok)
 
         for signerAppId in signerCandidates {
             guard let url = makeURL(scope: scope, route: \.app_external_assets, replacements: ["app_id": signerAppId]) else {
@@ -716,6 +755,7 @@ final class RemoteFeatureVault {
             }
             var req = URLRequest(url: url)
             req.httpMethod = "POST"
+            req.timeoutInterval = 12
             for (hk, hv) in headers { req.setValue(hv, forHTTPHeaderField: hk) }
             req.httpBody = try? JSONSerialization.data(withJSONObject: ["urls": [trimmedURL]])
 
@@ -745,32 +785,150 @@ final class RemoteFeatureVault {
         return (k, v)
     }
 
-    func desktopHeaders(scope: FeatureScope, token: String, includeContentType: Bool = false) -> [String: String] {
+    private func extractVersionToken(after prefix: String, in text: String) -> String? {
+        guard let range = text.range(of: prefix) else { return nil }
+        let tail = text[range.upperBound...]
+        var out = ""
+        for ch in tail {
+            if ch.isNumber || ch == "." {
+                out.append(ch)
+            } else if ch == "_" {
+                out.append(".")
+            } else {
+                break
+            }
+        }
+        return out.isEmpty ? nil : out
+    }
+
+    private func decodeBase64Flexible(_ str: String) -> Data? {
+        if let d = Data(base64Encoded: str) { return d }
+        var norm = str.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        let rem = norm.count % 4
+        if rem > 0 { norm += String(repeating: "=", count: 4 - rem) }
+        return Data(base64Encoded: norm)
+    }
+
+    /// Chuẩn hóa X-Super-Properties để tuyệt đối đồng bộ với User-Agent đang gửi (chống trường hợp server cũ trả "Mozilla/5.0" rút gọn hoặc build quá cũ gây khóa Token!)
+    private func normalizedSuperPropertiesDict(rawBase64: String?, userAgent: String) -> [String: Any] {
+        var props: [String: Any] = [:]
+        if let b64 = rawBase64, !b64.isEmpty,
+           let raw = decodeBase64Flexible(b64),
+           let decoded = try? JSONSerialization.jsonObject(with: raw) as? [String: Any] {
+            props = decoded
+        }
+
+        let curUa = (props["browser_user_agent"] as? String) ?? ""
+        let curBuild = (props["client_build_number"] as? Int) ?? (props["client_build_number"] as? NSNumber)?.intValue ?? 0
+        let curBrowser = (props["browser"] as? String) ?? ""
+        let uaIsIOS = userAgent.contains("iPhone") || userAgent.contains("iPad") || userAgent.contains("CPU iPhone OS")
+        let uaIsChrome = userAgent.contains("Chrome/")
+        let osMismatch = (uaIsIOS && curBrowser != "Safari") || (uaIsChrome && curBrowser != "Chrome")
+
+        if !props.isEmpty && curUa == userAgent && curBuild >= 380000 && !osMismatch {
+            return props
+        }
+
+        if !userAgent.isEmpty {
+            props["browser_user_agent"] = userAgent
+        }
+        props["has_client_mods"] = false
+        if props["system_locale"] == nil { props["system_locale"] = "vi" }
+        if props["release_channel"] == nil { props["release_channel"] = "stable" }
+        if props["referrer"] == nil { props["referrer"] = "" }
+        if props["referring_domain"] == nil { props["referring_domain"] = "" }
+        if props["referrer_current"] == nil { props["referrer_current"] = "" }
+        if props["referring_domain_current"] == nil { props["referring_domain_current"] = "" }
+        if props["client_event_source"] == nil { props["client_event_source"] = NSNull() }
+
+        if uaIsIOS {
+            let osVer = extractVersionToken(after: "OS ", in: userAgent) ?? "18.3"
+            let safVer = extractVersionToken(after: "Version/", in: userAgent) ?? osVer
+            props["os"] = "iOS"
+            props["browser"] = "Safari"
+            props["device"] = userAgent.contains("iPad") ? "iPad" : "iPhone"
+            props["os_version"] = osVer
+            props["browser_version"] = safVer
+        } else if uaIsChrome {
+            let chromeVer = extractVersionToken(after: "Chrome/", in: userAgent) ?? "134.0.0.0"
+            props["os"] = "Mac OS X"
+            props["browser"] = "Chrome"
+            props["device"] = ""
+            props["os_version"] = "10.15.7"
+            props["browser_version"] = chromeVer
+        }
+
+        if curBuild < 380000 {
+            props["client_build_number"] = 495000
+        }
+        return props
+    }
+
+    private func normalizedSuperPropertiesBase64(rawBase64: String?, userAgent: String) -> String? {
+        let dict = normalizedSuperPropertiesDict(rawBase64: rawBase64, userAgent: userAgent)
+        guard !dict.isEmpty,
+              let data = try? JSONSerialization.data(withJSONObject: dict) else {
+            return rawBase64
+        }
+        return data.base64EncodedString()
+    }
+
+    private func buildUserHeaders(
+        scope: FeatureScope,
+        token: String,
+        preferMobile: Bool,
+        includeContentType: Bool,
+        includeOrigin: Bool
+    ) -> [String: String] {
         guard let cfg = validConfig(for: scope), let h = cfg.headers else { return [:] }
         var out: [String: String] = [:]
         if let k = h.auth { out[k] = token }
         if includeContentType, let k = h.content_type, let v = h.json_mime { out[k] = v }
-        if let k = h.user_agent, let v = (cfg.user_agent_desktop ?? cfg.user_agent_mobile), !v.isEmpty { out[k] = v }
-        if let k = h.super_props, let v = (cfg.super_properties_desktop ?? cfg.super_properties_mobile), !v.isEmpty { out[k] = v }
+
+        let ua = preferMobile
+            ? (cfg.user_agent_mobile ?? cfg.user_agent_desktop)
+            : (cfg.user_agent_desktop ?? cfg.user_agent_mobile)
+        let rawSp = preferMobile
+            ? (cfg.super_properties_mobile ?? cfg.super_properties_desktop)
+            : (cfg.super_properties_desktop ?? cfg.super_properties_mobile)
+
+        if let k = h.user_agent, let v = ua, !v.isEmpty {
+            out[k] = v
+            if let spKey = h.super_props,
+               let spVal = normalizedSuperPropertiesBase64(rawBase64: rawSp, userAgent: v), !spVal.isEmpty {
+                out[spKey] = spVal
+            }
+            // Nếu máy chủ trả Chrome UA (chưa cập nhật Worker lên iOS Safari), bổ sung Sec-Ch-Ua tương ứng để tránh lộ Chrome không có Client Hints
+            if let chromeVer = extractVersionToken(after: "Chrome/", in: v),
+               let major = chromeVer.split(separator: ".").first {
+                out["Sec-Ch-Ua"] = "\"Chromium\";v=\"\(major)\", \"Google Chrome\";v=\"\(major)\", \"Not-A.Brand\";v=\"99\""
+                out["Sec-Ch-Ua-Mobile"] = "?0"
+                out["Sec-Ch-Ua-Platform"] = v.contains("Windows") ? "\"Windows\"" : "\"macOS\""
+            }
+        } else if let spKey = h.super_props, let v = rawSp, !v.isEmpty {
+            out[spKey] = v
+        }
+
         if let k = h.locale_key, let v = h.locale_val, !v.isEmpty { out[k] = v }
         if let k = h.tz_key, let v = h.tz_val, !v.isEmpty { out[k] = v }
-        if let k = h.origin, let v = cfg.origin, !v.isEmpty { out[k] = v }
+        out[h.debug_key ?? "X-Debug-Options"] = h.debug_val ?? "bugReporterEnabled"
+        out[h.accept_key ?? "Accept"] = h.accept_val ?? "*/*"
+        out[h.accept_lang_key ?? "Accept-Language"] = h.accept_lang_val ?? "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7"
+        out[h.sec_fetch_dest ?? "Sec-Fetch-Dest"] = "empty"
+        out[h.sec_fetch_mode ?? "Sec-Fetch-Mode"] = "cors"
+        out[h.sec_fetch_site ?? "Sec-Fetch-Site"] = "same-origin"
+        // Chỉ gửi Origin trên các request thay đổi dữ liệu (POST/PUT/PATCH/DELETE); trình duyệt thật KHÔNG BAO GIỜ gửi Origin trên GET cùng domain!
+        if includeOrigin, let k = h.origin, let v = cfg.origin, !v.isEmpty { out[k] = v }
         if let k = h.referer, let v = cfg.referer, !v.isEmpty { out[k] = v }
         return out
     }
 
-    func mobileHeaders(scope: FeatureScope, token: String, includeContentType: Bool = false) -> [String: String] {
-        guard let cfg = validConfig(for: scope), let h = cfg.headers else { return [:] }
-        var out: [String: String] = [:]
-        if let k = h.auth { out[k] = token }
-        if includeContentType, let k = h.content_type, let v = h.json_mime { out[k] = v }
-        if let k = h.user_agent, let v = (cfg.user_agent_mobile ?? cfg.user_agent_desktop), !v.isEmpty { out[k] = v }
-        if let k = h.super_props, let v = (cfg.super_properties_mobile ?? cfg.super_properties_desktop), !v.isEmpty { out[k] = v }
-        if let k = h.locale_key, let v = h.locale_val, !v.isEmpty { out[k] = v }
-        if let k = h.tz_key, let v = h.tz_val, !v.isEmpty { out[k] = v }
-        if let k = h.origin, let v = cfg.origin, !v.isEmpty { out[k] = v }
-        if let k = h.referer, let v = cfg.referer, !v.isEmpty { out[k] = v }
-        return out
+    func desktopHeaders(scope: FeatureScope, token: String, includeContentType: Bool = false, includeOrigin: Bool = false) -> [String: String] {
+        return buildUserHeaders(scope: scope, token: token, preferMobile: false, includeContentType: includeContentType, includeOrigin: includeOrigin)
+    }
+
+    func mobileHeaders(scope: FeatureScope, token: String, includeContentType: Bool = false, includeOrigin: Bool = false) -> [String: String] {
+        return buildUserHeaders(scope: scope, token: token, preferMobile: true, includeContentType: includeContentType, includeOrigin: includeOrigin)
     }
 
     func botHeaders(scope: FeatureScope, rawToken: String) -> [String: String] {
@@ -900,21 +1058,17 @@ final class RemoteFeatureVault {
     func gatewayIdentifyProperties(scope: FeatureScope) -> [String: Any] {
         let cfg = validConfig(for: scope)
         let v = cfg?.voice
-        var props: [String: Any] = [:]
+        let preferredUA = (cfg?.user_agent_mobile ?? cfg?.user_agent_desktop) ?? ""
+        var props = normalizedSuperPropertiesDict(
+            rawBase64: cfg?.super_properties_mobile ?? cfg?.super_properties_desktop,
+            userAgent: preferredUA
+        )
 
-        if let b64 = (cfg?.super_properties_mobile ?? cfg?.super_properties_desktop),
-           let raw = Data(base64Encoded: b64),
-           let decoded = try? JSONSerialization.jsonObject(with: raw) as? [String: Any] {
-            props = decoded
-        }
-
-        if let os = v?.gw_os, !os.isEmpty { props["os"] = os }
-        if let br = v?.gw_browser, !br.isEmpty { props["browser"] = br }
-        if let dev = v?.gw_device { props["device"] = dev }
-
-        if props["browser_user_agent"] == nil,
-           let ua = (cfg?.user_agent_mobile ?? cfg?.user_agent_desktop), !ua.isEmpty {
-            props["browser_user_agent"] = ua
+        if props["os"] == nil, let os = v?.gw_os, !os.isEmpty { props["os"] = os }
+        if props["browser"] == nil, let br = v?.gw_browser, !br.isEmpty { props["browser"] = br }
+        if props["device"] == nil, let dev = v?.gw_device { props["device"] = dev }
+        if props["browser_user_agent"] == nil, !preferredUA.isEmpty {
+            props["browser_user_agent"] = preferredUA
         }
         return props
     }
@@ -971,6 +1125,149 @@ final class RemoteFeatureVault {
                 "decode": true
             ]
         ]
+    }
+}
+
+// ==============================================================================
+// MARK: - PER-TOKEN PERSISTENT COOKIE SESSION POOL (CHỐNG DIE TOKEN KHI CHECK LIVE)
+// ==============================================================================
+/// Mỗi Token được cấp riêng 1 URLSession + kho cookie RAM độc lập (tự nhận & tái sử dụng
+/// __dcfduid / __sdcfduid / _cfuvid từ Cloudflare/Discord, tuyệt đối không dùng chung cookie
+/// giữa 2 Token khác nhau và không xóa mất cookie giữa các lần nhập / Check Live / Spam).
+final class DiscordSessionPool: @unchecked Sendable {
+    static let shared = DiscordSessionPool()
+
+    private struct Entry {
+        let session: URLSession
+        var lastUsed: Date
+        var warmedHost: String?
+    }
+
+    private let lock = NSLock()
+    private var entries: [String: Entry] = [:]
+    private var warmingKeys: Set<String> = []
+    private let maxEntries = 64
+
+    private init() {}
+
+    private func keyForToken(_ rawToken: String) -> String {
+        let clean = sanitizeDiscordToken(rawToken)
+        let digest = SHA256.hash(data: Data(clean.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    func session(for rawToken: String) -> URLSession {
+        let key = keyForToken(rawToken)
+        var evictedSession: URLSession? = nil
+        lock.lock()
+        if var existing = entries[key] {
+            existing.lastUsed = Date()
+            entries[key] = existing
+            let sess = existing.session
+            lock.unlock()
+            return sess
+        }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.urlCache = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.httpShouldSetCookies = true
+        cfg.httpCookieAcceptPolicy = .always
+        cfg.timeoutIntervalForRequest = 20
+        cfg.timeoutIntervalForResource = 35
+        cfg.httpMaximumConnectionsPerHost = 4
+        let newSession = URLSession(configuration: cfg)
+
+        if entries.count >= maxEntries,
+           let oldestKey = entries.min(by: { $0.value.lastUsed < $1.value.lastUsed })?.key {
+            evictedSession = entries.removeValue(forKey: oldestKey)?.session
+        }
+        entries[key] = Entry(session: newSession, lastUsed: Date(), warmedHost: nil)
+        lock.unlock()
+
+        evictedSession?.finishTasksAndInvalidate()
+        return newSession
+    }
+
+    /// Khởi tạo cookie Cloudflare/Discord (__dcfduid, __sdcfduid, _cfuvid) 1 lần cho phiên riêng của Token trước khi gửi Authorization
+    func ensureCookiesWarmedUp(token rawToken: String, scope: FeatureScope, forceRefresh: Bool = false) async {
+        guard let loginURL = RemoteFeatureVault.shared.warmupLoginURL(scope: scope),
+              let host = loginURL.host else { return }
+        let key = keyForToken(rawToken)
+        let sess = session(for: rawToken)
+
+        var shouldSkip = false
+        var alreadyWarming = false
+        lock.lock()
+        if !forceRefresh,
+           entries[key]?.warmedHost == host,
+           let cookies = sess.configuration.httpCookieStorage?.cookies(for: loginURL),
+           !cookies.isEmpty {
+            shouldSkip = true
+        } else if warmingKeys.contains(key) {
+            alreadyWarming = true
+        } else {
+            warmingKeys.insert(key)
+        }
+        lock.unlock()
+
+        if shouldSkip { return }
+        if alreadyWarming {
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            return
+        }
+
+        defer {
+            lock.lock()
+            warmingKeys.remove(key)
+            lock.unlock()
+        }
+
+        if forceRefresh, let storage = sess.configuration.httpCookieStorage,
+           let oldCookies = storage.cookies(for: loginURL) {
+            for c in oldCookies {
+                storage.deleteCookie(c)
+            }
+        }
+
+        var req = URLRequest(url: loginURL)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 8
+        for (hk, hv) in RemoteFeatureVault.shared.warmupNavigationHeaders(scope: scope) {
+            req.setValue(hv, forHTTPHeaderField: hk)
+        }
+
+        if let (_, resp) = try? await sess.data(for: req),
+           let http = resp as? HTTPURLResponse,
+           (200...399).contains(http.statusCode) {
+            lock.lock()
+            if var cur = entries[key] {
+                cur.warmedHost = host
+                cur.lastUsed = Date()
+                entries[key] = cur
+            }
+            lock.unlock()
+        }
+    }
+
+    func evict(token rawToken: String) {
+        let key = keyForToken(rawToken)
+        lock.lock()
+        let removed = entries.removeValue(forKey: key)?.session
+        warmingKeys.remove(key)
+        lock.unlock()
+        removed?.finishTasksAndInvalidate()
+    }
+
+    func evictAll() {
+        lock.lock()
+        let allSessions = entries.values.map { $0.session }
+        entries.removeAll()
+        warmingKeys.removeAll()
+        lock.unlock()
+        for s in allSessions {
+            s.finishTasksAndInvalidate()
+        }
     }
 }
 
