@@ -1594,24 +1594,30 @@ class DiscordClient {
         let cleanTok = sanitizeDiscordToken(token)
         self.token = cleanTok
         self.scope = scope
-        // Tái sử dụng URLSession + kho cookie RAM độc lập theo từng Token từ DiscordSessionPool (giữ nguyên __dcfduid/__sdcfduid giữa các lần kiểm tra & gửi yêu cầu)
-        session = DiscordSessionPool.shared.session(for: cleanTok)
+        // Dùng cấu hình ephemeral sạch không lưu/gửi cookie lạ; gắn Authorization trực tiếp trên từng URLRequest
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.urlCache = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieAcceptPolicy = .never
+        cfg.timeoutIntervalForRequest = 20
+        cfg.timeoutIntervalForResource = 35
+        cfg.httpMaximumConnectionsPerHost = 4
+        session = URLSession(configuration: cfg)
     }
 
     func invalidate() {
-        // Phiên HTTP/2 và cookie của từng Token được quản lý tập trung bởi DiscordSessionPool để tránh mất cookie gây khóa Token
+        session.finishTasksAndInvalidate()
     }
 
     private func makeRequest(url: URL, method: String = "GET", includeContentType: Bool = false) throws -> URLRequest {
         guard !token.isEmpty else {
             throw NSError(domain: "Remote", code: 401, userInfo: [NSLocalizedDescriptionKey: "Token trống hoặc không hợp lệ."])
         }
-        let isStateChanging = (method != "GET" && method != "HEAD")
-        let headers = RemoteFeatureVault.shared.mobileHeaders(
+        let headers = RemoteFeatureVault.shared.desktopHeaders(
             scope: scope,
             token: token,
-            includeContentType: includeContentType,
-            includeOrigin: isStateChanging
+            includeContentType: includeContentType
         )
         let hasAuth = headers.contains { $0.key.caseInsensitiveCompare("Authorization") == .orderedSame && !$0.value.isEmpty }
         guard hasAuth else {
@@ -1639,9 +1645,8 @@ class DiscordClient {
         }
         return url
     }
-    func validateToken(forceCookieRefresh: Bool = false) async throws -> DiscordUser {
+    func validateToken() async throws -> DiscordUser {
         let url = try requireURL(\.me)
-        await DiscordSessionPool.shared.ensureCookiesWarmedUp(token: token, scope: scope, forceRefresh: forceCookieRefresh)
         let req = try makeRequest(url: url, method: "GET", includeContentType: false)
         var attempts = 0
         while attempts < 3 {
@@ -1664,21 +1669,18 @@ class DiscordClient {
     }
     func getAllGuilds() async throws -> [Guild] {
         let url = try requireURL(\.me_guilds)
-        await DiscordSessionPool.shared.ensureCookiesWarmedUp(token: token, scope: scope)
         let req = try makeRequest(url: url, method: "GET", includeContentType: false)
         let (d, r) = try await session.data(for: req)
         try check(r, d); return try JSONDecoder().decode([Guild].self, from: d)
     }
     func getAllChannels(guildId: String) async throws -> [Channel] {
         let url = try requireURL(\.guild_channels, replacements: ["guild_id": guildId])
-        await DiscordSessionPool.shared.ensureCookiesWarmedUp(token: token, scope: scope)
         let req = try makeRequest(url: url, method: "GET", includeContentType: false)
         let (d, r) = try await session.data(for: req)
         try check(r, d); return try JSONDecoder().decode([Channel].self, from: d)
     }
     func sendMessage(channelId: String, content: String) async throws {
         let url = try requireURL(\.channel_messages, replacements: ["channel_id": channelId])
-        await DiscordSessionPool.shared.ensureCookiesWarmedUp(token: token, scope: scope)
         var req = try makeRequest(url: url, method: "POST", includeContentType: true)
         req.httpBody = try JSONSerialization.data(withJSONObject: ["content": content])
         var attempts = 0
@@ -2134,7 +2136,6 @@ class AppState: ObservableObject {
 
         for (step, tid) in targetIds.enumerated() {
             guard let preIdx = tokens.firstIndex(where: { $0.id == tid }) else { continue }
-            let wasPreviouslyValid = tokens[preIdx].isValid
             if !RemoteFeatureVault.shared.hasValidPermit(for: .tokens) {
                 let renewed = await lic.authorizeFeature(.tokens)
                 if !renewed {
@@ -2153,6 +2154,7 @@ class AppState: ObservableObject {
             let verifier = DiscordClient(token: rawTok, scope: .tokens)
             do {
                 let u = try await verifier.validateToken()
+                verifier.invalidate()
                 guard let idx = tokens.firstIndex(where: { $0.id == tid }) else { continue }
                 let name = u.globalName ?? u.username
                 tokens[idx].userId = u.id
@@ -2162,33 +2164,10 @@ class AppState: ObservableObject {
                 tokens[idx].statusNote = nil
                 updatedEntries.append(AppIntegrityAuditor.buildTokenStatusDescriptor(rawToken: rawTok, userId: u.id, username: name, status: "live", note: "LIVE"))
             } catch {
-                var finalError: Error = error
-                var recoveredUser: DiscordUser? = nil
-
-                // Nếu Token trước đó đang LIVE mà bị lỗi 401/403 đột ngột, làm mới cookie phiên và kiểm tra xác nhận thêm 1 lần để loại trừ báo DIE oan
-                if wasPreviouslyValid && isDefinitiveDiscordTokenDeath(error) {
-                    try? await Task.sleep(nanoseconds: 1_200_000_000)
-                    if !RemoteFeatureVault.shared.hasValidPermit(for: .tokens) {
-                        _ = await lic.authorizeFeature(.tokens)
-                    }
-                    do {
-                        recoveredUser = try await verifier.validateToken(forceCookieRefresh: true)
-                    } catch {
-                        finalError = error
-                    }
-                }
-
+                verifier.invalidate()
                 guard let idx = tokens.firstIndex(where: { $0.id == tid }) else { continue }
-                if let u = recoveredUser {
-                    let name = u.globalName ?? u.username
-                    tokens[idx].userId = u.id
-                    tokens[idx].username = name
-                    tokens[idx].avatarHash = u.avatar
-                    tokens[idx].isValid = true
-                    tokens[idx].statusNote = nil
-                    updatedEntries.append(AppIntegrityAuditor.buildTokenStatusDescriptor(rawToken: rawTok, userId: u.id, username: name, status: "live", note: "LIVE"))
-                } else if isDefinitiveDiscordTokenDeath(finalError) {
-                    let code = (finalError as NSError).code
+                if isDefinitiveDiscordTokenDeath(error) {
+                    let code = (error as NSError).code
                     let note = code == 403
                         ? "Tài khoản yêu cầu xác minh trên Discord (HTTP 403 / 40002)"
                         : "Token đã hết hạn hoặc bị Discord thu hồi (HTTP 401)"
@@ -2202,11 +2181,11 @@ class AppState: ObservableObject {
                     updatedEntries.append(AppIntegrityAuditor.buildTokenStatusDescriptor(rawToken: rawTok, userId: tokens[idx].userId, username: tokens[idx].username, status: "die", note: "DIE"))
                 } else {
                     transientErrors += 1
-                    lastTransientCode = (finalError as NSError).code
+                    lastTransientCode = (error as NSError).code
                 }
             }
             if step + 1 < targetIds.count {
-                let jitterNs = UInt64(Double.random(in: 0.85...1.35) * 1_000_000_000)
+                let jitterNs = UInt64(Double.random(in: 0.65...1.05) * 1_000_000_000)
                 try? await Task.sleep(nanoseconds: jitterNs)
             }
         }
@@ -2275,9 +2254,6 @@ class AppState: ObservableObject {
     }
     func deleteToken(at off: IndexSet) {
         let deleted = off.map { tokens[$0] }
-        for del in deleted {
-            DiscordSessionPool.shared.evict(token: del.token)
-        }
         if let a = activeToken, deleted.contains(where: { $0.id == a.id }) {
             activeToken = nil; guilds = []; multiGuilds = []
         }
@@ -2718,21 +2694,24 @@ class UserNukeClient {
         let cleanTok = sanitizeDiscordToken(token)
         self.token = cleanTok
         self.scope = scope
-        session = DiscordSessionPool.shared.session(for: cleanTok)
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.urlCache = nil
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieAcceptPolicy = .never
+        cfg.timeoutIntervalForRequest = 30
+        session = URLSession(configuration: cfg)
     }
     func invalidate() {
-        // Phiên và cookie của từng Token được quản lý bởi DiscordSessionPool
+        session.finishTasksAndInvalidate()
     }
     private func makeRequest(url: URL, method: String = "GET", includeContentType: Bool = false) throws -> URLRequest {
         guard !token.isEmpty else {
             throw NSError(domain: "UN", code: 401, userInfo: [NSLocalizedDescriptionKey: "Token trống hoặc không hợp lệ."])
         }
-        let isStateChanging = (method != "GET" && method != "HEAD")
         let headers = RemoteFeatureVault.shared.mobileHeaders(
             scope: scope,
             token: token,
-            includeContentType: includeContentType,
-            includeOrigin: isStateChanging
+            includeContentType: includeContentType
         )
         let hasAuth = headers.contains { $0.key.caseInsensitiveCompare("Authorization") == .orderedSame && !$0.value.isEmpty }
         guard hasAuth else {
@@ -2762,7 +2741,6 @@ class UserNukeClient {
     }
     func validate() async throws -> DiscordUser {
         let url = try requireURL(\.me)
-        await DiscordSessionPool.shared.ensureCookiesWarmedUp(token: token, scope: scope)
         let req = try makeRequest(url: url, method: "GET", includeContentType: false)
         var attempts = 0
         while attempts < 3 {
@@ -2785,7 +2763,6 @@ class UserNukeClient {
     }
     func getGuildsWithPerms() async throws -> [NukeGuild] {
         let url = try requireURL(\.me_guilds)
-        await DiscordSessionPool.shared.ensureCookiesWarmedUp(token: token, scope: scope)
         let req = try makeRequest(url: url, method: "GET", includeContentType: false)
         let (d, r) = try await session.data(for: req)
         try check(r, d); return try JSONDecoder().decode([NukeGuild].self, from: d)
@@ -5205,12 +5182,11 @@ func fetchGuildIdForChannel(token: String, channelId: String, scope: FeatureScop
     guard SecurityGuard.shared.verifyExecutionPermit(),
           let url = RemoteFeatureVault.shared.makeURL(scope: scope, route: \.channel, replacements: ["channel_id": channelId]) else { return nil }
     let cleanTok = sanitizeDiscordToken(token)
-    await DiscordSessionPool.shared.ensureCookiesWarmedUp(token: cleanTok, scope: scope)
     var req = URLRequest(url: url)
     req.timeoutInterval = 12
-    var headers = RemoteFeatureVault.shared.mobileHeaders(scope: scope, token: cleanTok, includeContentType: false, includeOrigin: false)
+    var headers = RemoteFeatureVault.shared.mobileHeaders(scope: scope, token: cleanTok, includeContentType: false)
     if headers.isEmpty {
-        headers = RemoteFeatureVault.shared.desktopHeaders(scope: scope, token: cleanTok, includeContentType: false, includeOrigin: false)
+        headers = RemoteFeatureVault.shared.desktopHeaders(scope: scope, token: cleanTok, includeContentType: false)
     }
     if headers.isEmpty {
         headers = RemoteFeatureVault.shared.basicAuthHeaders(scope: scope, token: cleanTok)
@@ -5219,8 +5195,13 @@ func fetchGuildIdForChannel(token: String, channelId: String, scope: FeatureScop
         if k.lowercased() == "content-type" { continue }
         req.setValue(v, forHTTPHeaderField: k)
     }
+    let cfg = URLSessionConfiguration.ephemeral
+    cfg.urlCache = nil
+    cfg.httpShouldSetCookies = false
+    cfg.httpCookieAcceptPolicy = .never
+    let sess = URLSession(configuration: cfg)
+    defer { sess.finishTasksAndInvalidate() }
     do {
-        let sess = DiscordSessionPool.shared.session(for: cleanTok)
         let (data, resp) = try await sess.data(for: req)
         if let http = resp as? HTTPURLResponse, http.statusCode == 200 {
             if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {

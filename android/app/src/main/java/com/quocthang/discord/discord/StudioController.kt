@@ -146,10 +146,6 @@ object StudioController {
     }
 
     fun removeAccount(id: String) {
-        val removed = _state.value.accounts.firstOrNull { it.id == id }
-        if (removed != null) {
-            DiscordApiClient.evictTokenSession(removed.token)
-        }
         val next = _state.value.accounts.filterNot { it.id == id }
         persistAccounts(next)
         _state.value = _state.value.copy(
