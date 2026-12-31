@@ -6517,6 +6517,7 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
 
     private var isVoiceConnecting = false
     private var isManuallyStopped = false
+    private(set) var isFatalAuthRejected = false
     private var gatewayReconnectTask: Task<Void, Never>?
     private var voiceReconnectTask: Task<Void, Never>?
     private var activeVoiceToken: String?
@@ -6537,9 +6538,10 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
     init(tokenInfo: TokenInfo, scope: FeatureScope = .voice) {
         self.scope = scope
         self.id = tokenInfo.id
-        self.token = tokenInfo.token
+        let cleanTok = sanitizeDiscordToken(tokenInfo.token)
+        self.token = cleanTok
         var uid = tokenInfo.userId
-        if (uid.isEmpty || uid == "0"), let ext = extractUserId(from: tokenInfo.token) {
+        if (uid.isEmpty || uid == "0"), let ext = extractUserId(from: cleanTok) {
             uid = ext
         }
         self.userId = uid
@@ -6549,7 +6551,10 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
     }
 
     func start(guildId: String, channelId: String, mute: Bool, deaf: Bool, video: Bool, enableVideo: Bool = false) {
+        packetLock.lock()
         self.isManuallyStopped = false
+        self.isFatalAuthRejected = false
+        packetLock.unlock()
         self.gatewayReconnectTask?.cancel()
         self.gatewayReconnectTask = nil
         self.voiceReconnectTask?.cancel()
@@ -6715,7 +6720,19 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
                     }
                 }
             } catch {
-                if !Task.isCancelled && !self.isManuallyStopped && self.wsTask === ws {
+                let closeCode = ws.closeCode.rawValue
+                if closeCode == 4004 || (4010...4014).contains(closeCode) {
+                    self.handleFatalGatewayClose(code: closeCode)
+                    return
+                }
+                // Chờ nhẹ 120ms để delegate didCloseWith kịp cập nhật mã đóng (VD: 4004) trước khi quyết định nối lại
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                let postCloseCode = ws.closeCode.rawValue
+                if postCloseCode == 4004 || (4010...4014).contains(postCloseCode) {
+                    self.handleFatalGatewayClose(code: postCloseCode)
+                    return
+                }
+                if !Task.isCancelled && !self.isManuallyStopped && !self.isFatalAuthRejected && self.wsTask === ws {
                     let waitSec = Double.random(in: 3.5...5.8)
                     self.log("Gateway ngắt kết nối (\(error.localizedDescription)) — tự nối lại sau \(String(format: "%.1fs", waitSec))...")
                     DispatchQueue.main.async {
@@ -7959,25 +7976,40 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
         }
     }
 
+    private func handleFatalGatewayClose(code: Int) {
+        packetLock.lock()
+        let alreadyHandled = isFatalAuthRejected
+        isFatalAuthRejected = true
+        isManuallyStopped = true
+        packetLock.unlock()
+
+        gatewayReconnectTask?.cancel(); gatewayReconnectTask = nil
+        voiceReconnectTask?.cancel(); voiceReconnectTask = nil
+        listenTask?.cancel(); listenTask = nil
+        heartbeatTask?.cancel(); heartbeatTask = nil
+        wsTask = nil
+        gatewaySessionId = nil
+        gatewaySeq = nil
+
+        DispatchQueue.main.async {
+            self.isConnected = false
+            self.isJoined = false
+            self.isVoiceUDPReady = false
+        }
+        if !alreadyHandled {
+            log("❌ Gateway từ chối xác thực (Mã \(code)) — đã dừng kết nối (Token không hợp lệ hoặc đã bị Discord thu hồi).")
+        }
+    }
+
     func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
         let reasonStr = reason.flatMap { String(data: $0, encoding: .utf8) } ?? ""
         let label = (webSocketTask === wsTask) ? "Gateway chính" : "Voice WebSocket"
         let code = closeCode.rawValue
-        log("\(label) đóng [Mã \(code)]: \(reasonStr)")
         if webSocketTask === wsTask && (code == 4004 || (4010...4014).contains(code)) {
-            isManuallyStopped = true
-            gatewayReconnectTask?.cancel()
-            gatewayReconnectTask = nil
-            gatewaySessionId = nil
-            gatewaySeq = nil
-            heartbeatTask?.cancel()
-            DispatchQueue.main.async {
-                self.isConnected = false
-                self.isJoined = false
-                self.isVoiceUDPReady = false
-            }
-            log("❌ Gateway từ chối xác thực (Mã \(code)) — đã dừng tự nối lại để bảo vệ Token & IP.")
+            handleFatalGatewayClose(code: code)
+            return
         }
+        log("\(label) đóng [Mã \(code)]: \(reasonStr)")
     }
 
     func stop() {
@@ -9305,16 +9337,25 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
                 if readyCount > 0 && (readyCount == createdSessions.count || waited > 15) {
                     break
                 }
+                if createdSessions.allSatisfy({ $0.isFatalAuthRejected }) {
+                    break
+                }
                 try? await Task.sleep(nanoseconds: 400_000_000)
                 waited += 1
             }
 
             let readySessions = createdSessions.filter { $0.isVoiceUDPReady }
             guard !readySessions.isEmpty && self.isPlaying else {
+                let allAuthRejected = !createdSessions.isEmpty && createdSessions.allSatisfy { $0.isFatalAuthRejected }
                 await MainActor.run {
                     if self.isPlaying {
-                        self.statusText = "❌ Kết nối Voice thất bại (Hết thời gian chờ UDP)"
-                        self.addLog("❌ Không thể thiết lập kênh UDP cho các Token")
+                        if allAuthRejected {
+                            self.statusText = "❌ Discord từ chối xác thực Token (Mã 4004)"
+                            self.addLog("❌ Đã dừng ngay do Gateway trả về lỗi xác thực 4004 (Token hết hạn hoặc bị Discord từ chối).")
+                        } else {
+                            self.statusText = "❌ Kết nối Voice thất bại (Hết thời gian chờ UDP)"
+                            self.addLog("❌ Không thể thiết lập kênh UDP cho các Token")
+                        }
                         self.stopSpam()
                     }
                 }

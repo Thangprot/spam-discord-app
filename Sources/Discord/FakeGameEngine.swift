@@ -408,6 +408,17 @@ final class FakeGameGatewaySession: NSObject, Identifiable, ObservableObject, UR
                     }
                 }
             } catch {
+                let closeCode = ws.closeCode.rawValue
+                if closeCode == 4004 || (4010...4014).contains(closeCode) {
+                    self.stopFatalAuth(code: closeCode)
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                let postCode = ws.closeCode.rawValue
+                if postCode == 4004 || (4010...4014).contains(postCode) {
+                    self.stopFatalAuth(code: postCode)
+                    return
+                }
                 if !Task.isCancelled && !self.isStopped && self.wsTask === ws {
                     DispatchQueue.main.async { self.isConnected = false }
                     let waitNs = UInt64(Double.random(in: 3.5...6.0) * 1_000_000_000)
@@ -514,15 +525,24 @@ final class FakeGameGatewaySession: NSObject, Identifiable, ObservableObject, UR
         }
     }
 
+    private func stopFatalAuth(code: Int) {
+        let already = isStopped
+        isStopped = true
+        gatewaySessionId = nil
+        gatewaySeq = nil
+        listenTask?.cancel(); listenTask = nil
+        heartbeatTask?.cancel(); heartbeatTask = nil
+        wsTask = nil
+        DispatchQueue.main.async { self.isConnected = false }
+        if !already {
+            log("❌ Gateway từ chối xác thực (Mã \(code)) — đã dừng kết nối.")
+        }
+    }
+
     func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
         let code = closeCode.rawValue
         if code == 4004 || (4010...4014).contains(code) {
-            isStopped = true
-            gatewaySessionId = nil
-            gatewaySeq = nil
-            heartbeatTask?.cancel()
-            DispatchQueue.main.async { self.isConnected = false }
-            log("❌ Gateway từ chối xác thực (Mã \(code)) — đã dừng tự nối lại để bảo vệ Token & IP.")
+            stopFatalAuth(code: code)
         }
     }
 
