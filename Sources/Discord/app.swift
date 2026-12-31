@@ -622,8 +622,6 @@ struct TokenInfo: Identifiable, Codable, Equatable {
     var avatarHash: String?
     var isValid: Bool
     var statusNote: String? = nil
-    var loginDevice: String? = nil
-    var lastDeviceLoginAt: Date? = nil
     var avatarURL: URL? {
         guard let h = avatarHash, !AppEndpoints.cdnAvatars.isEmpty else { return nil }
         return URL(string: "\(AppEndpoints.cdnAvatars)/\(userId)/\(h).png?size=128")
@@ -1719,7 +1717,6 @@ class AppState: ObservableObject {
     @Published var activeToken: TokenInfo? = nil
     @Published var selectedTokenIds: Set<UUID> = []
     @Published var isCheckingToken = false
-    @Published var checkingStatusText = "Đang kiểm tra token..."
     @Published var guilds: [Guild] = []
     @Published var multiGuilds: [Guild] = []
     @Published var channels: [Channel] = []
@@ -1815,11 +1812,7 @@ class AppState: ObservableObject {
         let integrityReport = AppIntegrityAuditor.shared.collectReport()
 
         isCheckingToken = true
-        checkingStatusText = "Đang kiểm tra token..."
-        defer {
-            isCheckingToken = false
-            checkingStatusText = "Đang kiểm tra token..."
-        }
+        defer { isCheckingToken = false }
 
         if !skipAuthCheck {
             let ok = await lic.authorizeFeature(.tokens)
@@ -1862,82 +1855,6 @@ class AppState: ObservableObject {
         guard SecurityGuard.shared.verifyExecutionPermit() else {
             lastError = "Phiên làm việc đang đồng bộ lại với máy chủ, vui lòng thử lại sau giây lát."
             return
-        }
-
-        // Nếu bật Auto Login: chỉ thực hiện 1 kết nối Gateway duy nhất (lấy user trực tiếp từ gói READY) để tránh gọi kép REST + Gateway liên tiếp gây khoá Token
-        if TokenDeviceLoginManager.shared.autoLoginEnabled {
-            let targetDev = TokenDeviceLoginManager.shared.deviceDisplayName
-            checkingStatusText = "Đang login thiết bị \(targetDev)..."
-            let loginRes = await TokenDeviceLoginManager.shared.loginToken(
-                c,
-                scope: .tokens,
-                waitForWarmupClose: false
-            )
-            if loginRes.success {
-                let u = loginRes.user
-                let uid = u?.id ?? (extractUserId(from: c) ?? "0")
-                let displayName = u?.globalName ?? u?.username ?? "User \(uid.suffix(4))"
-                let t = TokenInfo(
-                    token: c,
-                    userId: uid,
-                    username: displayName,
-                    avatarHash: u?.avatar,
-                    isValid: true,
-                    statusNote: nil,
-                    loginDevice: loginRes.deviceLabel,
-                    lastDeviceLoginAt: Date()
-                )
-                tokens.append(t)
-                lastError = nil
-                if activeToken == nil {
-                    activeToken = t
-                    selectedTokenIds.insert(t.id)
-                }
-                let liveEntry = AppIntegrityAuditor.buildTokenStatusDescriptor(
-                    rawToken: c,
-                    userId: uid,
-                    username: displayName,
-                    status: "live",
-                    note: "LIVE"
-                )
-                if let syncResp = await ConfigAPIClient.shared.syncTokenStatuses(key: key, entries: [liveEntry], clientTampered: false),
-                   syncResp.forceTokenDie == true,
-                   let idx = tokens.firstIndex(where: { $0.id == t.id }) {
-                    let msg = syncResp.customDieMessage ?? "Token Die — Phiên bản ứng dụng không hợp lệ!"
-                    tokens[idx].isValid = false
-                    tokens[idx].username = msg
-                    tokens[idx].statusNote = msg
-                    TokenDeviceLoginManager.shared.stopSession(forRawToken: c, keepBadge: false)
-                    selectedTokenIds.remove(t.id)
-                    if activeToken?.id == t.id { activeToken = nil }
-                    lastError = msg
-                    return
-                }
-                guilds = []
-                multiGuilds = []
-                return
-            } else if loginRes.isFatalAuth {
-                let dieInfo = TokenInfo(
-                    token: c,
-                    userId: extractUserId(from: c) ?? "0",
-                    username: "Token chết",
-                    avatarHash: nil,
-                    isValid: false,
-                    statusNote: loginRes.errorMessage ?? "Token đã hết hạn hoặc bị từ chối (4004)"
-                )
-                tokens.append(dieInfo)
-                let dieEntry = AppIntegrityAuditor.buildTokenStatusDescriptor(
-                    rawToken: c,
-                    userId: dieInfo.userId,
-                    username: "Token chết",
-                    status: "die",
-                    note: "Gateway 4004"
-                )
-                _ = await ConfigAPIClient.shared.syncTokenStatuses(key: key, entries: [dieEntry], clientTampered: false)
-                lastError = loginRes.errorMessage ?? "Token không hợp lệ hoặc đã bị đăng xuất."
-                return
-            }
-            checkingStatusText = "Đang kiểm tra token..."
         }
 
         let verifier = DiscordClient(token: c, scope: .tokens)
@@ -2091,11 +2008,7 @@ class AppState: ObservableObject {
         }
 
         isCheckingToken = true
-        checkingStatusText = "Đang kiểm tra token..."
-        defer {
-            isCheckingToken = false
-            checkingStatusText = "Đang kiểm tra token..."
-        }
+        defer { isCheckingToken = false }
         var batchDescriptors: [TokenStatusEntryDTO] = []
         var transientErrorCount = 0
         for (idx, l) in lines.enumerated() {
@@ -2107,76 +2020,35 @@ class AppState: ObservableObject {
                         continue
                     }
                 }
-                var handledByGateway = false
-                if TokenDeviceLoginManager.shared.autoLoginEnabled {
-                    let targetDev = TokenDeviceLoginManager.shared.deviceDisplayName
-                    checkingStatusText = "Đang login \(idx + 1)/\(lines.count) (\(targetDev))..."
-                    let loginRes = await TokenDeviceLoginManager.shared.loginToken(
-                        l,
-                        scope: .tokens,
-                        waitForWarmupClose: false
-                    )
-                    if loginRes.success {
-                        handledByGateway = true
-                        let u = loginRes.user
-                        let uid = u?.id ?? (extractUserId(from: l) ?? "0")
-                        let name = u?.globalName ?? u?.username ?? "User \(uid.suffix(4))"
-                        let ti = TokenInfo(
-                            token: l,
-                            userId: uid,
-                            username: name,
-                            avatarHash: u?.avatar,
-                            isValid: true,
-                            statusNote: nil,
-                            loginDevice: loginRes.deviceLabel,
-                            lastDeviceLoginAt: Date()
-                        )
-                        tokens.append(ti)
-                        if activeToken == nil {
-                            activeToken = ti
-                            selectedTokenIds.insert(ti.id)
-                        }
-                        batchDescriptors.append(AppIntegrityAuditor.buildTokenStatusDescriptor(rawToken: l, userId: uid, username: name, status: "live", note: "LIVE"))
-                    } else if loginRes.isFatalAuth {
-                        handledByGateway = true
+                let verifier = DiscordClient(token: l, scope: .tokens)
+                do {
+                    let u = try await verifier.validateToken()
+                    verifier.invalidate()
+                    let name = u.globalName ?? u.username
+                    let ti = TokenInfo(token: l, userId: u.id, username: name, avatarHash: u.avatar, isValid: true, statusNote: nil)
+                    tokens.append(ti)
+                    if activeToken == nil {
+                        activeToken = ti
+                        selectedTokenIds.insert(ti.id)
+                    }
+                    batchDescriptors.append(AppIntegrityAuditor.buildTokenStatusDescriptor(rawToken: l, userId: u.id, username: name, status: "live", note: "LIVE"))
+                } catch {
+                    verifier.invalidate()
+                    if isDefinitiveDiscordTokenDeath(error) {
+                        let code = (error as NSError).code
+                        let note = code == 403
+                            ? "Tài khoản yêu cầu xác minh trên Discord (HTTP 403)"
+                            : "Token không hợp lệ hoặc đã hết hạn (HTTP 401)"
                         let uid = extractUserId(from: l) ?? "0"
-                        let note = loginRes.errorMessage ?? "Token không hợp lệ hoặc đã hết hạn (Gateway 4004)"
                         tokens.append(TokenInfo(token: l, userId: uid, username: "Token chết", avatarHash: nil, isValid: false, statusNote: note))
                         batchDescriptors.append(AppIntegrityAuditor.buildTokenStatusDescriptor(rawToken: l, userId: uid, username: "Token chết", status: "die", note: "DIE"))
-                    }
-                }
-                if !handledByGateway {
-                    let verifier = DiscordClient(token: l, scope: .tokens)
-                    do {
-                        let u = try await verifier.validateToken()
-                        verifier.invalidate()
-                        let name = u.globalName ?? u.username
-                        let ti = TokenInfo(token: l, userId: u.id, username: name, avatarHash: u.avatar, isValid: true, statusNote: nil)
-                        tokens.append(ti)
-                        if activeToken == nil {
-                            activeToken = ti
-                            selectedTokenIds.insert(ti.id)
-                        }
-                        batchDescriptors.append(AppIntegrityAuditor.buildTokenStatusDescriptor(rawToken: l, userId: u.id, username: name, status: "live", note: "LIVE"))
-                    } catch {
-                        verifier.invalidate()
-                        if isDefinitiveDiscordTokenDeath(error) {
-                            let code = (error as NSError).code
-                            let note = code == 403
-                                ? "Tài khoản yêu cầu xác minh trên Discord (HTTP 403)"
-                                : "Token không hợp lệ hoặc đã hết hạn (HTTP 401)"
-                            let uid = extractUserId(from: l) ?? "0"
-                            tokens.append(TokenInfo(token: l, userId: uid, username: "Token chết", avatarHash: nil, isValid: false, statusNote: note))
-                            batchDescriptors.append(AppIntegrityAuditor.buildTokenStatusDescriptor(rawToken: l, userId: uid, username: "Token chết", status: "die", note: "DIE"))
-                        } else {
-                            transientErrorCount += 1
-                        }
+                    } else {
+                        transientErrorCount += 1
                     }
                 }
                 // Giãn nhịp kiểm tra giữa các token để tránh rate limit & khóa xác minh IP
                 if idx + 1 < lines.count {
-                    let delayRange: ClosedRange<Double> = TokenDeviceLoginManager.shared.autoLoginEnabled ? (2.0...3.2) : (0.85...1.35)
-                    let jitterNs = UInt64(Double.random(in: delayRange) * 1_000_000_000)
+                    let jitterNs = UInt64(Double.random(in: 0.85...1.35) * 1_000_000_000)
                     try? await Task.sleep(nanoseconds: jitterNs)
                 }
             }
@@ -2215,11 +2087,7 @@ class AppState: ObservableObject {
     func recheckAllTokens() async {
         guard !tokens.isEmpty, !isCheckingToken else { return }
         isCheckingToken = true
-        checkingStatusText = "Đang kiểm tra token..."
-        defer {
-            isCheckingToken = false
-            checkingStatusText = "Đang kiểm tra token..."
-        }
+        defer { isCheckingToken = false }
 
         let lic = LicenseManager.shared
         let key = lic.licenseKey ?? ""
@@ -2304,9 +2172,6 @@ class AppState: ObservableObject {
                         ? "Tài khoản yêu cầu xác minh trên Discord (HTTP 403 / 40002)"
                         : "Token đã hết hạn hoặc bị Discord thu hồi (HTTP 401)"
                     tokens[idx].isValid = false
-                    tokens[idx].loginDevice = nil
-                    tokens[idx].lastDeviceLoginAt = nil
-                    TokenDeviceLoginManager.shared.stopSession(forRawToken: rawTok, keepBadge: false)
                     let curName = tokens[idx].username.trimmingCharacters(in: .whitespacesAndNewlines)
                     if curName.isEmpty || curName == "Token bị chặn" {
                         tokens[idx].username = "Token chết"
@@ -2389,9 +2254,6 @@ class AppState: ObservableObject {
     }
     func deleteToken(at off: IndexSet) {
         let deleted = off.map { tokens[$0] }
-        for item in deleted {
-            TokenDeviceLoginManager.shared.clearState(forRawToken: item.token)
-        }
         if let a = activeToken, deleted.contains(where: { $0.id == a.id }) {
             activeToken = nil; guilds = []; multiGuilds = []
         }
@@ -2399,30 +2261,6 @@ class AppState: ObservableObject {
         tokens.remove(atOffsets: off)
         guilds = []
         multiGuilds = []
-    }
-
-    func loginTokenWithDevice(_ tokenInfo: TokenInfo, forceKeepOnline: Bool? = nil) async {
-        guard tokenInfo.isValid else { return }
-        let res = await TokenDeviceLoginManager.shared.loginToken(
-            tokenInfo.token,
-            scope: .tokens,
-            forceKeepOnline: forceKeepOnline,
-            waitForWarmupClose: false
-        )
-        if res.success, let idx = tokens.firstIndex(where: { $0.id == tokenInfo.id }) {
-            tokens[idx].loginDevice = res.deviceLabel
-            tokens[idx].lastDeviceLoginAt = Date()
-        } else if let err = res.errorMessage, !err.isEmpty {
-            lastError = err
-        }
-    }
-
-    func loginAllTokensWithDevice() async {
-        await TokenDeviceLoginManager.shared.loginAllValidTokens(tokens, scope: .tokens) { [weak self] tokenId, deviceLabel, date in
-            guard let self = self, let idx = self.tokens.firstIndex(where: { $0.id == tokenId }) else { return }
-            self.tokens[idx].loginDevice = deviceLabel
-            self.tokens[idx].lastDeviceLoginAt = date
-        }
     }
     func loadGuilds() async { await recomputeMultiGuilds() }
 
@@ -3396,7 +3234,6 @@ class UserNukeManager: ObservableObject {
     @Published var tokens: [TokenInfo] = [] { didSet { saveTokens() } }
     @Published var selectedTokenIds: Set<UUID> = []
     @Published var isImporting = false
-    @Published var importStatusText = ""
     @Published var importError: String?
     @Published var tokenGuilds: [UUID: [NukeGuild]] = [:]
     @Published var eligibleGuilds: [Guild] = []
@@ -3428,61 +3265,19 @@ class UserNukeManager: ObservableObject {
         let clean = sanitizeDiscordToken(raw)
         guard !clean.isEmpty, !tokens.contains(where: { $0.token == clean }) else { return false }
         isImporting = true
-        importStatusText = "Đang kiểm tra token..."
-        defer {
-            isImporting = false
-            importStatusText = ""
-        }
+        defer { isImporting = false }
         guard await LicenseManager.shared.authorizeFeature(.userNuke) else {
             importError = "Xác thực bản quyền thất bại."
             return false
         }
-        if TokenDeviceLoginManager.shared.autoLoginEnabled {
-            let targetDev = TokenDeviceLoginManager.shared.deviceDisplayName
-            importStatusText = "Đang login thiết bị \(targetDev)..."
-            let loginRes = await TokenDeviceLoginManager.shared.loginToken(
-                clean,
-                scope: .userNuke,
-                waitForWarmupClose: false
-            )
-            if loginRes.success {
-                let u = loginRes.user
-                let uid = u?.id ?? (extractUserId(from: clean) ?? "0")
-                let name = u?.globalName ?? u?.username ?? "User \(uid.suffix(4))"
-                importError = nil
-                tokens.append(TokenInfo(
-                    token: clean,
-                    userId: uid,
-                    username: name,
-                    avatarHash: u?.avatar,
-                    isValid: true,
-                    loginDevice: loginRes.deviceLabel,
-                    lastDeviceLoginAt: Date()
-                ))
-                return true
-            } else if loginRes.isFatalAuth {
-                tokens.append(TokenInfo(
-                    token: clean,
-                    userId: extractUserId(from: clean) ?? "0",
-                    username: "Token chết",
-                    avatarHash: nil,
-                    isValid: false
-                ))
-                importError = loginRes.errorMessage ?? "Token đã hết hạn hoặc bị từ chối (4004)."
-                return false
-            }
-            importStatusText = "Đang kiểm tra token..."
-        }
-
         let cli = UserNukeClient(token: clean)
         defer { cli.invalidate() }
         do {
             let u = try await cli.validate()
             importError = nil
-            let ti = TokenInfo(token: clean, userId: u.id,
-                               username: u.globalName ?? u.username,
-                               avatarHash: u.avatar, isValid: true)
-            tokens.append(ti)
+            tokens.append(TokenInfo(token: clean, userId: u.id,
+                                    username: u.globalName ?? u.username,
+                                    avatarHash: u.avatar, isValid: true))
             return true
         } catch {
             if isDefinitiveDiscordTokenDeath(error) {
@@ -3520,11 +3315,6 @@ class UserNukeManager: ObservableObject {
             return
         }
         isImporting = true; importError = nil
-        importStatusText = "Đang nhập danh sách token..."
-        defer {
-            isImporting = false
-            importStatusText = ""
-        }
         if lines.count > 1 {
             BackgroundManager.shared.start(tag: "tokenCheck")
             NowPlayingHelper.shared.registerSession(
@@ -3549,51 +3339,19 @@ class UserNukeManager: ObservableObject {
         }
         for (idx, line) in lines.enumerated() {
             if !tokens.contains(where: { $0.token == line }) {
-                var handledByGateway = false
-                if TokenDeviceLoginManager.shared.autoLoginEnabled {
-                    let targetDev = TokenDeviceLoginManager.shared.deviceDisplayName
-                    importStatusText = "Đang login \(idx + 1)/\(lines.count) (\(targetDev))..."
-                    let loginRes = await TokenDeviceLoginManager.shared.loginToken(
-                        line,
-                        scope: .userNuke,
-                        waitForWarmupClose: false
-                    )
-                    if loginRes.success {
-                        handledByGateway = true
-                        let u = loginRes.user
-                        let uid = u?.id ?? (extractUserId(from: line) ?? "0")
-                        let name = u?.globalName ?? u?.username ?? "User \(uid.suffix(4))"
-                        tokens.append(TokenInfo(
-                            token: line,
-                            userId: uid,
-                            username: name,
-                            avatarHash: u?.avatar,
-                            isValid: true,
-                            loginDevice: loginRes.deviceLabel,
-                            lastDeviceLoginAt: Date()
-                        ))
-                    } else if loginRes.isFatalAuth {
-                        handledByGateway = true
+                let cli = UserNukeClient(token: line)
+                do {
+                    let u = try await cli.validate()
+                    cli.invalidate()
+                    tokens.append(TokenInfo(token: line, userId: u.id, username: u.globalName ?? u.username, avatarHash: u.avatar, isValid: true))
+                } catch {
+                    cli.invalidate()
+                    if isDefinitiveDiscordTokenDeath(error) {
                         tokens.append(TokenInfo(token: line, userId: extractUserId(from: line) ?? "0", username: "Token chết", avatarHash: nil, isValid: false))
                     }
                 }
-                if !handledByGateway {
-                    let cli = UserNukeClient(token: line)
-                    do {
-                        let u = try await cli.validate()
-                        cli.invalidate()
-                        let ti = TokenInfo(token: line, userId: u.id, username: u.globalName ?? u.username, avatarHash: u.avatar, isValid: true)
-                        tokens.append(ti)
-                    } catch {
-                        cli.invalidate()
-                        if isDefinitiveDiscordTokenDeath(error) {
-                            tokens.append(TokenInfo(token: line, userId: extractUserId(from: line) ?? "0", username: "Token chết", avatarHash: nil, isValid: false))
-                        }
-                    }
-                }
                 if idx + 1 < lines.count {
-                    let delayRange: ClosedRange<Double> = TokenDeviceLoginManager.shared.autoLoginEnabled ? (2.0...3.2) : (0.38...0.65)
-                    let jitterNs = UInt64(Double.random(in: delayRange) * 1_000_000_000)
+                    let jitterNs = UInt64(Double.random(in: 0.38...0.65) * 1_000_000_000)
                     try? await Task.sleep(nanoseconds: jitterNs)
                 }
             }
@@ -3610,40 +3368,10 @@ class UserNukeManager: ObservableObject {
         isImporting = false
     }
     func removeToken(_ id: UUID) {
-        if let target = tokens.first(where: { $0.id == id }) {
-            TokenDeviceLoginManager.shared.clearState(forRawToken: target.token)
-        }
         tokens.removeAll { $0.id == id }
         selectedTokenIds.remove(id); tokenGuilds.removeValue(forKey: id); recomputeEligible()
     }
-    func clearAll() {
-        for item in tokens {
-            TokenDeviceLoginManager.shared.clearState(forRawToken: item.token)
-        }
-        tokens = []; selectedTokenIds = []; tokenGuilds = [:]; eligibleGuilds = []
-    }
-    func loginTokenWithDevice(_ tokenInfo: TokenInfo, forceKeepOnline: Bool? = nil) async {
-        guard tokenInfo.isValid else { return }
-        let res = await TokenDeviceLoginManager.shared.loginToken(
-            tokenInfo.token,
-            scope: .userNuke,
-            forceKeepOnline: forceKeepOnline,
-            waitForWarmupClose: false
-        )
-        if res.success, let idx = tokens.firstIndex(where: { $0.id == tokenInfo.id }) {
-            tokens[idx].loginDevice = res.deviceLabel
-            tokens[idx].lastDeviceLoginAt = Date()
-        } else if let err = res.errorMessage, !err.isEmpty {
-            importError = err
-        }
-    }
-    func loginAllTokensWithDevice() async {
-        await TokenDeviceLoginManager.shared.loginAllValidTokens(tokens, scope: .userNuke) { [weak self] tokenId, deviceLabel, date in
-            guard let self = self, let idx = self.tokens.firstIndex(where: { $0.id == tokenId }) else { return }
-            self.tokens[idx].loginDevice = deviceLabel
-            self.tokens[idx].lastDeviceLoginAt = date
-        }
-    }
+    func clearAll() { tokens = []; selectedTokenIds = []; tokenGuilds = [:]; eligibleGuilds = [] }
     func clearSelection() { selectedTokenIds = []; eligibleGuilds = [] }
     func toggleSelection(_ t: TokenInfo) {
         guard t.isValid else { return }
@@ -5309,7 +5037,6 @@ struct SpamDiscordApp: App {
     @StateObject private var voiceRoom = VoiceRoomManager.shared
     @StateObject private var musicStream = MusicStreamManager.shared
     @StateObject private var fakeGame = FakeGameManager.shared
-    @StateObject private var deviceLogin = TokenDeviceLoginManager.shared
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
@@ -5327,7 +5054,6 @@ struct SpamDiscordApp: App {
                                 .environmentObject(voiceRoom)
                                 .environmentObject(musicStream)
                                 .environmentObject(fakeGame)
-                                .environmentObject(deviceLogin)
 
                             if license.isRevalidatingOnResume {
                                 HStack(spacing: 8) {
@@ -5383,12 +5109,9 @@ struct SpamDiscordApp: App {
                     if userNuke.isNuking {
                         BackgroundManager.shared.start(tag: "userNuke")
                     }
-                    if deviceLogin.hasActiveOnlineSessions, license.isUnlocked {
-                        BackgroundManager.shared.start(tag: "deviceLogin")
-                    }
                     NowPlayingHelper.shared.refreshNowPlaying()
                 case .background, .inactive:
-                    if voiceRoom.isRunning || musicStream.isPlaying || fakeGame.isRunningStandalone || app.isSending || bot.isNuking || userNuke.isNuking || deviceLogin.hasActiveOnlineSessions || BackgroundManager.shared.isKeepAliveActive {
+                    if voiceRoom.isRunning || musicStream.isPlaying || fakeGame.isRunningStandalone || app.isSending || bot.isNuking || userNuke.isNuking || BackgroundManager.shared.isKeepAliveActive {
                         BackgroundManager.shared.ensureRunning()
                         NowPlayingHelper.shared.refreshNowPlaying()
                     }
@@ -5405,7 +5128,6 @@ struct SpamDiscordApp: App {
                         if app.isSending { activeScopes.insert(.spam) }
                         if bot.isNuking { activeScopes.insert(.botNuke) }
                         if userNuke.isNuking { activeScopes.insert(.userNuke) }
-                        if deviceLogin.hasActiveOnlineSessions { activeScopes.insert(.tokens) }
                         license.markDidEnterBackground(activeScopes: activeScopes)
                     }
                 @unknown default:
@@ -5422,7 +5144,6 @@ struct SpamDiscordApp: App {
                     voiceRoom.stopTreo()
                     musicStream.stop()
                     fakeGame.stopStandalone()
-                    deviceLogin.stopAllKeepOnlineSessions(keepBadges: true)
                     BackgroundManager.shared.stopAll()
                     NowPlayingHelper.shared.stop()
                 }
@@ -5463,9 +5184,9 @@ func fetchGuildIdForChannel(token: String, channelId: String, scope: FeatureScop
     let cleanTok = sanitizeDiscordToken(token)
     var req = URLRequest(url: url)
     req.timeoutInterval = 12
-    var headers = RemoteFeatureVault.shared.mobileHeaders(scope: scope, token: cleanTok, includeContentType: false)
+    var headers = RemoteFeatureVault.shared.desktopHeaders(scope: scope, token: cleanTok, includeContentType: false)
     if headers.isEmpty {
-        headers = RemoteFeatureVault.shared.desktopHeaders(scope: scope, token: cleanTok, includeContentType: false)
+        headers = RemoteFeatureVault.shared.mobileHeaders(scope: scope, token: cleanTok, includeContentType: false)
     }
     if headers.isEmpty {
         headers = RemoteFeatureVault.shared.basicAuthHeaders(scope: scope, token: cleanTok)
@@ -6799,6 +6520,8 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
     private(set) var isFatalAuthRejected = false
     private var gatewayReconnectTask: Task<Void, Never>?
     private var voiceReconnectTask: Task<Void, Never>?
+    private var voiceJoinDelayTask: Task<Void, Never>?
+    private var voiceRejoinAttemptCount: Int = 0
     private var activeVoiceToken: String?
     private var activeVoiceSessionId: String?
 
@@ -6809,6 +6532,7 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
     private var udpKeepAliveCounter: UInt32 = 0
 
     var onLog: ((String) -> Void)?
+    var onResolvedGuildId: ((String) -> Void)?
     var onVoiceUDPReady: (() -> Void)?
     var onGoLiveReady: (() -> Void)?
     var onRequestCamKeyFrame: (() -> Void)?
@@ -6838,7 +6562,10 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
         self.gatewayReconnectTask = nil
         self.voiceReconnectTask?.cancel()
         self.voiceReconnectTask = nil
-        self.currentGuildId = guildId
+        self.voiceJoinDelayTask?.cancel()
+        self.voiceJoinDelayTask = nil
+        self.voiceRejoinAttemptCount = 0
+        self.currentGuildId = guildId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : guildId
         self.currentChannelId = channelId
         self.selfMute = mute
         self.selfDeaf = deaf
@@ -6871,16 +6598,18 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
         }
     }
 
-    private func scheduleMainGatewayReconnect(delaySec: Double = 2.5) {
-        guard !isManuallyStopped else { return }
+    private func scheduleMainGatewayReconnect(delaySec: Double = 3.5) {
+        guard !isManuallyStopped && !isFatalAuthRejected else { return }
         gatewayReconnectTask?.cancel()
+        voiceJoinDelayTask?.cancel()
+        voiceJoinDelayTask = nil
         gatewayReconnectTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(max(1.0, delaySec) * 1_000_000_000))
-            guard let self = self, !Task.isCancelled, !self.isManuallyStopped else { return }
+            try? await Task.sleep(nanoseconds: UInt64(max(2.0, delaySec) * 1_000_000_000))
+            guard let self = self, !Task.isCancelled, !self.isManuallyStopped, !self.isFatalAuthRejected else { return }
             if !RemoteFeatureVault.shared.hasValidPermit(for: self.scope) {
                 _ = await LicenseManager.shared.authorizeFeature(self.scope)
             }
-            guard !self.isManuallyStopped else { return }
+            guard !self.isManuallyStopped && !self.isFatalAuthRejected else { return }
             self.voiceSessionId = nil
             self.voiceToken = nil
             self.voiceEndpoint = nil
@@ -6894,7 +6623,7 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
     }
 
     private func sendVoiceLeaveOnly() {
-        guard let ws = wsTask, let gid = currentGuildId else { return }
+        guard let ws = wsTask, let gid = currentGuildId, !gid.isEmpty else { return }
         let payload: [String: Any] = [
             "op": 4,
             "d": [
@@ -6911,22 +6640,30 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
         }
     }
 
-    private func scheduleVoiceChannelRejoin(delaySec: Double = 1.2, forceFreshVoiceServer: Bool = false) {
-        guard !isManuallyStopped else { return }
+    private func scheduleVoiceChannelRejoin(delaySec: Double = 3.0, forceFreshVoiceServer: Bool = false) {
+        guard !isManuallyStopped && !isFatalAuthRejected else { return }
+        voiceRejoinAttemptCount += 1
+        if voiceRejoinAttemptCount > 5 {
+            log("⚠️ Tạm dừng tự vào lại Voice sau 5 lần liên tiếp để bảo vệ Token không bị khóa.")
+            return
+        }
+        let backoffTable: [Double] = [3.0, 6.0, 12.0, 20.0, 30.0]
+        let backoffSec = backoffTable[min(voiceRejoinAttemptCount - 1, backoffTable.count - 1)]
+        let effDelay = max(delaySec, backoffSec) + Double.random(in: 0.4...1.2)
+
         voiceReconnectTask?.cancel()
         voiceReconnectTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(max(0.4, delaySec) * 1_000_000_000))
-            guard let self = self, !Task.isCancelled, !self.isManuallyStopped else { return }
+            try? await Task.sleep(nanoseconds: UInt64(effDelay * 1_000_000_000))
+            guard let self = self, !Task.isCancelled, !self.isManuallyStopped, !self.isFatalAuthRejected else { return }
             if !RemoteFeatureVault.shared.hasValidPermit(for: self.scope) {
                 _ = await LicenseManager.shared.authorizeFeature(self.scope)
             }
-            guard !self.isManuallyStopped else { return }
+            guard !self.isManuallyStopped && !self.isFatalAuthRejected else { return }
             self.activeVoiceToken = nil
             self.activeVoiceSessionId = nil
             self.hasSentVoiceIdentify = false
             self.hasSentSelectProtocol = false
 
-            // Nếu đã có endpoint/token hợp lệ và chưa thử lại -> kết nối thẳng Voice Gateway luôn (không chờ!)
             if !forceFreshVoiceServer && self.voiceEndpointRetryCount < 1,
                let ep = self.voiceEndpoint, !ep.isEmpty,
                let vtok = self.voiceToken, !vtok.isEmpty,
@@ -6937,35 +6674,41 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
             }
 
             if self.wsTask != nil && self.isConnected {
-                // Bắt buộc rời kênh (channel_id: null) 350ms rồi vào lại để Discord cấp VOICE_SERVER_UPDATE mới!
+                // Giãn nhịp rời -> vào lại an toàn (1.5-2.2s) để không kích hoạt chống spam Op 4 của Discord!
                 self.voiceEndpointRetryCount = 0
                 self.voiceToken = nil
                 self.voiceEndpoint = nil
                 self.sendVoiceLeaveOnly()
-                try? await Task.sleep(nanoseconds: 350_000_000)
-                guard !Task.isCancelled, !self.isManuallyStopped else { return }
+                let pauseNs = UInt64(Double.random(in: 1.5...2.2) * 1_000_000_000)
+                try? await Task.sleep(nanoseconds: pauseNs)
+                guard !Task.isCancelled, !self.isManuallyStopped, !self.isFatalAuthRejected else { return }
                 self.sendVoiceStateUpdate()
             } else {
-                self.scheduleMainGatewayReconnect(delaySec: 1.2)
+                self.scheduleMainGatewayReconnect(delaySec: 3.5)
             }
         }
     }
 
     private func connectGateway() {
-        guard !isManuallyStopped else { return }
+        guard !isManuallyStopped && !isFatalAuthRejected else { return }
         guard SecurityGuard.shared.verifyExecutionPermit(),
               let url = RemoteFeatureVault.shared.gatewayURL(scope: scope) else {
             log("Đang làm mới cấu hình Gateway từ máy chủ...")
-            scheduleMainGatewayReconnect(delaySec: 2.0)
+            scheduleMainGatewayReconnect(delaySec: 2.5)
             return
         }
 
         wsTask?.cancel(with: .goingAway, reason: nil)
         listenTask?.cancel()
         heartbeatTask?.cancel()
+        voiceJoinDelayTask?.cancel()
+        voiceJoinDelayTask = nil
         gatewaySession?.invalidateAndCancel()
 
-        let config = URLSessionConfiguration.default
+        // Tách riêng ephemeral URLSession cho từng Token (tuyệt đối không dùng chung HTTPCookieStorage.shared giữa nhiều tài khoản!)
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.timeoutIntervalForRequest = 30
         config.timeoutIntervalForResource = 604800 // Không tự cắt WebSocket sau 30 giây
         let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
@@ -7070,21 +6813,53 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
                             log("💎 Premium=\(DiscordStreamProfile.premiumName(pt)) → \(prof.label)")
                         }
                     }
+                    // Tự động tìm Guild ID ngay trong gói READY (d.guilds -> channels) để không cần gọi REST GET /channels/{id} trước khi vào Voice!
+                    if (self.currentGuildId == nil || self.currentGuildId!.isEmpty),
+                       let targetCid = self.currentChannelId, !targetCid.isEmpty,
+                       let readyGuilds = d["guilds"] as? [[String: Any]] {
+                        for g in readyGuilds {
+                            guard let gid = g["id"] as? String, !gid.isEmpty else { continue }
+                            if let chans = g["channels"] as? [[String: Any]],
+                               chans.contains(where: { ($0["id"] as? String) == targetCid }) {
+                                self.currentGuildId = gid
+                                self.onResolvedGuildId?(gid)
+                                break
+                            }
+                        }
+                    }
                 }
                 DispatchQueue.main.async { self.isConnected = true }
-                log("Đã kết nối Gateway! Đang vào Voice Channel...")
-                sendVoiceStateUpdate()
-                if customGameActivity != nil {
-                    sendPresenceUpdate()
+                log("Đã kết nối Gateway! Đang chuẩn bị vào Voice Channel...")
+                // Chờ nhịp tự nhiên 0.8–1.35s sau READY rồi mới gửi Op 4 vào phòng (không bắn 0ms gây Discord nghi ngờ bot!)
+                voiceJoinDelayTask?.cancel()
+                voiceJoinDelayTask = Task { [weak self] in
+                    let waitNs = UInt64(Double.random(in: 0.80...1.35) * 1_000_000_000)
+                    try? await Task.sleep(nanoseconds: waitNs)
+                    guard let self = self, !Task.isCancelled, !self.isManuallyStopped, !self.isFatalAuthRejected else { return }
+                    if (self.currentGuildId == nil || self.currentGuildId!.isEmpty),
+                       let cid = self.currentChannelId, !cid.isEmpty {
+                        if let resolved = await fetchGuildIdForChannel(token: self.token, channelId: cid, scope: self.scope), !resolved.isEmpty {
+                            self.currentGuildId = resolved
+                            self.onResolvedGuildId?(resolved)
+                        } else {
+                            self.log("❌ Không tìm thấy Server của phòng \(cid) (kiểm tra Token đã vào Server chưa).")
+                            return
+                        }
+                    }
+                    guard !Task.isCancelled, !self.isManuallyStopped, !self.isFatalAuthRejected else { return }
+                    self.sendVoiceStateUpdate()
                 }
             } else if event == "RESUMED" {
                 DispatchQueue.main.async { self.isConnected = true }
                 log("Đã khôi phục phiên Gateway (RESUMED)!")
                 if !isVoiceUDPReady {
-                    sendVoiceStateUpdate()
-                }
-                if customGameActivity != nil {
-                    sendPresenceUpdate()
+                    voiceJoinDelayTask?.cancel()
+                    voiceJoinDelayTask = Task { [weak self] in
+                        let waitNs = UInt64(Double.random(in: 0.65...1.15) * 1_000_000_000)
+                        try? await Task.sleep(nanoseconds: waitNs)
+                        guard let self = self, !Task.isCancelled, !self.isManuallyStopped, !self.isFatalAuthRejected else { return }
+                        self.sendVoiceStateUpdate()
+                    }
                 }
             } else if event == "VOICE_STATE_UPDATE" {
                 if let d = json["d"] as? [String: Any],
@@ -7249,7 +7024,7 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
     }
 
     func sendVoiceStateUpdate() {
-        guard let ws = wsTask, let gid = currentGuildId else { return }
+        guard let ws = wsTask, let gid = currentGuildId, !gid.isEmpty else { return }
         let cid: Any = currentChannelId ?? NSNull()
         let payload: [String: Any] = [
             "op": 4,
@@ -7492,6 +7267,7 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
                         self.secretKey = Data(keyArr.map { UInt8($0.intValue & 0xFF) })
                     }
 
+                    self.voiceRejoinAttemptCount = 0
                     await MainActor.run {
                         self.isVoiceUDPReady = true
                         self.isJoined = true
@@ -7727,6 +7503,7 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
                 if !notifiedReady {
                     if rtc.isConnected {
                         notifiedReady = true
+                        self.voiceRejoinAttemptCount = 0
                         await MainActor.run {
                             self.isVoiceUDPReady = true
                             self.isJoined = true
@@ -8264,6 +8041,7 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
 
         gatewayReconnectTask?.cancel(); gatewayReconnectTask = nil
         voiceReconnectTask?.cancel(); voiceReconnectTask = nil
+        voiceJoinDelayTask?.cancel(); voiceJoinDelayTask = nil
         listenTask?.cancel(); listenTask = nil
         heartbeatTask?.cancel(); heartbeatTask = nil
         wsTask = nil
@@ -8295,6 +8073,8 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
         isManuallyStopped = true
         gatewayReconnectTask?.cancel(); gatewayReconnectTask = nil
         voiceReconnectTask?.cancel(); voiceReconnectTask = nil
+        voiceJoinDelayTask?.cancel(); voiceJoinDelayTask = nil
+        voiceRejoinAttemptCount = 0
         stopGoLive()
         isVoiceConnecting = false
         activeVoiceToken = nil
@@ -8310,7 +8090,16 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
         hasLoggedCamVideoStart = false
         hasSentVoiceIdentify = false
         hasSentSelectProtocol = false
-        if let gid = currentGuildId {
+
+        heartbeatTask?.cancel(); heartbeatTask = nil
+        listenTask?.cancel(); listenTask = nil
+
+        let closingWs = wsTask
+        let closingSession = gatewaySession
+        wsTask = nil
+        gatewaySession = nil
+
+        if let gid = currentGuildId, !gid.isEmpty, let ws = closingWs {
             let payload: [String: Any] = [
                 "op": 4,
                 "d": [
@@ -8322,16 +8111,21 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
                 ]
             ]
             if let data = try? JSONSerialization.data(withJSONObject: payload),
-               let str = String(data: data, encoding: .utf8),
-               let ws = wsTask {
-                Task { try? await ws.send(.string(str)) }
+               let str = String(data: data, encoding: .utf8) {
+                Task {
+                    try? await ws.send(.string(str))
+                    try? await Task.sleep(nanoseconds: 120_000_000)
+                    ws.cancel(with: .normalClosure, reason: nil)
+                    closingSession?.invalidateAndCancel()
+                }
+            } else {
+                ws.cancel(with: .normalClosure, reason: nil)
+                closingSession?.invalidateAndCancel()
             }
+        } else {
+            closingWs?.cancel(with: .normalClosure, reason: nil)
+            closingSession?.invalidateAndCancel()
         }
-
-        heartbeatTask?.cancel(); heartbeatTask = nil
-        listenTask?.cancel(); listenTask = nil
-        wsTask?.cancel(with: .goingAway, reason: nil); wsTask = nil
-        gatewaySession?.invalidateAndCancel(); gatewaySession = nil
 
         voiceHeartbeatTask?.cancel(); voiceHeartbeatTask = nil
         udpKeepAliveTask?.cancel(); udpKeepAliveTask = nil
@@ -8857,7 +8651,7 @@ final class VoiceRoomManager: ObservableObject {
                     enableVideo: true
                 )
                 if idx + 1 < newSessions.count {
-                    let jitterNs = UInt64(Double.random(in: 0.55...0.85) * 1_000_000_000)
+                    let jitterNs = UInt64(Double.random(in: 1.40...2.20) * 1_000_000_000)
                     try? await Task.sleep(nanoseconds: jitterNs)
                 }
             }
@@ -9100,6 +8894,7 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
     }
     private var streamFrameIndex = 0
     private var localPlayer: AVAudioPlayer?
+    private var activeResolvedGuildId: String = ""
 
     private override init() {
         super.init()
@@ -9543,35 +9338,19 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
                 }
             }
 
-            var guildId: String? = (self.selectedChannel?.id == channelId) ? self.selectedGuild?.id : nil
-            if guildId == nil || guildId!.isEmpty {
-                await MainActor.run { self.statusText = "Đang tra cứu Server của phòng \(channelId)..." }
-                for t in tokensToUse {
-                    if let found = await fetchGuildIdForChannel(token: t.token, channelId: channelId, scope: primaryScope), !found.isEmpty {
-                        guildId = found
-                        break
-                    }
-                }
-            }
-
-            guard let gid = guildId, !gid.isEmpty else {
-                await MainActor.run {
-                    self.statusText = "❌ Không tìm thấy Server (Kiểm tra Channel ID hoặc quyền token)"
-                    self.addLog("❌ Không tra cứu được Guild ID cho phòng \(channelId)")
-                    self.stopSpam()
-                }
-                return
-            }
-
-            await MainActor.run {
+            // Không gọi REST GET /channels/{id} trước khi mở Gateway để tránh bắn kép REST + Gateway gây Discord khoá Token!
+            // Nếu chưa chọn sẵn Server, gói READY của Gateway sẽ tự trích xuất Guild ID trực tiếp từ d.guilds -> channels.
+            let initialGid = await MainActor.run { () -> String in
+                let g = (self.selectedChannel?.id == channelId) ? (self.selectedGuild?.id ?? "") : ""
+                self.activeResolvedGuildId = g
                 self.statusText = "Đang kết nối \(tokensToUse.count) Token vào kênh Voice UDP..."
+                return g
             }
 
             var createdSessions: [VoiceGatewaySession] = []
             let parallelGameOn = await MainActor.run { FakeGameManager.shared.enabledInMusicStream }
             for (idx, token) in tokensToUse.enumerated() {
                 let session = VoiceGatewaySession(tokenInfo: token, scope: primaryScope)
-                session.setSpeaking(true)
                 if parallelGameOn {
                     let act = await FakeGameManager.shared.buildActivityPayload(scope: primaryScope, token: token.token, resetStartTime: idx == 0)
                     session.setCustomGameActivity(act)
@@ -9579,6 +9358,12 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
                 session.onLog = { [weak self] msg in
                     DispatchQueue.main.async {
                         self?.addLog(msg)
+                    }
+                }
+                session.onResolvedGuildId = { [weak self] gid in
+                    Task { @MainActor [weak self] in
+                        guard let self = self, self.activeResolvedGuildId.isEmpty, !gid.isEmpty else { return }
+                        self.activeResolvedGuildId = gid
                     }
                 }
                 session.onVoiceUDPReady = { [weak self] in
@@ -9592,8 +9377,9 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
                         self.syncMusicNowPlaying()
                     }
                 }
+                let curGid = idx == 0 ? initialGid : await MainActor.run { self.activeResolvedGuildId }
                 session.start(
-                    guildId: gid,
+                    guildId: curGid,
                     channelId: channelId,
                     mute: false,
                     deaf: false,
@@ -9601,7 +9387,7 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
                 )
                 createdSessions.append(session)
                 if idx + 1 < tokensToUse.count {
-                    let jitterNs = UInt64(Double.random(in: 0.55...0.85) * 1_000_000_000)
+                    let jitterNs = UInt64(Double.random(in: 1.40...2.20) * 1_000_000_000)
                     try? await Task.sleep(nanoseconds: jitterNs)
                 }
             }
@@ -9611,7 +9397,7 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
             }
 
             var waited = 0
-            while waited < 50 && self.isPlaying {
+            while waited < 65 && self.isPlaying {
                 let readyCount = createdSessions.filter { $0.isVoiceUDPReady }.count
                 if readyCount > 0 && (readyCount == createdSessions.count || waited > 15) {
                     break

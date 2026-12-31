@@ -375,7 +375,10 @@ final class FakeGameGatewaySession: NSObject, Identifiable, ObservableObject, UR
         wsTask?.cancel(with: .goingAway, reason: nil)
         urlSession?.invalidateAndCancel()
 
-        let cfg = URLSessionConfiguration.default
+        // Dùng ephemeral tách riêng theo từng token để không rò rỉ cookie giữa nhiều tài khoản
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.urlCache = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.timeoutIntervalForRequest = 30
         cfg.timeoutIntervalForResource = 604800
         let sess = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
@@ -456,7 +459,7 @@ final class FakeGameGatewaySession: NSObject, Identifiable, ObservableObject, UR
                     gatewaySessionId = sid
                 }
                 DispatchQueue.main.async { self.isConnected = true }
-                sendPresenceUpdate()
+                // Op 2 IDENTIFY đã mang sẵn presence.activities, không cần bắn lặp Op 3 ở 0ms ngay sau READY
                 let gName = (currentActivity?["name"] as? String) ?? "Game"
                 log("🎮 Đang hiển thị chơi: \(gName)")
             } else if ev == "RESUMED" {

@@ -2314,274 +2314,14 @@ struct StatCard: View {
 }
 
 // ==============================================================================
-// MARK: - iPHONE 18 PRO MAX AUTO DEVICE LOGIN CONTROLS & BADGES
-// ==============================================================================
-struct DeviceAutoLoginControlCard: View {
-    @ObservedObject var deviceLogin = TokenDeviceLoginManager.shared
-    let liveTokenCount: Int
-    var accentColor: Color = .cyan
-    var onLoginAll: () -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 10) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .fill(
-                            LinearGradient(
-                                colors: [accentColor, .indigo],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
-                        .frame(width: 36, height: 36)
-                    Image(systemName: deviceLogin.hasActiveOnlineSessions ? "iphone.radiowaves.left.and.right" : "iphone")
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundColor(.white)
-                }
-
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text("Auto Login • \(deviceLogin.deviceDisplayName)")
-                            .font(.system(size: 13.5, weight: .bold, design: .rounded))
-                            .lineLimit(1)
-                        if deviceLogin.activeOnlineCount > 0 {
-                            Text("\(deviceLogin.activeOnlineCount) ONLINE")
-                                .font(.system(size: 8.5, weight: .black, design: .rounded))
-                                .foregroundColor(.green)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color.green.opacity(0.16), in: Capsule())
-                        }
-                    }
-                    Text("Tự động xác lập phiên Discord iOS (iPhone 18 Pro Max) khi nhập token")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                }
-
-                Spacer(minLength: 4)
-
-                Toggle("", isOn: $deviceLogin.autoLoginEnabled)
-                    .labelsHidden()
-                    .tint(accentColor)
-            }
-
-            if deviceLogin.autoLoginEnabled || deviceLogin.hasActiveOnlineSessions {
-                Divider()
-
-                HStack(spacing: 8) {
-                    Image(systemName: "wifi")
-                        .font(.caption.bold())
-                        .foregroundStyle(deviceLogin.keepOnlineEnabled ? .green : .secondary)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("Giữ treo Online Mobile")
-                            .font(.system(size: 12, weight: .semibold, design: .rounded))
-                        Text(deviceLogin.keepOnlineEnabled ? "Duy trì kết nối Gateway (icon điện thoại)" : "Chỉ xác lập phiên rồi đóng nhẹ an toàn")
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Toggle("", isOn: $deviceLogin.keepOnlineEnabled)
-                        .labelsHidden()
-                        .tint(.green)
-                        .scaleEffect(0.88)
-                }
-
-                if deviceLogin.keepOnlineEnabled {
-                    Picker("Trạng thái", selection: $deviceLogin.presenceMode) {
-                        ForEach(DeviceLoginPresenceMode.allCases) { mode in
-                            Text(mode.label).tag(mode)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                }
-
-                if liveTokenCount > 0 || deviceLogin.hasActiveOnlineSessions {
-                    HStack(spacing: 8) {
-                        if liveTokenCount > 0 {
-                            Button {
-                                onLoginAll()
-                            } label: {
-                                HStack(spacing: 5) {
-                                    if deviceLogin.isBatchLoggingIn {
-                                        ProgressView().scaleEffect(0.7).tint(.white)
-                                    } else {
-                                        Image(systemName: "iphone.radiowaves.left.and.right")
-                                    }
-                                    Text(deviceLogin.isBatchLoggingIn ? "Đang login..." : "Login tất cả (\(liveTokenCount))")
-                                }
-                                .font(.caption2.bold())
-                                .foregroundColor(.white)
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 6)
-                                .background(
-                                    LinearGradient(colors: [accentColor, .indigo], startPoint: .leading, endPoint: .trailing),
-                                    in: Capsule()
-                                )
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(deviceLogin.isBatchLoggingIn)
-                        }
-
-                        if deviceLogin.hasActiveOnlineSessions {
-                            Button {
-                                deviceLogin.stopAllKeepOnlineSessions(keepBadges: true)
-                            } label: {
-                                Label("Ngắt Online", systemImage: "iphone.slash")
-                                    .font(.caption2.bold())
-                                    .foregroundColor(.orange)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 6)
-                                    .background(Color.orange.opacity(0.14), in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                        }
-
-                        Spacer(minLength: 0)
-                    }
-                }
-
-                if deviceLogin.isBatchLoggingIn && !deviceLogin.batchProgressText.isEmpty {
-                    Text(deviceLogin.batchProgressText)
-                        .font(.system(size: 10.5, weight: .semibold, design: .rounded))
-                        .foregroundStyle(accentColor)
-                }
-            }
-        }
-        .studioCard()
-    }
-}
-
-struct DeviceLoginCompactOptionCard: View {
-    @ObservedObject var deviceLogin = TokenDeviceLoginManager.shared
-    var accentColor: Color = .teal
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            HStack(spacing: 8) {
-                Image(systemName: "iphone.radiowaves.left.and.right")
-                    .font(.subheadline.bold())
-                    .foregroundStyle(accentColor)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Tự động Login \(deviceLogin.deviceDisplayName)")
-                        .font(.system(size: 13, weight: .bold, design: .rounded))
-                    Text("Xác lập phiên Discord iOS (iPhone 18 Pro Max) ngay sau khi thêm")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                }
-                Spacer(minLength: 4)
-                Toggle("", isOn: $deviceLogin.autoLoginEnabled)
-                    .labelsHidden()
-                    .tint(accentColor)
-            }
-
-            if deviceLogin.autoLoginEnabled {
-                Divider()
-                HStack {
-                    Label("Giữ treo Online Mobile", systemImage: "wifi")
-                        .font(.caption.bold())
-                        .foregroundStyle(deviceLogin.keepOnlineEnabled ? .green : .secondary)
-                    Spacer()
-                    Toggle("", isOn: $deviceLogin.keepOnlineEnabled)
-                        .labelsHidden()
-                        .tint(.green)
-                        .scaleEffect(0.85)
-                }
-            }
-        }
-        .studioCard()
-    }
-}
-
-struct DeviceLoginTokenBadge: View {
-    let token: TokenInfo
-    let sessionState: DeviceLoginSessionState
-
-    var body: some View {
-        Group {
-            switch sessionState.phase {
-            case .loggingIn:
-                HStack(spacing: 4) {
-                    ProgressView().scaleEffect(0.55)
-                    Text("LOGIN...")
-                }
-                .font(.system(size: 8.5, weight: .black, design: .rounded))
-                .foregroundColor(.orange)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(Color.orange.opacity(0.14), in: Capsule())
-
-            case .online:
-                HStack(spacing: 3) {
-                    Image(systemName: "iphone.radiowaves.left.and.right")
-                    Text("ONLINE • \(sessionState.deviceLabel)")
-                }
-                .font(.system(size: 8.5, weight: .black, design: .rounded))
-                .foregroundColor(.cyan)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(Color.cyan.opacity(0.16), in: Capsule())
-                .lineLimit(1)
-
-            case .loggedIn:
-                HStack(spacing: 3) {
-                    Image(systemName: "iphone")
-                    Text(token.loginDevice ?? sessionState.deviceLabel)
-                }
-                .font(.system(size: 8.5, weight: .black, design: .rounded))
-                .foregroundColor(.teal)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(Color.teal.opacity(0.14), in: Capsule())
-                .lineLimit(1)
-
-            case .failed:
-                HStack(spacing: 3) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                    Text("LỖI LOGIN")
-                }
-                .font(.system(size: 8.5, weight: .black, design: .rounded))
-                .foregroundColor(.orange)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(Color.orange.opacity(0.14), in: Capsule())
-
-            case .idle:
-                if let savedDev = token.loginDevice, !savedDev.isEmpty {
-                    HStack(spacing: 3) {
-                        Image(systemName: "iphone")
-                        Text(savedDev)
-                    }
-                    .font(.system(size: 8.5, weight: .black, design: .rounded))
-                    .foregroundColor(.teal)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Color.teal.opacity(0.14), in: Capsule())
-                    .lineLimit(1)
-                }
-            }
-        }
-    }
-}
-
-// ==============================================================================
 // MARK: - TOKEN MANAGEMENT VIEWS (MODERN STUDIO)
 // ==============================================================================
 struct TokenListView: View {
     @EnvironmentObject var app: AppState
-    @ObservedObject private var deviceLogin = TokenDeviceLoginManager.shared
     @State private var showAdd = false
     @State private var showImport = false
 
     private var liveCount: Int { app.tokens.filter { $0.isValid }.count }
-
-    private var headerSubtitle: String {
-        if deviceLogin.activeOnlineCount > 0 {
-            return "\(liveCount) live • \(deviceLogin.activeOnlineCount) online (\(deviceLogin.deviceDisplayName))"
-        }
-        return "\(liveCount) live • \(app.selectedTokenIds.count) đang chọn"
-    }
 
     var body: some View {
         NavigationStack {
@@ -2595,9 +2335,9 @@ struct TokenListView: View {
                     StudioTopHeaderBar(
                         icon: RemoteUIBundleVault.shared.tab(index: 1)?.icon ?? "person.2.fill",
                         title: RemoteUIBundleVault.shared.tab(index: 1)?.header_title ?? "",
-                        subtitle: headerSubtitle,
-                        isLive: app.isCheckingToken || deviceLogin.isBatchLoggingIn || deviceLogin.hasActiveOnlineSessions,
-                        liveText: app.isCheckingToken ? "ĐANG CHECK TOKEN..." : (deviceLogin.isBatchLoggingIn ? "ĐANG LOGIN IPHONE 18 PM..." : "\(deviceLogin.activeOnlineCount) ONLINE • IPHONE 18 PM"),
+                        subtitle: "\(liveCount) live • \(app.selectedTokenIds.count) đang chọn",
+                        isLive: app.isCheckingToken,
+                        liveText: "ĐANG CHECK TOKEN...",
                         colors: [Color(red: 0.10, green: 0.72, blue: 0.56), Color(red: 0.22, green: 0.52, blue: 0.96)]
                     ) {
                         Menu {
@@ -2618,21 +2358,11 @@ struct TokenListView: View {
                     }
 
                     if app.tokens.isEmpty {
-                        ScrollView(showsIndicators: false) {
-                            VStack(spacing: 14) {
-                                DeviceAutoLoginControlCard(liveTokenCount: 0, accentColor: .teal) {
-                                    Task { await app.loginAllTokensWithDevice() }
-                                }
-                                EmptyStateView(
-                                    title: "Chưa có Token",
-                                    systemImage: "key.slash",
-                                    description: "Bấm nút + Thêm ở góc phải để dán token hoặc nhập hàng loạt từ file .txt."
-                                )
-                            }
-                            .padding(.horizontal, 16)
-                            .padding(.top, 4)
-                            .padding(.bottom, 96)
-                        }
+                        EmptyStateView(
+                            title: "Chưa có Token",
+                            systemImage: "key.slash",
+                            description: "Bấm nút + Thêm ở góc phải để dán token hoặc nhập hàng loạt từ file .txt."
+                        )
                     } else {
                         ScrollView(showsIndicators: false) {
                             VStack(spacing: 14) {
@@ -2659,11 +2389,6 @@ struct TokenListView: View {
                                     StudioMiniMetricTile(title: "Tổng Token", value: "\(app.tokens.count)", icon: "key.fill", color: .blue)
                                     StudioMiniMetricTile(title: "Đang Live", value: "\(liveCount)", icon: "checkmark.circle.fill", color: .green)
                                     StudioMiniMetricTile(title: "Đang Chọn", value: "\(app.selectedTokenIds.count)", icon: "person.3.fill", color: .indigo)
-                                }
-
-                                // Auto Login iPhone 18 Pro Max Control Card
-                                DeviceAutoLoginControlCard(liveTokenCount: liveCount, accentColor: .teal) {
-                                    Task { await app.loginAllTokensWithDevice() }
                                 }
 
                                 // Quick Actions Row
@@ -2715,7 +2440,6 @@ struct TokenListView: View {
                                 LazyVStack(spacing: 10) {
                                     ForEach(app.tokens) { t in
                                         let isSelected = app.selectedTokenIds.contains(t.id)
-                                        let loginState = deviceLogin.state(for: t.token)
                                         HStack(spacing: 12) {
                                             StudioTokenAvatarView(token: t, size: 44)
 
@@ -2729,13 +2453,8 @@ struct TokenListView: View {
                                                         .font(.system(size: 11, weight: .semibold))
                                                         .foregroundStyle(.red.opacity(0.85))
                                                         .lineLimit(2)
-                                                } else if loginState.phase == .failed, !loginState.detail.isEmpty {
-                                                    Text(loginState.detail)
-                                                        .font(.system(size: 10.5, weight: .medium))
-                                                        .foregroundStyle(.orange)
-                                                        .lineLimit(2)
                                                 }
-                                                HStack(spacing: 5) {
+                                                HStack(spacing: 6) {
                                                     Text(t.isValid ? "LIVE" : "DIE")
                                                         .font(.system(size: 9, weight: .black, design: .rounded))
                                                         .foregroundColor(t.isValid ? .green : .red)
@@ -2751,30 +2470,11 @@ struct TokenListView: View {
                                                             .background(Color.indigo.opacity(0.14), in: Capsule())
                                                     }
                                                 }
-                                                if t.isValid {
-                                                    DeviceLoginTokenBadge(token: t, sessionState: loginState)
-                                                }
                                             }
 
                                             Spacer()
 
                                             if t.isValid {
-                                                Button {
-                                                    if loginState.phase == .online {
-                                                        deviceLogin.stopSession(forRawToken: t.token, keepBadge: true)
-                                                    } else {
-                                                        Task { await app.loginTokenWithDevice(t) }
-                                                    }
-                                                } label: {
-                                                    Image(systemName: loginState.phase == .online ? "iphone.slash" : "iphone.radiowaves.left.and.right")
-                                                        .font(.caption.bold())
-                                                        .foregroundStyle(loginState.phase == .online ? .orange : .cyan)
-                                                        .padding(8)
-                                                        .background((loginState.phase == .online ? Color.orange : Color.cyan).opacity(0.12), in: Circle())
-                                                }
-                                                .buttonStyle(.plain)
-                                                .disabled(loginState.phase == .loggingIn)
-
                                                 Button {
                                                     withAnimation(.easeInOut(duration: 0.18)) {
                                                         app.toggleTokenSelection(t)
@@ -2825,9 +2525,8 @@ struct TokenListView: View {
                 if app.isCheckingToken {
                     VStack(spacing: 10) {
                         ProgressView().scaleEffect(1.2)
-                        Text(app.checkingStatusText)
+                        Text("Đang kiểm tra token...")
                             .font(.caption.bold())
-                            .multilineTextAlignment(.center)
                     }
                     .padding(18)
                     .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -2839,7 +2538,6 @@ struct TokenListView: View {
 
 struct AddTokenSheet: View {
     @EnvironmentObject var app: AppState
-    @ObservedObject private var deviceLogin = TokenDeviceLoginManager.shared
     @Environment(\.dismiss) var dismiss
     @State private var input = ""
 
@@ -2877,8 +2575,6 @@ struct AddTokenSheet: View {
                     }
                     .studioCard()
 
-                    DeviceLoginCompactOptionCard(accentColor: .teal)
-
                     Button {
                         Task {
                             await app.addToken(input)
@@ -2887,11 +2583,9 @@ struct AddTokenSheet: View {
                     } label: {
                         HStack(spacing: 8) {
                             if app.isCheckingToken { ProgressView().tint(.white) }
-                            Image(systemName: deviceLogin.autoLoginEnabled ? "iphone.radiowaves.left.and.right" : "checkmark.circle.fill")
-                            Text(app.isCheckingToken ? app.checkingStatusText : (deviceLogin.autoLoginEnabled ? "Kiểm tra & Login \(deviceLogin.deviceDisplayName)" : "Kiểm tra & Lưu Token"))
-                                .font(.system(size: 14.5, weight: .bold, design: .rounded))
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.85)
+                            Image(systemName: "checkmark.circle.fill")
+                            Text(app.isCheckingToken ? "Đang kiểm tra..." : "Kiểm tra & Lưu Token")
+                                .font(.system(size: 15, weight: .bold, design: .rounded))
                         }
                         .foregroundColor(.white)
                         .frame(maxWidth: .infinity)
@@ -3739,7 +3433,6 @@ struct BotNukeView: View {
 
 struct UserNukeView: View {
     @EnvironmentObject var userNuke: UserNukeManager
-    @ObservedObject private var deviceLogin = TokenDeviceLoginManager.shared
     @State private var showImport = false
     @State private var showAddManual = false
     @State private var manualToken = ""
@@ -3747,8 +3440,6 @@ struct UserNukeView: View {
     @State private var showConfigSheet = false
     @State private var nukeConfig = NukeConfig()
     @State private var copiedLog = false
-
-    private var liveNukeTokenCount: Int { userNuke.tokens.filter { $0.isValid }.count }
 
     var body: some View {
         Group {
@@ -3769,23 +3460,6 @@ struct UserNukeView: View {
             } else {
                 ScrollView(showsIndicators: false) {
                     VStack(spacing: 14) {
-                        // Auto Login iPhone 18 Pro Max Control Card (User Nuke)
-                        DeviceAutoLoginControlCard(liveTokenCount: liveNukeTokenCount, accentColor: .pink) {
-                            Task { await userNuke.loginAllTokensWithDevice() }
-                        }
-
-                        if userNuke.isImporting && !userNuke.importStatusText.isEmpty {
-                            HStack(spacing: 8) {
-                                ProgressView().scaleEffect(0.8)
-                                Text(userNuke.importStatusText)
-                                    .font(.caption.bold())
-                                    .foregroundStyle(.pink)
-                                Spacer()
-                            }
-                            .padding(11)
-                            .background(Color.pink.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        }
-
                         // Tokens Card
                         VStack(alignment: .leading, spacing: 10) {
                             HStack {
@@ -3821,38 +3495,16 @@ struct UserNukeView: View {
                                 LazyVStack(spacing: 8) {
                                     ForEach(userNuke.tokens) { t in
                                         let selected = userNuke.selectedTokenIds.contains(t.id)
-                                        let loginState = deviceLogin.state(for: t.token)
                                         HStack(spacing: 10) {
                                             StudioTokenAvatarView(token: t, size: 36)
-                                            VStack(alignment: .leading, spacing: 3) {
+                                            VStack(alignment: .leading, spacing: 2) {
                                                 Text(t.username).font(.subheadline.bold()).lineLimit(1)
-                                                HStack(spacing: 5) {
-                                                    Text(t.isValid ? "LIVE" : "DIE")
-                                                        .font(.system(size: 9, weight: .black))
-                                                        .foregroundStyle(t.isValid ? .green : .red)
-                                                    if t.isValid {
-                                                        DeviceLoginTokenBadge(token: t, sessionState: loginState)
-                                                    }
-                                                }
+                                                Text(t.isValid ? "LIVE" : "DIE")
+                                                    .font(.system(size: 9, weight: .black))
+                                                    .foregroundStyle(t.isValid ? .green : .red)
                                             }
                                             Spacer()
                                             if t.isValid {
-                                                Button {
-                                                    if loginState.phase == .online {
-                                                        deviceLogin.stopSession(forRawToken: t.token, keepBadge: true)
-                                                    } else {
-                                                        Task { await userNuke.loginTokenWithDevice(t) }
-                                                    }
-                                                } label: {
-                                                    Image(systemName: loginState.phase == .online ? "iphone.slash" : "iphone.radiowaves.left.and.right")
-                                                        .font(.caption.bold())
-                                                        .foregroundStyle(loginState.phase == .online ? .orange : .pink)
-                                                        .padding(7)
-                                                        .background((loginState.phase == .online ? Color.orange : Color.pink).opacity(0.12), in: Circle())
-                                                }
-                                                .buttonStyle(.plain)
-                                                .disabled(loginState.phase == .loggingIn)
-
                                                 Button { userNuke.toggleSelection(t) } label: {
                                                     Image(systemName: selected ? "checkmark.circle.fill" : "circle")
                                                         .font(.title3)
@@ -3955,8 +3607,6 @@ struct UserNukeView: View {
                         }
                         .studioCard()
 
-                        DeviceLoginCompactOptionCard(accentColor: .pink)
-
                         Button {
                             Task {
                                 _ = await userNuke.addTokenManually(manualToken)
@@ -3964,18 +3614,12 @@ struct UserNukeView: View {
                                 showAddManual = false
                             }
                         } label: {
-                            HStack(spacing: 8) {
-                                if userNuke.isImporting { ProgressView().tint(.white) }
-                                Image(systemName: deviceLogin.autoLoginEnabled ? "iphone.radiowaves.left.and.right" : "checkmark.circle.fill")
-                                Text(userNuke.isImporting ? (userNuke.importStatusText.isEmpty ? "Đang xử lý..." : userNuke.importStatusText) : (deviceLogin.autoLoginEnabled ? "Lưu & Login \(deviceLogin.deviceDisplayName)" : "Lưu Token"))
-                                    .font(.subheadline.bold())
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.85)
-                            }
-                            .foregroundColor(.white)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 14)
-                            .background(StudioPalette.nukeUserGradient, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            Text("Lưu Token")
+                                .font(.subheadline.bold())
+                                .foregroundColor(.white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 14)
+                                .background(StudioPalette.nukeUserGradient, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                         }
                         .disabled(manualToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || userNuke.isImporting)
                         Spacer()

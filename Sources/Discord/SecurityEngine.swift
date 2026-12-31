@@ -87,23 +87,6 @@ struct RemoteVoiceDTO: Codable {
     let rpc_fallback_app_id: String?
 }
 
-struct RemoteDeviceLoginDTO: Codable {
-    let device_label: String?
-    let device_model: String?
-    let os: String?
-    let os_version: String?
-    let browser: String?
-    let client_version: String?
-    let user_agent: String?
-    let super_properties: String?
-    let gw_os: String?
-    let gw_browser: String?
-    let gw_device: String?
-    let gw_capabilities: Int?
-    let identify_timeout_sec: Double?
-    let warmup_hold_sec: Double?
-}
-
 enum ModuleSealShards {
     static let core: [UInt8] = [0x51, 0x54, 0x9A, 0x3C, 0x7E, 0xD1, 0x48, 0xB5]
 }
@@ -409,7 +392,6 @@ struct RemoteConfigDTO: Codable {
     let routes: RemoteRoutesDTO?
     let headers: RemoteHeadersDTO?
     let voice: RemoteVoiceDTO?
-    let device_login: RemoteDeviceLoginDTO?
     let audio_dsp: RemoteAudioDspDTO?
     let game_presets: [RemoteGamePresetDTO]?
     let support: RemoteSupportConfigDTO?
@@ -769,13 +751,108 @@ final class RemoteFeatureVault {
         return (k, v)
     }
 
+    // MARK: - Unified Safe Chrome Desktop Fingerprint (Đồng nhất 100% giữa Tab Tokens, Spam, Xả Nhạc, Voice & Fake Game)
+
+    private static let safeDesktopUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    private static let safeDesktopBrowserVersion = "131.0.0.0"
+    private static let safeDesktopOSVersion = "10.15.7"
+    private static let safeDesktopBuildNumber = 356945
+    private static let safeGatewayCapabilities = 30717
+
+    private func decodeBase64JSON(_ b64: String?) -> [String: Any]? {
+        guard let b64 = b64, !b64.isEmpty else { return nil }
+        let data: Data?
+        if let d = Data(base64Encoded: b64) {
+            data = d
+        } else {
+            var norm = b64.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+            let rem = norm.count % 4
+            if rem > 0 { norm += String(repeating: "=", count: 4 - rem) }
+            data = Data(base64Encoded: norm)
+        }
+        guard let raw = data else { return nil }
+        return try? JSONSerialization.jsonObject(with: raw) as? [String: Any]
+    }
+
+    private func extractChromeVersion(from ua: String) -> String? {
+        guard let range = ua.range(of: "Chrome/") else { return nil }
+        let tail = ua[range.upperBound...]
+        var ver = ""
+        for ch in tail {
+            if ch.isNumber || ch == "." { ver.append(ch) } else { break }
+        }
+        return ver.isEmpty ? nil : ver
+    }
+
+    /// Luôn trả về User-Agent Chrome Desktop đồng nhất (tránh nhảy từ Chrome -> iOS Safari khi bật Xả gây Discord khóa Token!)
+    private func unifiedUserAgent(from cfg: RemoteConfigDTO) -> String {
+        for cand in [cfg.user_agent_desktop, cfg.user_agent_mobile] {
+            if let ua = cand?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !ua.isEmpty,
+               ua.contains("Chrome/"),
+               let ver = extractChromeVersion(from: ua),
+               let major = Int(ver.split(separator: ".").first ?? "0"),
+               major >= 130 {
+                return ua
+            }
+        }
+        return Self.safeDesktopUA
+    }
+
+    /// Tạo đầy đủ 14 trường Super Properties chuẩn trình duyệt Chrome Desktop (khớp 1:1 giữa REST X-Super-Properties và Gateway Op 2 IDENTIFY)
+    private func unifiedSuperPropertiesDict(from cfg: RemoteConfigDTO) -> [String: Any] {
+        let ua = unifiedUserAgent(from: cfg)
+        let chromeVer = extractChromeVersion(from: ua) ?? Self.safeDesktopBrowserVersion
+        let localeVal = cfg.headers?.locale_val?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let locale = (localeVal?.isEmpty == false) ? localeVal! : "en-US"
+
+        if let raw = decodeBase64JSON(cfg.super_properties_desktop) ?? decodeBase64JSON(cfg.super_properties_mobile) {
+            let br = (raw["browser"] as? String) ?? ""
+            let rawUa = (raw["browser_user_agent"] as? String) ?? ""
+            let buildNum = (raw["client_build_number"] as? Int) ?? (raw["client_build_number"] as? NSNumber)?.intValue ?? 0
+            if br == "Chrome", rawUa == ua, buildNum >= 350000 {
+                var merged = raw
+                if merged["has_client_mods"] == nil { merged["has_client_mods"] = false }
+                if merged["client_event_source"] == nil { merged["client_event_source"] = NSNull() }
+                if merged["system_locale"] == nil { merged["system_locale"] = locale }
+                return merged
+            }
+        }
+
+        return [
+            "os": "Mac OS X",
+            "browser": "Chrome",
+            "device": "",
+            "system_locale": locale,
+            "has_client_mods": false,
+            "browser_user_agent": ua,
+            "browser_version": chromeVer,
+            "os_version": Self.safeDesktopOSVersion,
+            "referrer": "",
+            "referring_domain": "",
+            "referrer_current": "",
+            "referring_domain_current": "",
+            "release_channel": "stable",
+            "client_build_number": Self.safeDesktopBuildNumber,
+            "client_event_source": NSNull()
+        ]
+    }
+
+    private func unifiedSuperPropertiesBase64(from cfg: RemoteConfigDTO) -> String? {
+        let dict = unifiedSuperPropertiesDict(from: cfg)
+        guard let data = try? JSONSerialization.data(withJSONObject: dict) else {
+            return cfg.super_properties_desktop ?? cfg.super_properties_mobile
+        }
+        return data.base64EncodedString()
+    }
+
     func desktopHeaders(scope: FeatureScope, token: String, includeContentType: Bool = false) -> [String: String] {
         guard let cfg = validConfig(for: scope), let h = cfg.headers else { return [:] }
         var out: [String: String] = [:]
         if let k = h.auth { out[k] = token }
         if includeContentType, let k = h.content_type, let v = h.json_mime { out[k] = v }
-        if let k = h.user_agent, let v = (cfg.user_agent_desktop ?? cfg.user_agent_mobile), !v.isEmpty { out[k] = v }
-        if let k = h.super_props, let v = (cfg.super_properties_desktop ?? cfg.super_properties_mobile), !v.isEmpty { out[k] = v }
+        if let k = h.user_agent { out[k] = unifiedUserAgent(from: cfg) }
+        if let k = h.super_props, let v = unifiedSuperPropertiesBase64(from: cfg), !v.isEmpty { out[k] = v }
         if let k = h.locale_key, let v = h.locale_val, !v.isEmpty { out[k] = v }
         return out
     }
@@ -785,11 +862,12 @@ final class RemoteFeatureVault {
         var out: [String: String] = [:]
         if let k = h.auth { out[k] = token }
         if includeContentType, let k = h.content_type, let v = h.json_mime { out[k] = v }
-        if let k = h.user_agent, let v = (cfg.user_agent_mobile ?? cfg.user_agent_desktop), !v.isEmpty { out[k] = v }
-        if let k = h.super_props, let v = (cfg.super_properties_mobile ?? cfg.super_properties_desktop), !v.isEmpty { out[k] = v }
+        if let k = h.user_agent { out[k] = unifiedUserAgent(from: cfg) }
+        if let k = h.super_props, let v = unifiedSuperPropertiesBase64(from: cfg), !v.isEmpty { out[k] = v }
         if let k = h.locale_key, let v = h.locale_val, !v.isEmpty { out[k] = v }
         if let k = h.tz_key, let v = h.tz_val, !v.isEmpty { out[k] = v }
-        if let k = h.ctx_key, let v = h.ctx_val, !v.isEmpty { out[k] = v }
+        // Chỉ gắn X-Context-Properties & Origin cho request ghi (POST/PATCH/PUT), TUYỆT ĐỐI không gắn vào GET!
+        if includeContentType, let k = h.ctx_key, let v = h.ctx_val, !v.isEmpty { out[k] = v }
         if includeContentType, let k = h.origin, let v = cfg.origin, !v.isEmpty { out[k] = v }
         if let k = h.referer, let v = cfg.referer, !v.isEmpty { out[k] = v }
         return out
@@ -913,23 +991,22 @@ final class RemoteFeatureVault {
         if let k = h.origin, let v = cfg.origin, !v.isEmpty {
             out.append((k, v))
         }
-        if let k = h.user_agent, let v = (cfg.user_agent_mobile ?? cfg.user_agent_desktop), !v.isEmpty {
-            out.append((k, v))
+        if let k = h.user_agent {
+            out.append((k, unifiedUserAgent(from: cfg)))
         }
         return out
     }
 
-    func gatewayIdentifyProperties(scope: FeatureScope) -> [String: String] {
-        guard let v = voiceConfig(scope: scope),
-              let os = v.gw_os, let br = v.gw_browser, let dev = v.gw_device else { return [:] }
-        return ["os": os, "browser": br, "device": dev]
+    func gatewayIdentifyProperties(scope: FeatureScope) -> [String: Any] {
+        guard let cfg = validConfig(for: scope) else { return [:] }
+        return unifiedSuperPropertiesDict(from: cfg)
     }
 
     func gatewayCapabilities(scope: FeatureScope) -> Int {
-        if let cap = voiceConfig(scope: scope)?.gw_capabilities, cap > 0 {
+        if let cap = voiceConfig(scope: scope)?.gw_capabilities, cap >= 16381 {
             return cap
         }
-        return 125
+        return Self.safeGatewayCapabilities
     }
 
     func gatewayIdentifyPayload(scope: FeatureScope, token: String, activities: [[String: Any]] = []) -> [String: Any]? {
@@ -941,134 +1018,15 @@ final class RemoteFeatureVault {
                 "token": token,
                 "capabilities": gatewayCapabilities(scope: scope),
                 "properties": props,
-                "compress": false,
                 "presence": [
                     "status": "online",
                     "since": 0,
                     "activities": activities,
                     "afk": false
-                ]
-            ]
-        ]
-    }
-
-    // MARK: - iPhone 18 Pro Max Auto Device Login Metadata Helpers (Safe Safari iOS Profile)
-
-    private static let defaultDeviceLoginLabel = "iPhone 18 Pro Max"
-    private static let safeGatewayOS = "iOS"
-    private static let safeGatewayBrowser = "Safari"
-    private static let safeGatewayDevice = "iPhone"
-
-    func deviceLoginConfig(scope: FeatureScope) -> RemoteDeviceLoginDTO? {
-        if let direct = validConfig(for: scope)?.device_login {
-            return direct
-        }
-        let fallbacks: [FeatureScope] = [.tokens, .userNuke, .voice, .fakeGame]
-        for s in fallbacks where s != scope {
-            if let dl = validConfig(for: s)?.device_login {
-                return dl
-            }
-        }
-        return nil
-    }
-
-    func deviceLoginLabel(scope: FeatureScope) -> String {
-        if let lbl = deviceLoginConfig(scope: scope)?.device_label?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !lbl.isEmpty {
-            return lbl
-        }
-        return Self.defaultDeviceLoginLabel
-    }
-
-    func deviceLoginGatewayURL(scope: FeatureScope) -> URL? {
-        if let direct = gatewayURL(scope: scope) {
-            return direct
-        }
-        let fallbacks: [FeatureScope] = [.tokens, .userNuke, .voice, .fakeGame, .music, .liveMic]
-        for s in fallbacks where s != scope {
-            if let url = gatewayURL(scope: s) {
-                return url
-            }
-        }
-        return nil
-    }
-
-    func deviceLoginTimings(scope: FeatureScope) -> (identifyTimeoutSec: Double, warmupHoldSec: Double) {
-        let dl = deviceLoginConfig(scope: scope)
-        let rawTimeout = dl?.identify_timeout_sec ?? 15.0
-        let rawHold = dl?.warmup_hold_sec ?? 25.0
-        return (
-            identifyTimeoutSec: min(max(rawTimeout, 10.0), 30.0),
-            warmupHoldSec: min(max(rawHold, 15.0), 45.0)
-        )
-    }
-
-    /// Dùng đúng bộ header WebSocket Safari iOS đã kiểm chứng an toàn trên VoiceGatewaySession & FakeGameGatewaySession
-    /// (tuyệt đối KHÔNG trộn Origin: discord.com với User-Agent CFNetwork giả gây khoá Token!).
-    func deviceLoginWebSocketHeaders(scope: FeatureScope) -> [(name: String, value: String)] {
-        let cfg = validConfig(for: scope)
-            ?? validConfig(for: .tokens)
-            ?? validConfig(for: .userNuke)
-            ?? validConfig(for: .voice)
-            ?? validConfig(for: .fakeGame)
-        guard let cfg = cfg, let h = cfg.headers else { return [] }
-        let dl = deviceLoginConfig(scope: scope)
-        var out: [(name: String, value: String)] = []
-        if let k = h.origin, let v = cfg.origin, !v.isEmpty {
-            out.append((k, v))
-        }
-        // Ưu tiên UA Safari di động chuẩn; tự loại bỏ mọi chuỗi CFNetwork / Discord-iOS lai tạo nếu Worker cũ còn lưu
-        let candidateUA = dl?.user_agent
-        let safeUA: String?
-        if let c = candidateUA, !c.isEmpty, !c.contains("CFNetwork"), !c.hasPrefix("Discord-iOS") {
-            safeUA = c
-        } else {
-            safeUA = cfg.user_agent_mobile ?? cfg.user_agent_desktop
-        }
-        if let k = h.user_agent, let ua = safeUA, !ua.isEmpty {
-            out.append((k, ua))
-        }
-        return out
-    }
-
-    /// Dùng đúng payload IDENTIFY 3 trường tối giản (os / browser / device) giống hệt VoiceGatewaySession & FakeGameGatewaySession
-    /// để không bao giờ bị hệ thống chống tự động hoá Discord khoá Token khi đăng nhập.
-    func deviceLoginIdentifyPayload(scope: FeatureScope, token: String, status: String = "online") -> [String: Any] {
-        let dl = deviceLoginConfig(scope: scope)
-        let v = voiceConfig(scope: scope)
-        let rawOS = dl?.gw_os ?? v?.gw_os ?? Self.safeGatewayOS
-        let rawBrowser = dl?.gw_browser ?? v?.gw_browser ?? Self.safeGatewayBrowser
-        let rawDevice = dl?.gw_device ?? v?.gw_device ?? Self.safeGatewayDevice
-
-        // Bảo vệ phía client: nếu Worker cũ còn trả "Discord iOS" hoặc tên thiết bị tùy chế -> ép về chuẩn Safari/iPhone an toàn
-        let safeOS = rawOS.isEmpty ? Self.safeGatewayOS : rawOS
-        let isUnsafeNative = rawBrowser.caseInsensitiveCompare("Discord iOS") == .orderedSame
-        let safeBrowser = (rawBrowser.isEmpty || isUnsafeNative) ? Self.safeGatewayBrowser : rawBrowser
-        let safeDevice = (rawDevice.isEmpty || isUnsafeNative || rawDevice.contains("Pro Max"))
-            ? Self.safeGatewayDevice
-            : rawDevice
-
-        let cap = (dl?.gw_capabilities ?? 0) > 0 ? dl!.gw_capabilities! : gatewayCapabilities(scope: scope)
-        let safeStatus = ["online", "idle", "dnd", "invisible"].contains(status) ? status : "online"
-
-        let props: [String: String] = [
-            "os": safeOS,
-            "browser": safeBrowser,
-            "device": safeDevice
-        ]
-
-        return [
-            "op": 2,
-            "d": [
-                "token": token,
-                "capabilities": cap,
-                "properties": props,
+                ],
                 "compress": false,
-                "presence": [
-                    "status": safeStatus,
-                    "since": 0,
-                    "activities": [],
-                    "afk": false
+                "client_state": [
+                    "guild_versions": [String: Any]()
                 ]
             ]
         ]
