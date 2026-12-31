@@ -1594,20 +1594,12 @@ class DiscordClient {
         let cleanTok = sanitizeDiscordToken(token)
         self.token = cleanTok
         self.scope = scope
-        // Dùng cấu hình ephemeral sạch không lưu/gửi cookie lạ; gắn Authorization trực tiếp trên từng URLRequest
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.urlCache = nil
-        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
-        cfg.httpShouldSetCookies = false
-        cfg.httpCookieAcceptPolicy = .never
-        cfg.timeoutIntervalForRequest = 20
-        cfg.timeoutIntervalForResource = 35
-        cfg.httpMaximumConnectionsPerHost = 4
-        session = URLSession(configuration: cfg)
+        // Dùng phiên URLSession + cookie jar nội bộ cô lập riêng cho từng Token (giữ cookie __dcfduid/__sdcfduid xuyên suốt, tuyệt đối không trộn giữa các token)
+        self.session = DiscordTokenSessionPool.shared.session(for: cleanTok)
     }
 
     func invalidate() {
-        session.finishTasksAndInvalidate()
+        // Session được quản lý tập trung bởi DiscordTokenSessionPool để tái sử dụng kết nối HTTP/2 & cookie jar riêng của token.
     }
 
     private func makeRequest(url: URL, method: String = "GET", includeContentType: Bool = false) throws -> URLRequest {
@@ -1626,6 +1618,7 @@ class DiscordClient {
         var req = URLRequest(url: url)
         req.httpMethod = method
         req.timeoutInterval = 20
+        req.assumesHTTP3Capable = false
         for (hk, hv) in headers {
             req.setValue(hv, forHTTPHeaderField: hk)
         }
@@ -1670,8 +1663,24 @@ class DiscordClient {
     func getAllGuilds() async throws -> [Guild] {
         let url = try requireURL(\.me_guilds)
         let req = try makeRequest(url: url, method: "GET", includeContentType: false)
-        let (d, r) = try await session.data(for: req)
-        try check(r, d); return try JSONDecoder().decode([Guild].self, from: d)
+        var attempts = 0
+        while attempts < 2 {
+            attempts += 1
+            let (d, r) = try await session.data(for: req)
+            if let h = r as? HTTPURLResponse, h.statusCode == 429, attempts < 2 {
+                var retrySec: Double = 1.2
+                if let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+                   let num = (j["retry_after"] as? Double) ?? (j["retry_after"] as? NSNumber)?.doubleValue {
+                    retrySec = num
+                }
+                let wait = min(max(retrySec, 0.5), 10.0) + 0.35
+                try await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+                continue
+            }
+            try check(r, d)
+            return try JSONDecoder().decode([Guild].self, from: d)
+        }
+        throw NSError(domain: "Remote", code: 429, userInfo: [NSLocalizedDescriptionKey: "Discord đang giới hạn tốc độ tải Server, thử lại sau vài giây."])
     }
     func getAllChannels(guildId: String) async throws -> [Channel] {
         let url = try requireURL(\.guild_channels, replacements: ["guild_id": guildId])
@@ -1893,6 +1902,7 @@ class AppState: ObservableObject {
             multiGuilds = []
         } catch {
             if isDefinitiveDiscordTokenDeath(error) {
+                DiscordTokenSessionPool.shared.evict(token: c)
                 let dieInfo = TokenInfo(
                     token: c,
                     userId: extractUserId(from: c) ?? "0",
@@ -2035,6 +2045,7 @@ class AppState: ObservableObject {
                 } catch {
                     verifier.invalidate()
                     if isDefinitiveDiscordTokenDeath(error) {
+                        DiscordTokenSessionPool.shared.evict(token: l)
                         let code = (error as NSError).code
                         let note = code == 403
                             ? "Tài khoản yêu cầu xác minh trên Discord (HTTP 403)"
@@ -2167,6 +2178,7 @@ class AppState: ObservableObject {
                 verifier.invalidate()
                 guard let idx = tokens.firstIndex(where: { $0.id == tid }) else { continue }
                 if isDefinitiveDiscordTokenDeath(error) {
+                    DiscordTokenSessionPool.shared.evict(token: rawTok)
                     let code = (error as NSError).code
                     let note = code == 403
                         ? "Tài khoản yêu cầu xác minh trên Discord (HTTP 403 / 40002)"
@@ -2254,6 +2266,9 @@ class AppState: ObservableObject {
     }
     func deleteToken(at off: IndexSet) {
         let deleted = off.map { tokens[$0] }
+        for d in deleted {
+            DiscordTokenSessionPool.shared.evict(token: d.token)
+        }
         if let a = activeToken, deleted.contains(where: { $0.id == a.id }) {
             activeToken = nil; guilds = []; multiGuilds = []
         }
@@ -2264,33 +2279,56 @@ class AppState: ObservableObject {
     }
     func loadGuilds() async { await recomputeMultiGuilds() }
 
-    func recomputeMultiGuilds() async {
-        let selected = tokens.filter { selectedTokenIds.contains($0.id) && $0.isValid }
-        if selected.isEmpty {
-            multiGuilds = []; guilds = []; return
-        }
-        isLoading = true
-        defer { isLoading = false }
-
+    private func resolveGuildFetchScope(preferred: FeatureScope?) async -> FeatureScope? {
         let lic = LicenseManager.shared
-        let guildScope: FeatureScope
-        if lic.isFeatureUnlocked(.spam), await lic.authorizeFeature(.spam) {
-            guildScope = .spam
-        } else if await lic.authorizeFeature(.tokens) {
-            guildScope = .tokens
-        } else {
-            multiGuilds = []; guilds = []; return
+        var order: [FeatureScope] = []
+        func appendIfAllowed(_ scope: FeatureScope) {
+            if order.contains(scope) { return }
+            if scope == .tokens || lic.isFeatureUnlocked(scope) {
+                order.append(scope)
+            }
+        }
+        if let pref = preferred { appendIfAllowed(pref) }
+        appendIfAllowed(.tokens)
+        appendIfAllowed(.spam)
+        appendIfAllowed(.voice)
+        appendIfAllowed(.music)
+        appendIfAllowed(.liveMic)
+
+        for scope in order {
+            if await lic.authorizeFeature(scope),
+               RemoteFeatureVault.shared.makeURL(scope: scope, route: \.me_guilds) != nil {
+                return scope
+            }
+        }
+        return nil
+    }
+
+    func fetchGuilds(for targetTokens: [TokenInfo], preferredScope: FeatureScope? = nil) async -> (guilds: [Guild], error: String?) {
+        var seenTok = Set<String>()
+        let validTargets = targetTokens.filter { t in
+            guard t.isValid else { return false }
+            let clean = sanitizeDiscordToken(t.token)
+            guard !clean.isEmpty else { return false }
+            return seenTok.insert(clean).inserted
+        }
+        if validTargets.isEmpty {
+            return ([], "Chưa có Token Live để tải danh sách Server.")
+        }
+
+        guard let guildScope = await resolveGuildFetchScope(preferred: preferredScope) else {
+            return ([], "Không thể xác thực quyền tải danh sách Server từ máy chủ.")
         }
 
         var sets: [Set<String>] = []
         var guildMap: [String: Guild] = [:]
 
-        // Giới hạn tối đa 3 token tải danh sách Server mỗi nhịp (giãn 280ms) để không kích hoạt chống flood IP của Discord
-        let batchSize = 3
+        // Giới hạn tối đa 2 token mỗi nhịp (giãn 0.55-0.90s) để bảo vệ IP & tài khoản ổn định trên mọi máy iOS
+        let batchSize = 2
         var startIdx = 0
-        while startIdx < selected.count {
-            let endIdx = min(startIdx + batchSize, selected.count)
-            let chunk = Array(selected[startIdx..<endIdx])
+        while startIdx < validTargets.count {
+            let endIdx = min(startIdx + batchSize, validTargets.count)
+            let chunk = Array(validTargets[startIdx..<endIdx])
             await withTaskGroup(of: [Guild]?.self) { group in
                 for t in chunk {
                     group.addTask {
@@ -2306,23 +2344,50 @@ class AppState: ObservableObject {
                 }
             }
             startIdx = endIdx
-            if startIdx < selected.count {
-                try? await Task.sleep(nanoseconds: 280_000_000)
+            if startIdx < validTargets.count {
+                let jitterNs = UInt64(Double.random(in: 0.55...0.90) * 1_000_000_000)
+                try? await Task.sleep(nanoseconds: jitterNs)
             }
         }
 
-        if sets.isEmpty { multiGuilds = []; guilds = []; return }
-
-        if selected.count == 1, let firstSet = sets.first {
-            let single = firstSet.compactMap { guildMap[$0] }.sorted { $0.name < $1.name }
-            guilds = single; multiGuilds = single
-            return
+        if sets.isEmpty {
+            return ([], "Không tải được danh sách Server (kiểm tra kết nối mạng hoặc trạng thái Token).")
         }
 
-        var inter = sets[0]
-        for s in sets.dropFirst() { inter.formIntersection(s) }
-        let result = inter.compactMap { guildMap[$0] }.sorted { $0.name < $1.name }
-        multiGuilds = result; guilds = result
+        let result: [Guild]
+        if validTargets.count == 1, let firstSet = sets.first {
+            result = firstSet.compactMap { guildMap[$0] }.sorted { $0.name < $1.name }
+        } else {
+            var inter = sets[0]
+            for s in sets.dropFirst() { inter.formIntersection(s) }
+            result = inter.compactMap { guildMap[$0] }.sorted { $0.name < $1.name }
+        }
+
+        // Đồng bộ cache chung nếu tập token khớp với lựa chọn hiện tại của AppState
+        let selectedClean = Set(tokens.filter { selectedTokenIds.contains($0.id) && $0.isValid }.map { sanitizeDiscordToken($0.token) })
+        let targetClean = Set(validTargets.map { sanitizeDiscordToken($0.token) })
+        if !selectedClean.isEmpty && selectedClean == targetClean {
+            multiGuilds = result
+            guilds = result
+        } else if multiGuilds.isEmpty && !result.isEmpty {
+            multiGuilds = result
+            guilds = result
+        }
+
+        return (result, nil)
+    }
+
+    func recomputeMultiGuilds(preferredScope: FeatureScope? = nil) async {
+        let selected = tokens.filter { selectedTokenIds.contains($0.id) && $0.isValid }
+        if selected.isEmpty {
+            multiGuilds = []; guilds = []; return
+        }
+        isLoading = true
+        defer { isLoading = false }
+
+        let res = await fetchGuilds(for: selected, preferredScope: preferredScope ?? .spam)
+        multiGuilds = res.guilds
+        guilds = res.guilds
     }
 
     func loadChannels(for g: Guild) async {
@@ -2694,15 +2759,10 @@ class UserNukeClient {
         let cleanTok = sanitizeDiscordToken(token)
         self.token = cleanTok
         self.scope = scope
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.urlCache = nil
-        cfg.httpShouldSetCookies = false
-        cfg.httpCookieAcceptPolicy = .never
-        cfg.timeoutIntervalForRequest = 30
-        session = URLSession(configuration: cfg)
+        self.session = DiscordTokenSessionPool.shared.session(for: cleanTok)
     }
     func invalidate() {
-        session.finishTasksAndInvalidate()
+        // Session được quản lý bởi DiscordTokenSessionPool để duy trì cookie riêng biệt cho từng token.
     }
     private func makeRequest(url: URL, method: String = "GET", includeContentType: Bool = false) throws -> URLRequest {
         guard !token.isEmpty else {
@@ -2720,6 +2780,7 @@ class UserNukeClient {
         var req = URLRequest(url: url)
         req.httpMethod = method
         req.timeoutInterval = 30
+        req.assumesHTTP3Capable = false
         for (hk, hv) in headers {
             req.setValue(hv, forHTTPHeaderField: hk)
         }
@@ -2840,11 +2901,10 @@ class UserNukeClient {
 
         guard SecurityGuard.shared.verifyExecutionPermit(),
               let url = RemoteFeatureVault.shared.gatewayURL(scope: scope) else { return }
-        // Bắt buộc dùng URLSession sạch riêng cho WebSocket (TUYỆT ĐỐI không gửi kèm Authorization / X-Super-Properties vào HTTP Upgrade!)
-        let wsCfg = URLSessionConfiguration.ephemeral
-        wsCfg.timeoutIntervalForRequest = 30
-        let wsSession = URLSession(configuration: wsCfg)
+        // Dùng WebSocket URLSession chia sẻ cookie jar riêng của chính token này (không trộn giữa nhiều tài khoản)
+        let wsSession = DiscordTokenSessionPool.shared.makeWebSocketSession(for: token, delegate: nil)
         var gwReq = URLRequest(url: url)
+        gwReq.assumesHTTP3Capable = false
         for (k, v) in RemoteFeatureVault.shared.webSocketHandshakeHeaders(scope: scope) {
             gwReq.setValue(v, forHTTPHeaderField: k)
         }
@@ -3368,10 +3428,16 @@ class UserNukeManager: ObservableObject {
         isImporting = false
     }
     func removeToken(_ id: UUID) {
+        if let removed = tokens.first(where: { $0.id == id }) {
+            DiscordTokenSessionPool.shared.evict(token: removed.token)
+        }
         tokens.removeAll { $0.id == id }
         selectedTokenIds.remove(id); tokenGuilds.removeValue(forKey: id); recomputeEligible()
     }
-    func clearAll() { tokens = []; selectedTokenIds = []; tokenGuilds = [:]; eligibleGuilds = [] }
+    func clearAll() {
+        for t in tokens { DiscordTokenSessionPool.shared.evict(token: t.token) }
+        tokens = []; selectedTokenIds = []; tokenGuilds = [:]; eligibleGuilds = []
+    }
     func clearSelection() { selectedTokenIds = []; eligibleGuilds = [] }
     func toggleSelection(_ t: TokenInfo) {
         guard t.isValid else { return }
@@ -5184,6 +5250,7 @@ func fetchGuildIdForChannel(token: String, channelId: String, scope: FeatureScop
     let cleanTok = sanitizeDiscordToken(token)
     var req = URLRequest(url: url)
     req.timeoutInterval = 12
+    req.assumesHTTP3Capable = false
     var headers = RemoteFeatureVault.shared.desktopHeaders(scope: scope, token: cleanTok, includeContentType: false)
     if headers.isEmpty {
         headers = RemoteFeatureVault.shared.mobileHeaders(scope: scope, token: cleanTok, includeContentType: false)
@@ -5195,12 +5262,7 @@ func fetchGuildIdForChannel(token: String, channelId: String, scope: FeatureScop
         if k.lowercased() == "content-type" { continue }
         req.setValue(v, forHTTPHeaderField: k)
     }
-    let cfg = URLSessionConfiguration.ephemeral
-    cfg.urlCache = nil
-    cfg.httpShouldSetCookies = false
-    cfg.httpCookieAcceptPolicy = .never
-    let sess = URLSession(configuration: cfg)
-    defer { sess.finishTasksAndInvalidate() }
+    let sess = DiscordTokenSessionPool.shared.session(for: cleanTok)
     do {
         let (data, resp) = try await sess.data(for: req)
         if let http = resp as? HTTPURLResponse, http.statusCode == 200 {
@@ -6705,17 +6767,13 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
         voiceJoinDelayTask = nil
         gatewaySession?.invalidateAndCancel()
 
-        // Tách riêng ephemeral URLSession cho từng Token (tuyệt đối không dùng chung HTTPCookieStorage.shared giữa nhiều tài khoản!)
-        let config = URLSessionConfiguration.ephemeral
-        config.urlCache = nil
-        config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        config.timeoutIntervalForRequest = 30
-        config.timeoutIntervalForResource = 604800 // Không tự cắt WebSocket sau 30 giây
-        let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
+        // Dùng WebSocket URLSession chia sẻ cookie jar nội bộ cô lập riêng cho từng Token (giữ cookie __dcfduid/__sdcfduid từ REST mà không bao giờ trộn giữa các tài khoản)
+        let session = DiscordTokenSessionPool.shared.makeWebSocketSession(for: token, delegate: self)
         self.gatewaySession = session
 
         var gwReq = URLRequest(url: url)
         gwReq.timeoutInterval = 30
+        gwReq.assumesHTTP3Capable = false
         for (k, v) in RemoteFeatureVault.shared.webSocketHandshakeHeaders(scope: scope) {
             gwReq.setValue(v, forHTTPHeaderField: k)
         }
@@ -7026,15 +7084,19 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
     func sendVoiceStateUpdate() {
         guard let ws = wsTask, let gid = currentGuildId, !gid.isEmpty else { return }
         let cid: Any = currentChannelId ?? NSNull()
+        var body: [String: Any] = [
+            "guild_id": gid,
+            "channel_id": cid,
+            "self_mute": selfMute,
+            "self_deaf": selfDeaf,
+            "self_video": selfVideo
+        ]
+        if currentChannelId != nil {
+            body["flags"] = 2
+        }
         let payload: [String: Any] = [
             "op": 4,
-            "d": [
-                "guild_id": gid,
-                "channel_id": cid,
-                "self_mute": selfMute,
-                "self_deaf": selfDeaf,
-                "self_video": selfVideo
-            ]
+            "d": body
         ]
         if let data = try? JSONSerialization.data(withJSONObject: payload),
            let str = String(data: data, encoding: .utf8) {
@@ -8047,6 +8109,7 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
         wsTask = nil
         gatewaySessionId = nil
         gatewaySeq = nil
+        DiscordTokenSessionPool.shared.evict(token: token)
 
         DispatchQueue.main.async {
             self.isConnected = false
@@ -8209,6 +8272,7 @@ final class VoiceRoomManager: ObservableObject {
     private var timer: Timer?
     private var joinTask: Task<Void, Never>?
     private var activeChannelName: String = ""
+    private var activeResolvedGuildId: String = ""
     private let goLiveEngine = TreoMediaBroadcastEngine()
     private let fakeCamEngine = TreoMediaBroadcastEngine()
     private var streamCacheListener: (H264FullVideoCacheSession, UUID)?
@@ -8544,6 +8608,7 @@ final class VoiceRoomManager: ObservableObject {
         isRunning = true
         elapsedSeconds = 0
         activeChannelName = channelName
+        activeResolvedGuildId = guildId
         logs = []
 
         addLog("Bắt đầu treo room [\(channelName)] (\(tokens.count) tài khoản)")
@@ -8585,6 +8650,12 @@ final class VoiceRoomManager: ObservableObject {
             let session = VoiceGatewaySession(tokenInfo: t)
             session.onLog = { [weak self] msg in
                 self?.addLog(msg)
+            }
+            session.onResolvedGuildId = { [weak self] gid in
+                Task { @MainActor [weak self] in
+                    guard let self = self, self.activeResolvedGuildId.isEmpty, !gid.isEmpty else { return }
+                    self.activeResolvedGuildId = gid
+                }
             }
             session.onVoiceUDPReady = { [weak self, weak session] in
                 Task { @MainActor [weak self, weak session] in
@@ -8642,8 +8713,9 @@ final class VoiceRoomManager: ObservableObject {
                     let act = await FakeGameManager.shared.buildActivityPayload(scope: .voice, token: session.token, resetStartTime: idx == 0)
                     session.setCustomGameActivity(act)
                 }
+                let curGid = idx == 0 ? guildId : self.activeResolvedGuildId
                 session.start(
-                    guildId: guildId,
+                    guildId: curGid,
                     channelId: channelId,
                     mute: initialMute,
                     deaf: initialDeaf,
@@ -9998,17 +10070,19 @@ private enum VoiceStudioUI {
 
     @MainActor
     static func activeTokens(in app: AppState) -> [TokenInfo] {
+        let validTokens = app.tokens.filter { $0.isValid }
         if !app.selectedTokenIds.isEmpty {
-            return app.tokens.filter { app.selectedTokenIds.contains($0.id) }
+            let selectedValid = validTokens.filter { app.selectedTokenIds.contains($0.id) }
+            if !selectedValid.isEmpty { return selectedValid }
         }
-        if let at = app.activeToken { return [at] }
-        return app.tokens
+        if let at = app.activeToken, at.isValid { return [at] }
+        return validTokens
     }
 
     @MainActor
     static func singleTokenList(in app: AppState) -> [TokenInfo] {
-        if let at = app.activeToken { return [at] }
-        if let f = app.tokens.first { return [f] }
+        if let at = app.activeToken, at.isValid { return [at] }
+        if let f = app.tokens.first(where: { $0.isValid }) { return [f] }
         return []
     }
 
@@ -12491,23 +12565,12 @@ private struct VoiceTreoActionCard: View {
                         }
                         return
                     }
-                    var gid: String? = (voiceRoom.selectedChannel?.id == channelId) ? voiceRoom.selectedGuild?.id : nil
-                    if gid == nil || gid!.isEmpty {
-                        for t in tokensToUse {
-                            if let found = await fetchGuildIdForChannel(token: t.token, channelId: channelId, scope: .voice), !found.isEmpty {
-                                gid = found
-                                break
-                            }
-                        }
-                    }
-                    guard let finalGid = gid, !finalGid.isEmpty else {
-                        await MainActor.run {
-                            voiceRoom.addLog("❌ Không tìm thấy Server của phòng \(channelId) (kiểm tra Channel ID hoặc quyền token)")
-                        }
-                        return
-                    }
+                    // Không gọi REST GET /channels/{id} trước khi mở Gateway; nếu chưa chọn sẵn Server, Gateway READY sẽ tự trích xuất Guild ID trực tiếp.
+                    let initialGid = (voiceRoom.selectedChannel?.id == channelId) ? (voiceRoom.selectedGuild?.id ?? "") : ""
                     let cName = (voiceRoom.selectedChannel?.id == channelId) ? (voiceRoom.selectedChannel?.displayName ?? channelId) : channelId
-                    voiceRoom.startTreo(guildId: finalGid, channelId: channelId, channelName: cName, tokens: tokensToUse)
+                    await MainActor.run {
+                        voiceRoom.startTreo(guildId: initialGid, channelId: channelId, channelName: cName, tokens: tokensToUse)
+                    }
                 }
             } label: {
                 HStack(spacing: 10) {
@@ -12615,13 +12678,52 @@ struct VoiceGuildPickerSheet: View {
     @Environment(\.dismiss) var dismiss
 
     @State private var search = ""
+    @State private var loadedGuilds: [Guild] = []
+    @State private var isLoadingGuilds = false
+    @State private var guildError: String? = nil
+    @State private var loadedSignature = ""
+
     @State private var selectedGuild: Guild? = nil
     @State private var channels: [Channel] = []
-    @State private var isLoading = false
+    @State private var isLoadingChannels = false
+    @State private var channelError: String? = nil
+
+    @MainActor
+    private var pickerTargetTokens: [TokenInfo] {
+        if isForSpam {
+            if musicStream.multiTokenMode {
+                return VoiceStudioUI.activeTokens(in: app)
+            }
+            if let st = musicStream.selectedToken, st.isValid {
+                return [st]
+            }
+            let custom = sanitizeDiscordToken(musicStream.customToken)
+            if !custom.isEmpty {
+                return [TokenInfo(token: custom, userId: extractUserId(from: custom) ?? "", username: "Custom Token", avatarHash: nil, isValid: true)]
+            }
+            return VoiceStudioUI.singleTokenList(in: app)
+        } else {
+            return voiceRoom.multiTokenMode
+                ? VoiceStudioUI.activeTokens(in: app)
+                : VoiceStudioUI.singleTokenList(in: app)
+        }
+    }
+
+    @MainActor
+    private var preferredGuildScope: FeatureScope {
+        if isForSpam {
+            return LicenseManager.shared.isFeatureUnlocked(.music) ? .music : .liveMic
+        }
+        return .voice
+    }
+
+    private func signature(for list: [TokenInfo]) -> String {
+        list.map { sanitizeDiscordToken($0.token) }.filter { !$0.isEmpty }.joined(separator: "|")
+    }
 
     var filteredGuilds: [Guild] {
-        if search.isEmpty { return app.multiGuilds }
-        return app.multiGuilds.filter { $0.name.localizedCaseInsensitiveContains(search) }
+        if search.isEmpty { return loadedGuilds }
+        return loadedGuilds.filter { $0.name.localizedCaseInsensitiveContains(search) }
     }
 
     var body: some View {
@@ -12630,16 +12732,29 @@ struct VoiceGuildPickerSheet: View {
                 if let g = selectedGuild {
                     // Danh sách kênh Voice trong Server
                     List {
-                        if isLoading {
+                        if isLoadingChannels {
                             HStack {
                                 Spacer()
                                 ProgressView("Đang tải danh sách Voice...")
                                 Spacer()
                             }
+                            .padding(.vertical, 12)
                         } else if channels.isEmpty {
-                            Text("Không tìm thấy kênh Voice nào trong Server này")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
+                            VStack(spacing: 10) {
+                                Text(channelError ?? "Không tìm thấy kênh Voice nào trong Server này")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                    .multilineTextAlignment(.center)
+                                Button {
+                                    loadChannels(for: g)
+                                } label: {
+                                    Label("Thử tải lại kênh Voice", systemImage: "arrow.clockwise")
+                                        .font(.subheadline.bold())
+                                }
+                                .buttonStyle(.borderedProminent)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 16)
                         } else {
                             ForEach(channels) { ch in
                                 Button {
@@ -12664,32 +12779,96 @@ struct VoiceGuildPickerSheet: View {
                             }
                         }
                     }
+                    .refreshable {
+                        await loadChannelsAsync(for: g)
+                    }
                     .navigationTitle(g.name)
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) {
-                            Button("Đổi Server") { selectedGuild = nil; channels = [] }
+                            Button("Đổi Server") {
+                                selectedGuild = nil
+                                channels = []
+                                channelError = nil
+                            }
+                        }
+                        ToolbarItem(placement: .primaryAction) {
+                            Button {
+                                loadChannels(for: g)
+                            } label: {
+                                Image(systemName: "arrow.clockwise")
+                            }
+                            .disabled(isLoadingChannels)
                         }
                     }
                 } else {
-                    // Danh sách Server
-                    List(filteredGuilds) { g in
-                        Button {
-                            selectedGuild = g
-                            loadChannels(for: g)
-                        } label: {
-                            HStack(spacing: 12) {
-                                if let icon = g.icon, !AppEndpoints.cdnIcons.isEmpty,
-                                   let url = URL(string: "\(AppEndpoints.cdnIcons)/\(g.id)/\(icon).png?size=64") {
-                                    AsyncImage(url: url) { img in img.resizable().scaledToFill() }
-                                    placeholder: { Circle().fill(.gray) }
-                                    .frame(width: 36, height: 36).clipShape(Circle())
-                                } else {
-                                    Circle().fill(.gray.opacity(0.3)).frame(width: 36, height: 36)
-                                        .overlay(Text(String(g.name.prefix(1))).font(.subheadline.bold()))
+                    // Danh sách Server (tự động tải độc lập không cần vào trang Spam trước)
+                    Group {
+                        if isLoadingGuilds && loadedGuilds.isEmpty {
+                            VStack(spacing: 12) {
+                                ProgressView()
+                                    .scaleEffect(1.15)
+                                Text("Đang tải danh sách Server...")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        } else if loadedGuilds.isEmpty {
+                            VStack(spacing: 12) {
+                                Image(systemName: "server.rack")
+                                    .font(.system(size: 36, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                                Text(guildError ?? (pickerTargetTokens.count >= 2 ? "Các Token đang chọn không có Server chung." : "Không tìm thấy Server nào trên Token này."))
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                    .multilineTextAlignment(.center)
+                                    .padding(.horizontal, 24)
+                                if !pickerTargetTokens.isEmpty {
+                                    Button {
+                                        Task { await loadGuilds(force: true) }
+                                    } label: {
+                                        Label("Tải lại Server", systemImage: "arrow.clockwise")
+                                            .font(.subheadline.bold())
+                                    }
+                                    .buttonStyle(.borderedProminent)
                                 }
-                                Text(g.name).font(.subheadline.bold()).foregroundStyle(.primary)
-                                Spacer()
-                                Image(systemName: "chevron.right").font(.caption).foregroundColor(.secondary)
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        } else {
+                            List {
+                                if pickerTargetTokens.count >= 2 {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: "person.3.fill").foregroundStyle(.indigo)
+                                        Text("\(pickerTargetTokens.count) token • \(loadedGuilds.count) Server chung")
+                                            .font(.caption.bold())
+                                            .foregroundStyle(.indigo)
+                                        Spacer()
+                                    }
+                                    .listRowBackground(Color.indigo.opacity(0.08))
+                                }
+                                ForEach(filteredGuilds) { g in
+                                    Button {
+                                        selectedGuild = g
+                                        loadChannels(for: g)
+                                    } label: {
+                                        HStack(spacing: 12) {
+                                            if let icon = g.icon, !AppEndpoints.cdnIcons.isEmpty,
+                                               let url = URL(string: "\(AppEndpoints.cdnIcons)/\(g.id)/\(icon).png?size=64") {
+                                                AsyncImage(url: url) { img in img.resizable().scaledToFill() }
+                                                placeholder: { Circle().fill(.gray) }
+                                                .frame(width: 36, height: 36).clipShape(Circle())
+                                            } else {
+                                                Circle().fill(.gray.opacity(0.3)).frame(width: 36, height: 36)
+                                                    .overlay(Text(String(g.name.prefix(1))).font(.subheadline.bold()))
+                                            }
+                                            Text(g.name).font(.subheadline.bold()).foregroundStyle(.primary)
+                                            Spacer()
+                                            Image(systemName: "chevron.right").font(.caption).foregroundColor(.secondary)
+                                        }
+                                    }
+                                }
+                            }
+                            .refreshable {
+                                await loadGuilds(force: true)
                             }
                         }
                     }
@@ -12699,47 +12878,137 @@ struct VoiceGuildPickerSheet: View {
                         ToolbarItem(placement: .cancellationAction) {
                             Button("Đóng") { dismiss() }
                         }
+                        ToolbarItem(placement: .primaryAction) {
+                            Button {
+                                Task { await loadGuilds(force: true) }
+                            } label: {
+                                if isLoadingGuilds {
+                                    ProgressView()
+                                } else {
+                                    Image(systemName: "arrow.clockwise")
+                                }
+                            }
+                            .disabled(isLoadingGuilds || pickerTargetTokens.isEmpty)
+                        }
                     }
                 }
             }
             .navigationBarTitleDisplayMode(.inline)
         }
+        .task {
+            await loadGuilds(force: false)
+        }
         .universalKeyboardDismiss()
     }
 
-    private func loadChannels(for g: Guild) {
-        var candidateTokens: [String] = []
-        if isForSpam, let st = musicStream.selectedToken?.token { candidateTokens.append(st) }
-        if let at = app.activeToken?.token, !candidateTokens.contains(at) { candidateTokens.append(at) }
-        for t in app.tokens where !candidateTokens.contains(t.token) { candidateTokens.append(t.token) }
-        guard !candidateTokens.isEmpty else { return }
+    @MainActor
+    private func loadGuilds(force: Bool) async {
+        let targets = pickerTargetTokens
+        let sig = signature(for: targets)
+        guard !targets.isEmpty else {
+            loadedGuilds = []
+            loadedSignature = ""
+            guildError = "Chưa có Token Live. Vào tab Tokens để thêm/chọn ít nhất 1 Token đang sống."
+            return
+        }
 
-        let scope: FeatureScope = isForSpam
-            ? (LicenseManager.shared.isFeatureUnlocked(.music) ? .music : .liveMic)
-            : .voice
-        isLoading = true
+        // Nếu AppState đã tải sẵn danh sách cho đúng tập token này và người dùng không bấm làm mới -> hiển thị tức thì!
+        let appSelected = app.tokens.filter { app.selectedTokenIds.contains($0.id) && $0.isValid }
+        let appSig = signature(for: appSelected)
+        if !force && !app.multiGuilds.isEmpty && !appSig.isEmpty && appSig == sig {
+            loadedGuilds = app.multiGuilds
+            loadedSignature = sig
+            guildError = nil
+            return
+        }
+        if !force && !loadedGuilds.isEmpty && loadedSignature == sig {
+            return
+        }
+
+        isLoadingGuilds = true
+        guildError = nil
+        let res = await app.fetchGuilds(for: targets, preferredScope: preferredGuildScope)
+        loadedGuilds = res.guilds
+        guildError = res.error
+        loadedSignature = sig
+        isLoadingGuilds = false
+    }
+
+    @MainActor
+    private func loadChannels(for g: Guild) {
         Task {
-            guard await LicenseManager.shared.authorizeFeature(scope) else {
-                await MainActor.run {
-                    self.channels = []
-                    self.isLoading = false
-                }
-                return
-            }
-            for tok in candidateTokens {
-                if let all = try? await UserNukeClient(token: tok, scope: scope).getChannels(g.id) {
-                    let vcs = all.filter { $0.type == 2 || $0.type == 13 }.sorted { ($0.position ?? 0) < ($1.position ?? 0) }
-                    await MainActor.run {
-                        self.channels = vcs
-                        self.isLoading = false
-                    }
-                    return
-                }
-            }
-            await MainActor.run {
-                self.channels = []
-                self.isLoading = false
+            await loadChannelsAsync(for: g)
+        }
+    }
+
+    @MainActor
+    private func loadChannelsAsync(for g: Guild) async {
+        var candidateTokens: [String] = []
+        for t in pickerTargetTokens where t.isValid {
+            let clean = sanitizeDiscordToken(t.token)
+            if !clean.isEmpty && !candidateTokens.contains(clean) {
+                candidateTokens.append(clean)
             }
         }
+        if let at = app.activeToken, at.isValid {
+            let clean = sanitizeDiscordToken(at.token)
+            if !clean.isEmpty && !candidateTokens.contains(clean) {
+                candidateTokens.append(clean)
+            }
+        }
+        for t in app.tokens where t.isValid {
+            let clean = sanitizeDiscordToken(t.token)
+            if !clean.isEmpty && !candidateTokens.contains(clean) {
+                candidateTokens.append(clean)
+            }
+        }
+        guard !candidateTokens.isEmpty else {
+            channels = []
+            channelError = "Chưa có Token Live để tải danh sách kênh Voice."
+            return
+        }
+
+        isLoadingChannels = true
+        channelError = nil
+
+        let lic = LicenseManager.shared
+        var scopeOrder: [FeatureScope] = []
+        if isForSpam {
+            if lic.isFeatureUnlocked(.music) { scopeOrder.append(.music) }
+            if lic.isFeatureUnlocked(.liveMic) { scopeOrder.append(.liveMic) }
+        } else {
+            if lic.isFeatureUnlocked(.voice) { scopeOrder.append(.voice) }
+        }
+        if lic.isFeatureUnlocked(.spam) { scopeOrder.append(.spam) }
+
+        var resolvedScope: FeatureScope? = nil
+        for s in scopeOrder {
+            if await lic.authorizeFeature(s),
+               RemoteFeatureVault.shared.makeURL(scope: s, route: \.guild_channels, replacements: ["guild_id": g.id]) != nil {
+                resolvedScope = s
+                break
+            }
+        }
+        guard let finalScope = resolvedScope else {
+            channels = []
+            channelError = "Không thể xác thực quyền tải kênh Voice từ máy chủ."
+            isLoadingChannels = false
+            return
+        }
+
+        for tok in candidateTokens {
+            let cli = DiscordClient(token: tok, scope: finalScope)
+            if let all = try? await cli.getAllChannels(guildId: g.id) {
+                let vcs = all.filter { $0.type == 2 || $0.type == 13 }.sorted { ($0.position ?? 0) < ($1.position ?? 0) }
+                channels = vcs
+                channelError = vcs.isEmpty ? "Không tìm thấy kênh Voice nào trong Server này." : nil
+                isLoadingChannels = false
+                return
+            }
+        }
+
+        channels = []
+        channelError = "Không tải được danh sách kênh Voice của Server này."
+        isLoadingChannels = false
     }
 }

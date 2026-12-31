@@ -375,17 +375,13 @@ final class FakeGameGatewaySession: NSObject, Identifiable, ObservableObject, UR
         wsTask?.cancel(with: .goingAway, reason: nil)
         urlSession?.invalidateAndCancel()
 
-        // Dùng ephemeral tách riêng theo từng token để không rò rỉ cookie giữa nhiều tài khoản
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.urlCache = nil
-        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
-        cfg.timeoutIntervalForRequest = 30
-        cfg.timeoutIntervalForResource = 604800
-        let sess = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+        // Dùng URLSession tách riêng theo từng token nhưng dùng chung cookie jar nội bộ của chính token đó
+        let sess = DiscordTokenSessionPool.shared.makeWebSocketSession(for: token, delegate: self)
         self.urlSession = sess
 
         var gwReq = URLRequest(url: url)
         gwReq.timeoutInterval = 30
+        gwReq.assumesHTTP3Capable = false
         for (k, v) in RemoteFeatureVault.shared.webSocketHandshakeHeaders(scope: .fakeGame) {
             gwReq.setValue(v, forHTTPHeaderField: k)
         }
@@ -536,6 +532,7 @@ final class FakeGameGatewaySession: NSObject, Identifiable, ObservableObject, UR
         listenTask?.cancel(); listenTask = nil
         heartbeatTask?.cancel(); heartbeatTask = nil
         wsTask = nil
+        DiscordTokenSessionPool.shared.evict(token: token)
         DispatchQueue.main.async { self.isConnected = false }
         if !already {
             log("❌ Gateway từ chối xác thực (Mã \(code)) — đã dừng kết nối.")
