@@ -107,14 +107,14 @@ final class DeviceLoginGatewaySession: NSObject, URLSessionWebSocketDelegate {
         warmupHoldSec: Double,
         waitForWarmupClose: Bool
     ) async -> DeviceLoginResult {
-        stateLock.lock()
-        isStopped = false
-        isKeepingOnline = keepOnline
-        presenceStatus = status
-        hasReceivedReady = false
-        gatewaySeq = nil
-        gatewaySessionId = nil
-        stateLock.unlock()
+        withStateLock {
+            isStopped = false
+            isKeepingOnline = keepOnline
+            presenceStatus = status
+            hasReceivedReady = false
+            gatewaySeq = nil
+            gatewaySessionId = nil
+        }
 
         emitState(DeviceLoginSessionState(
             phase: .loggingIn,
@@ -126,9 +126,9 @@ final class DeviceLoginGatewaySession: NSObject, URLSessionWebSocketDelegate {
         ))
 
         let result = await withCheckedContinuation { (continuation: CheckedContinuation<DeviceLoginResult, Never>) in
-            stateLock.lock()
-            readyContinuation = continuation
-            stateLock.unlock()
+            withStateLock {
+                readyContinuation = continuation
+            }
 
             timeoutTask?.cancel()
             timeoutTask = Task { [weak self] in
@@ -337,9 +337,9 @@ final class DeviceLoginGatewaySession: NSObject, URLSessionWebSocketDelegate {
               let op = json["op"] as? Int else { return }
 
         if let s = json["s"] as? Int {
-            stateLock.lock()
-            gatewaySeq = s
-            stateLock.unlock()
+            withStateLock {
+                gatewaySeq = s
+            }
         }
 
         switch op {
@@ -365,17 +365,19 @@ final class DeviceLoginGatewaySession: NSObject, URLSessionWebSocketDelegate {
                 let sid = (json["d"] as? [String: Any])?["session_id"] as? String
                 let now = Date()
 
-                stateLock.lock()
-                hasReceivedReady = true
-                if let sid = sid, !sid.isEmpty { gatewaySessionId = sid }
-                let keepOnline = isKeepingOnline
-                let cont = readyContinuation
-                readyContinuation = nil
-                let to = timeoutTask
-                timeoutTask = nil
-                stateLock.unlock()
+                let readySnap: (keepOnline: Bool, cont: CheckedContinuation<DeviceLoginResult, Never>?, timeout: Task<Void, Never>?) = withStateLock {
+                    hasReceivedReady = true
+                    if let sid = sid, !sid.isEmpty { gatewaySessionId = sid }
+                    let keepOnline = isKeepingOnline
+                    let cont = readyContinuation
+                    readyContinuation = nil
+                    let to = timeoutTask
+                    timeoutTask = nil
+                    return (keepOnline, cont, to)
+                }
 
-                to?.cancel()
+                let keepOnline = readySnap.keepOnline
+                readySnap.timeout?.cancel()
 
                 let nextState = DeviceLoginSessionState(
                     phase: keepOnline ? .online : .loggedIn,
@@ -389,7 +391,7 @@ final class DeviceLoginGatewaySession: NSObject, URLSessionWebSocketDelegate {
                 )
                 emitState(nextState)
 
-                if let cont = cont {
+                if let cont = readySnap.cont {
                     cont.resume(returning: DeviceLoginResult(
                         success: true,
                         deviceLabel: deviceLabel,
@@ -425,10 +427,10 @@ final class DeviceLoginGatewaySession: NSObject, URLSessionWebSocketDelegate {
         case 9: // INVALID SESSION
             let resumable = (json["d"] as? Bool) ?? false
             if !resumable {
-                stateLock.lock()
-                gatewaySessionId = nil
-                gatewaySeq = nil
-                stateLock.unlock()
+                withStateLock {
+                    gatewaySessionId = nil
+                    gatewaySeq = nil
+                }
             }
             let snap = readSocketSnapshot(matching: ws)
             if snap.isStopped { return }
@@ -659,10 +661,14 @@ final class DeviceLoginGatewaySession: NSObject, URLSessionWebSocketDelegate {
         onStateChanged?(st)
     }
 
-    private func readFlag(_ getter: () -> Bool) -> Bool {
+    private func withStateLock<T>(_ body: () -> T) -> T {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return getter()
+        return body()
+    }
+
+    private func readFlag(_ getter: () -> Bool) -> Bool {
+        return withStateLock(getter)
     }
 
     private func readResumeInfo() -> (sessionId: String?, seq: Int?) {
@@ -682,41 +688,53 @@ final class DeviceLoginGatewaySession: NSObject, URLSessionWebSocketDelegate {
 // MARK: - TOKEN DEVICE LOGIN MANAGER (SINGLETON CHO TAB TOKENS & USER NUKE)
 // ==============================================================================
 
+/// Bộ lưu cờ đồng bộ không gắn @MainActor để DiscordClient / UserNukeClient đọc an toàn từ mọi luồng
+private final class DeviceLoginSyncStore: @unchecked Sendable {
+    static let shared = DeviceLoginSyncStore()
+    static let autoLoginKey = "QT_AutoDeviceLogin_iPhone18ProMax_Enabled"
+
+    private let lock = NSLock()
+    private var _autoLoginEnabled: Bool
+
+    private init() {
+        if UserDefaults.standard.object(forKey: Self.autoLoginKey) == nil {
+            _autoLoginEnabled = true
+        } else {
+            _autoLoginEnabled = UserDefaults.standard.bool(forKey: Self.autoLoginKey)
+        }
+    }
+
+    var autoLoginEnabled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _autoLoginEnabled
+    }
+
+    func setAutoLoginEnabled(_ value: Bool) {
+        lock.lock()
+        _autoLoginEnabled = value
+        lock.unlock()
+    }
+}
+
 @MainActor
 final class TokenDeviceLoginManager: ObservableObject {
     static let shared = TokenDeviceLoginManager()
 
     private enum DefaultsKey {
-        static let autoLogin = "QT_AutoDeviceLogin_iPhone18ProMax_Enabled"
+        static let autoLogin = DeviceLoginSyncStore.autoLoginKey
         static let keepOnline = "QT_AutoDeviceLogin_KeepOnline_Enabled"
         static let presence = "QT_AutoDeviceLogin_PresenceStatus"
     }
 
-    // Mirror an toàn luồng để DiscordClient / UserNukeClient đọc không cần chờ MainActor
-    private static let syncLock = NSLock()
-    private static var _autoLoginEnabledSync: Bool = {
-        if UserDefaults.standard.object(forKey: DefaultsKey.autoLogin) == nil {
-            return true
-        }
-        return UserDefaults.standard.bool(forKey: DefaultsKey.autoLogin)
-    }()
-
     nonisolated static var isAutoLoginEnabledSync: Bool {
-        syncLock.lock()
-        defer { syncLock.unlock() }
-        return _autoLoginEnabledSync
-    }
-
-    private static func updateAutoLoginSync(_ value: Bool) {
-        syncLock.lock()
-        _autoLoginEnabledSync = value
-        syncLock.unlock()
+        DeviceLoginSyncStore.shared.autoLoginEnabled
     }
 
     @Published var autoLoginEnabled: Bool {
         didSet {
             UserDefaults.standard.set(autoLoginEnabled, forKey: DefaultsKey.autoLogin)
-            Self.updateAutoLoginSync(autoLoginEnabled)
+            DeviceLoginSyncStore.shared.setAutoLoginEnabled(autoLoginEnabled)
         }
     }
 
@@ -758,7 +776,7 @@ final class TokenDeviceLoginManager: ObservableObject {
         self.autoLoginEnabled = initialAuto
         self.keepOnlineEnabled = initialKeep
         self.presenceMode = DeviceLoginPresenceMode(rawValue: savedPres) ?? .online
-        Self.updateAutoLoginSync(initialAuto)
+        DeviceLoginSyncStore.shared.setAutoLoginEnabled(initialAuto)
     }
 
     var deviceDisplayName: String {
