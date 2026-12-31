@@ -1616,27 +1616,11 @@ class DiscordClient {
         guard !token.isEmpty else {
             throw NSError(domain: "Remote", code: 401, userInfo: [NSLocalizedDescriptionKey: "Token trống hoặc không hợp lệ."])
         }
-        let headers: [String: String]
-        if scope == .tokens && TokenDeviceLoginManager.isAutoLoginEnabledSync {
-            let dlHeaders = RemoteFeatureVault.shared.deviceLoginHeaders(
-                scope: scope,
-                token: token,
-                includeContentType: includeContentType
-            )
-            headers = dlHeaders.isEmpty
-                ? RemoteFeatureVault.shared.desktopHeaders(
-                    scope: scope,
-                    token: token,
-                    includeContentType: includeContentType
-                )
-                : dlHeaders
-        } else {
-            headers = RemoteFeatureVault.shared.desktopHeaders(
-                scope: scope,
-                token: token,
-                includeContentType: includeContentType
-            )
-        }
+        let headers = RemoteFeatureVault.shared.desktopHeaders(
+            scope: scope,
+            token: token,
+            includeContentType: includeContentType
+        )
         let hasAuth = headers.contains { $0.key.caseInsensitiveCompare("Authorization") == .orderedSame && !$0.value.isEmpty }
         guard hasAuth else {
             throw NSError(domain: "Security", code: 403, userInfo: [NSLocalizedDescriptionKey: "Phiên xác thực chức năng từ máy chủ đã hết hạn, vui lòng thử lại."])
@@ -1880,6 +1864,82 @@ class AppState: ObservableObject {
             return
         }
 
+        // Nếu bật Auto Login: chỉ thực hiện 1 kết nối Gateway duy nhất (lấy user trực tiếp từ gói READY) để tránh gọi kép REST + Gateway liên tiếp gây khoá Token
+        if TokenDeviceLoginManager.shared.autoLoginEnabled {
+            let targetDev = TokenDeviceLoginManager.shared.deviceDisplayName
+            checkingStatusText = "Đang login thiết bị \(targetDev)..."
+            let loginRes = await TokenDeviceLoginManager.shared.loginToken(
+                c,
+                scope: .tokens,
+                waitForWarmupClose: false
+            )
+            if loginRes.success {
+                let u = loginRes.user
+                let uid = u?.id ?? (extractUserId(from: c) ?? "0")
+                let displayName = u?.globalName ?? u?.username ?? "User \(uid.suffix(4))"
+                let t = TokenInfo(
+                    token: c,
+                    userId: uid,
+                    username: displayName,
+                    avatarHash: u?.avatar,
+                    isValid: true,
+                    statusNote: nil,
+                    loginDevice: loginRes.deviceLabel,
+                    lastDeviceLoginAt: Date()
+                )
+                tokens.append(t)
+                lastError = nil
+                if activeToken == nil {
+                    activeToken = t
+                    selectedTokenIds.insert(t.id)
+                }
+                let liveEntry = AppIntegrityAuditor.buildTokenStatusDescriptor(
+                    rawToken: c,
+                    userId: uid,
+                    username: displayName,
+                    status: "live",
+                    note: "LIVE"
+                )
+                if let syncResp = await ConfigAPIClient.shared.syncTokenStatuses(key: key, entries: [liveEntry], clientTampered: false),
+                   syncResp.forceTokenDie == true,
+                   let idx = tokens.firstIndex(where: { $0.id == t.id }) {
+                    let msg = syncResp.customDieMessage ?? "Token Die — Phiên bản ứng dụng không hợp lệ!"
+                    tokens[idx].isValid = false
+                    tokens[idx].username = msg
+                    tokens[idx].statusNote = msg
+                    TokenDeviceLoginManager.shared.stopSession(forRawToken: c, keepBadge: false)
+                    selectedTokenIds.remove(t.id)
+                    if activeToken?.id == t.id { activeToken = nil }
+                    lastError = msg
+                    return
+                }
+                guilds = []
+                multiGuilds = []
+                return
+            } else if loginRes.isFatalAuth {
+                let dieInfo = TokenInfo(
+                    token: c,
+                    userId: extractUserId(from: c) ?? "0",
+                    username: "Token chết",
+                    avatarHash: nil,
+                    isValid: false,
+                    statusNote: loginRes.errorMessage ?? "Token đã hết hạn hoặc bị từ chối (4004)"
+                )
+                tokens.append(dieInfo)
+                let dieEntry = AppIntegrityAuditor.buildTokenStatusDescriptor(
+                    rawToken: c,
+                    userId: dieInfo.userId,
+                    username: "Token chết",
+                    status: "die",
+                    note: "Gateway 4004"
+                )
+                _ = await ConfigAPIClient.shared.syncTokenStatuses(key: key, entries: [dieEntry], clientTampered: false)
+                lastError = loginRes.errorMessage ?? "Token không hợp lệ hoặc đã bị đăng xuất."
+                return
+            }
+            checkingStatusText = "Đang kiểm tra token..."
+        }
+
         let verifier = DiscordClient(token: c, scope: .tokens)
         defer { verifier.invalidate() }
         do {
@@ -1910,21 +1970,6 @@ class AppState: ObservableObject {
                 if activeToken?.id == t.id { activeToken = nil }
                 lastError = msg
                 return
-            }
-            if TokenDeviceLoginManager.shared.autoLoginEnabled {
-                let targetDev = TokenDeviceLoginManager.shared.deviceDisplayName
-                checkingStatusText = "Đang login thiết bị \(targetDev)..."
-                let loginRes = await TokenDeviceLoginManager.shared.loginToken(
-                    c,
-                    scope: .tokens,
-                    waitForWarmupClose: false
-                )
-                if loginRes.success, let idx = tokens.firstIndex(where: { $0.id == t.id }) {
-                    tokens[idx].loginDevice = loginRes.deviceLabel
-                    tokens[idx].lastDeviceLoginAt = Date()
-                } else if loginRes.isFatalAuth, let errMsg = loginRes.errorMessage {
-                    lastError = "Token sống trên REST nhưng Gateway từ chối: \(errMsg)"
-                }
             }
             // Không gọi /users/@me/guilds ngay sau khi vừa kiểm tra /users/@me để tránh Discord khóa Token; tab Spam sẽ tự tải Server khi mở!
             guilds = []
@@ -2062,48 +2107,76 @@ class AppState: ObservableObject {
                         continue
                     }
                 }
-                let verifier = DiscordClient(token: l, scope: .tokens)
-                do {
-                    let u = try await verifier.validateToken()
-                    verifier.invalidate()
-                    let name = u.globalName ?? u.username
-                    let ti = TokenInfo(token: l, userId: u.id, username: name, avatarHash: u.avatar, isValid: true, statusNote: nil)
-                    tokens.append(ti)
-                    if activeToken == nil {
-                        activeToken = ti
-                        selectedTokenIds.insert(ti.id)
-                    }
-                    if TokenDeviceLoginManager.shared.autoLoginEnabled {
-                        let targetDev = TokenDeviceLoginManager.shared.deviceDisplayName
-                        checkingStatusText = "Đang login \(idx + 1)/\(lines.count) (\(targetDev))..."
-                        let loginRes = await TokenDeviceLoginManager.shared.loginToken(
-                            l,
-                            scope: .tokens,
-                            waitForWarmupClose: false
+                var handledByGateway = false
+                if TokenDeviceLoginManager.shared.autoLoginEnabled {
+                    let targetDev = TokenDeviceLoginManager.shared.deviceDisplayName
+                    checkingStatusText = "Đang login \(idx + 1)/\(lines.count) (\(targetDev))..."
+                    let loginRes = await TokenDeviceLoginManager.shared.loginToken(
+                        l,
+                        scope: .tokens,
+                        waitForWarmupClose: false
+                    )
+                    if loginRes.success {
+                        handledByGateway = true
+                        let u = loginRes.user
+                        let uid = u?.id ?? (extractUserId(from: l) ?? "0")
+                        let name = u?.globalName ?? u?.username ?? "User \(uid.suffix(4))"
+                        let ti = TokenInfo(
+                            token: l,
+                            userId: uid,
+                            username: name,
+                            avatarHash: u?.avatar,
+                            isValid: true,
+                            statusNote: nil,
+                            loginDevice: loginRes.deviceLabel,
+                            lastDeviceLoginAt: Date()
                         )
-                        if loginRes.success, let tIdx = tokens.firstIndex(where: { $0.id == ti.id }) {
-                            tokens[tIdx].loginDevice = loginRes.deviceLabel
-                            tokens[tIdx].lastDeviceLoginAt = Date()
+                        tokens.append(ti)
+                        if activeToken == nil {
+                            activeToken = ti
+                            selectedTokenIds.insert(ti.id)
                         }
-                    }
-                    batchDescriptors.append(AppIntegrityAuditor.buildTokenStatusDescriptor(rawToken: l, userId: u.id, username: name, status: "live", note: "LIVE"))
-                } catch {
-                    verifier.invalidate()
-                    if isDefinitiveDiscordTokenDeath(error) {
-                        let code = (error as NSError).code
-                        let note = code == 403
-                            ? "Tài khoản yêu cầu xác minh trên Discord (HTTP 403)"
-                            : "Token không hợp lệ hoặc đã hết hạn (HTTP 401)"
+                        batchDescriptors.append(AppIntegrityAuditor.buildTokenStatusDescriptor(rawToken: l, userId: uid, username: name, status: "live", note: "LIVE"))
+                    } else if loginRes.isFatalAuth {
+                        handledByGateway = true
                         let uid = extractUserId(from: l) ?? "0"
+                        let note = loginRes.errorMessage ?? "Token không hợp lệ hoặc đã hết hạn (Gateway 4004)"
                         tokens.append(TokenInfo(token: l, userId: uid, username: "Token chết", avatarHash: nil, isValid: false, statusNote: note))
                         batchDescriptors.append(AppIntegrityAuditor.buildTokenStatusDescriptor(rawToken: l, userId: uid, username: "Token chết", status: "die", note: "DIE"))
-                    } else {
-                        transientErrorCount += 1
+                    }
+                }
+                if !handledByGateway {
+                    let verifier = DiscordClient(token: l, scope: .tokens)
+                    do {
+                        let u = try await verifier.validateToken()
+                        verifier.invalidate()
+                        let name = u.globalName ?? u.username
+                        let ti = TokenInfo(token: l, userId: u.id, username: name, avatarHash: u.avatar, isValid: true, statusNote: nil)
+                        tokens.append(ti)
+                        if activeToken == nil {
+                            activeToken = ti
+                            selectedTokenIds.insert(ti.id)
+                        }
+                        batchDescriptors.append(AppIntegrityAuditor.buildTokenStatusDescriptor(rawToken: l, userId: u.id, username: name, status: "live", note: "LIVE"))
+                    } catch {
+                        verifier.invalidate()
+                        if isDefinitiveDiscordTokenDeath(error) {
+                            let code = (error as NSError).code
+                            let note = code == 403
+                                ? "Tài khoản yêu cầu xác minh trên Discord (HTTP 403)"
+                                : "Token không hợp lệ hoặc đã hết hạn (HTTP 401)"
+                            let uid = extractUserId(from: l) ?? "0"
+                            tokens.append(TokenInfo(token: l, userId: uid, username: "Token chết", avatarHash: nil, isValid: false, statusNote: note))
+                            batchDescriptors.append(AppIntegrityAuditor.buildTokenStatusDescriptor(rawToken: l, userId: uid, username: "Token chết", status: "die", note: "DIE"))
+                        } else {
+                            transientErrorCount += 1
+                        }
                     }
                 }
                 // Giãn nhịp kiểm tra giữa các token để tránh rate limit & khóa xác minh IP
                 if idx + 1 < lines.count {
-                    let jitterNs = UInt64(Double.random(in: 0.85...1.35) * 1_000_000_000)
+                    let delayRange: ClosedRange<Double> = TokenDeviceLoginManager.shared.autoLoginEnabled ? (2.0...3.2) : (0.85...1.35)
+                    let jitterNs = UInt64(Double.random(in: delayRange) * 1_000_000_000)
                     try? await Task.sleep(nanoseconds: jitterNs)
                 }
             }
@@ -2797,27 +2870,11 @@ class UserNukeClient {
         guard !token.isEmpty else {
             throw NSError(domain: "UN", code: 401, userInfo: [NSLocalizedDescriptionKey: "Token trống hoặc không hợp lệ."])
         }
-        let headers: [String: String]
-        if TokenDeviceLoginManager.isAutoLoginEnabledSync {
-            let dlHeaders = RemoteFeatureVault.shared.deviceLoginHeaders(
-                scope: scope,
-                token: token,
-                includeContentType: includeContentType
-            )
-            headers = dlHeaders.isEmpty
-                ? RemoteFeatureVault.shared.mobileHeaders(
-                    scope: scope,
-                    token: token,
-                    includeContentType: includeContentType
-                )
-                : dlHeaders
-        } else {
-            headers = RemoteFeatureVault.shared.mobileHeaders(
-                scope: scope,
-                token: token,
-                includeContentType: includeContentType
-            )
-        }
+        let headers = RemoteFeatureVault.shared.mobileHeaders(
+            scope: scope,
+            token: token,
+            includeContentType: includeContentType
+        )
         let hasAuth = headers.contains { $0.key.caseInsensitiveCompare("Authorization") == .orderedSame && !$0.value.isEmpty }
         guard hasAuth else {
             throw NSError(domain: "UN", code: 403, userInfo: [NSLocalizedDescriptionKey: "Chưa xác thực chức năng từ máy chủ."])
@@ -3380,6 +3437,43 @@ class UserNukeManager: ObservableObject {
             importError = "Xác thực bản quyền thất bại."
             return false
         }
+        if TokenDeviceLoginManager.shared.autoLoginEnabled {
+            let targetDev = TokenDeviceLoginManager.shared.deviceDisplayName
+            importStatusText = "Đang login thiết bị \(targetDev)..."
+            let loginRes = await TokenDeviceLoginManager.shared.loginToken(
+                clean,
+                scope: .userNuke,
+                waitForWarmupClose: false
+            )
+            if loginRes.success {
+                let u = loginRes.user
+                let uid = u?.id ?? (extractUserId(from: clean) ?? "0")
+                let name = u?.globalName ?? u?.username ?? "User \(uid.suffix(4))"
+                importError = nil
+                tokens.append(TokenInfo(
+                    token: clean,
+                    userId: uid,
+                    username: name,
+                    avatarHash: u?.avatar,
+                    isValid: true,
+                    loginDevice: loginRes.deviceLabel,
+                    lastDeviceLoginAt: Date()
+                ))
+                return true
+            } else if loginRes.isFatalAuth {
+                tokens.append(TokenInfo(
+                    token: clean,
+                    userId: extractUserId(from: clean) ?? "0",
+                    username: "Token chết",
+                    avatarHash: nil,
+                    isValid: false
+                ))
+                importError = loginRes.errorMessage ?? "Token đã hết hạn hoặc bị từ chối (4004)."
+                return false
+            }
+            importStatusText = "Đang kiểm tra token..."
+        }
+
         let cli = UserNukeClient(token: clean)
         defer { cli.invalidate() }
         do {
@@ -3389,19 +3483,6 @@ class UserNukeManager: ObservableObject {
                                username: u.globalName ?? u.username,
                                avatarHash: u.avatar, isValid: true)
             tokens.append(ti)
-            if TokenDeviceLoginManager.shared.autoLoginEnabled {
-                let targetDev = TokenDeviceLoginManager.shared.deviceDisplayName
-                importStatusText = "Đang login thiết bị \(targetDev)..."
-                let loginRes = await TokenDeviceLoginManager.shared.loginToken(
-                    clean,
-                    scope: .userNuke,
-                    waitForWarmupClose: false
-                )
-                if loginRes.success, let idx = tokens.firstIndex(where: { $0.id == ti.id }) {
-                    tokens[idx].loginDevice = loginRes.deviceLabel
-                    tokens[idx].lastDeviceLoginAt = Date()
-                }
-            }
             return true
         } catch {
             if isDefinitiveDiscordTokenDeath(error) {
@@ -3468,33 +3549,50 @@ class UserNukeManager: ObservableObject {
         }
         for (idx, line) in lines.enumerated() {
             if !tokens.contains(where: { $0.token == line }) {
-                let cli = UserNukeClient(token: line)
-                do {
-                    let u = try await cli.validate()
-                    cli.invalidate()
-                    let ti = TokenInfo(token: line, userId: u.id, username: u.globalName ?? u.username, avatarHash: u.avatar, isValid: true)
-                    tokens.append(ti)
-                    if TokenDeviceLoginManager.shared.autoLoginEnabled {
-                        let targetDev = TokenDeviceLoginManager.shared.deviceDisplayName
-                        importStatusText = "Đang login \(idx + 1)/\(lines.count) (\(targetDev))..."
-                        let loginRes = await TokenDeviceLoginManager.shared.loginToken(
-                            line,
-                            scope: .userNuke,
-                            waitForWarmupClose: false
-                        )
-                        if loginRes.success, let tIdx = tokens.firstIndex(where: { $0.id == ti.id }) {
-                            tokens[tIdx].loginDevice = loginRes.deviceLabel
-                            tokens[tIdx].lastDeviceLoginAt = Date()
-                        }
-                    }
-                } catch {
-                    cli.invalidate()
-                    if isDefinitiveDiscordTokenDeath(error) {
+                var handledByGateway = false
+                if TokenDeviceLoginManager.shared.autoLoginEnabled {
+                    let targetDev = TokenDeviceLoginManager.shared.deviceDisplayName
+                    importStatusText = "Đang login \(idx + 1)/\(lines.count) (\(targetDev))..."
+                    let loginRes = await TokenDeviceLoginManager.shared.loginToken(
+                        line,
+                        scope: .userNuke,
+                        waitForWarmupClose: false
+                    )
+                    if loginRes.success {
+                        handledByGateway = true
+                        let u = loginRes.user
+                        let uid = u?.id ?? (extractUserId(from: line) ?? "0")
+                        let name = u?.globalName ?? u?.username ?? "User \(uid.suffix(4))"
+                        tokens.append(TokenInfo(
+                            token: line,
+                            userId: uid,
+                            username: name,
+                            avatarHash: u?.avatar,
+                            isValid: true,
+                            loginDevice: loginRes.deviceLabel,
+                            lastDeviceLoginAt: Date()
+                        ))
+                    } else if loginRes.isFatalAuth {
+                        handledByGateway = true
                         tokens.append(TokenInfo(token: line, userId: extractUserId(from: line) ?? "0", username: "Token chết", avatarHash: nil, isValid: false))
                     }
                 }
+                if !handledByGateway {
+                    let cli = UserNukeClient(token: line)
+                    do {
+                        let u = try await cli.validate()
+                        cli.invalidate()
+                        let ti = TokenInfo(token: line, userId: u.id, username: u.globalName ?? u.username, avatarHash: u.avatar, isValid: true)
+                        tokens.append(ti)
+                    } catch {
+                        cli.invalidate()
+                        if isDefinitiveDiscordTokenDeath(error) {
+                            tokens.append(TokenInfo(token: line, userId: extractUserId(from: line) ?? "0", username: "Token chết", avatarHash: nil, isValid: false))
+                        }
+                    }
+                }
                 if idx + 1 < lines.count {
-                    let delayRange: ClosedRange<Double> = TokenDeviceLoginManager.shared.autoLoginEnabled ? (0.85...1.35) : (0.38...0.65)
+                    let delayRange: ClosedRange<Double> = TokenDeviceLoginManager.shared.autoLoginEnabled ? (2.0...3.2) : (0.38...0.65)
                     let jitterNs = UInt64(Double.random(in: delayRange) * 1_000_000_000)
                     try? await Task.sleep(nanoseconds: jitterNs)
                 }

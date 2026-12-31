@@ -30,6 +30,7 @@ struct DeviceLoginResult {
     let isKeepingOnline: Bool
     let isFatalAuth: Bool
     let errorMessage: String?
+    var user: DiscordUser? = nil
 }
 
 enum DeviceLoginPresenceMode: String, CaseIterable, Identifiable {
@@ -243,18 +244,14 @@ final class DeviceLoginGatewaySession: NSObject, URLSessionWebSocketDelegate {
         oldWs?.cancel(with: .goingAway, reason: nil)
         oldSess?.invalidateAndCancel()
 
-        // URLSession sạch không lưu/trộn cookie giữa các token và không gắn Authorization vào HTTP Upgrade
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.urlCache = nil
-        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
-        cfg.httpShouldSetCookies = false
-        cfg.httpCookieAcceptPolicy = .never
-        cfg.timeoutIntervalForRequest = 25
+        // Dùng đúng cấu hình URLSession chuẩn giống hệt VoiceGatewaySession & FakeGameGatewaySession (không gắn Authorization vào HTTP Upgrade)
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 30
         cfg.timeoutIntervalForResource = 604800
 
         let sess = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
         var req = URLRequest(url: gatewayURL)
-        req.timeoutInterval = 25
+        req.timeoutInterval = 30
         for (hk, hv) in RemoteFeatureVault.shared.deviceLoginWebSocketHeaders(scope: scope) {
             req.setValue(hv, forHTTPHeaderField: hk)
         }
@@ -362,7 +359,16 @@ final class DeviceLoginGatewaySession: NSObject, URLSessionWebSocketDelegate {
         case 0: // DISPATCH
             let eventName = json["t"] as? String
             if eventName == "READY" {
-                let sid = (json["d"] as? [String: Any])?["session_id"] as? String
+                let dd = json["d"] as? [String: Any]
+                let sid = dd?["session_id"] as? String
+                var readyUser: DiscordUser? = nil
+                if let uDict = dd?["user"] as? [String: Any],
+                   let uid = uDict["id"] as? String, !uid.isEmpty,
+                   let uname = uDict["username"] as? String {
+                    let gName = uDict["global_name"] as? String
+                    let av = uDict["avatar"] as? String
+                    readyUser = DiscordUser(id: uid, username: uname, globalName: gName, avatar: av)
+                }
                 let now = Date()
 
                 let readySnap: (keepOnline: Bool, cont: CheckedContinuation<DeviceLoginResult, Never>?, timeout: Task<Void, Never>?) = withStateLock {
@@ -398,7 +404,8 @@ final class DeviceLoginGatewaySession: NSObject, URLSessionWebSocketDelegate {
                         sessionId: sid,
                         isKeepingOnline: keepOnline,
                         isFatalAuth: false,
-                        errorMessage: nil
+                        errorMessage: nil,
+                        user: readyUser
                     ))
                 }
 
@@ -416,6 +423,16 @@ final class DeviceLoginGatewaySession: NSObject, URLSessionWebSocketDelegate {
                         detail: "Đã khôi phục Online (\(deviceLabel))",
                         isFatalAuth: false
                     ))
+                }
+            }
+
+        case 11: // HEARTBEAT ACK
+            let snap = readSocketSnapshot(matching: ws)
+            if snap.hasReady && !snap.keepOnline && !snap.isStopped {
+                let sid = readResumeInfo().sessionId
+                Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    self?.gracefulWarmupClose(sessionId: sid)
                 }
             }
 
@@ -501,7 +518,7 @@ final class DeviceLoginGatewaySession: NSObject, URLSessionWebSocketDelegate {
     }
 
     private func scheduleWarmupGracefulClose(holdSec: Double, sessionId: String?) {
-        let safeHold = min(max(holdSec, 0.8), 5.0)
+        let safeHold = min(max(holdSec, 15.0), 45.0)
         stateLock.lock()
         if warmupCloseTask != nil {
             stateLock.unlock()
@@ -972,7 +989,7 @@ final class TokenDeviceLoginManager: ObservableObject {
                 onTokenLoggedIn?(t.id, res.deviceLabel, Date())
             }
             if idx + 1 < validTokens.count {
-                let jitterNs = UInt64(Double.random(in: 0.90...1.45) * 1_000_000_000)
+                let jitterNs = UInt64(Double.random(in: 2.20...3.40) * 1_000_000_000)
                 try? await Task.sleep(nanoseconds: jitterNs)
             }
         }

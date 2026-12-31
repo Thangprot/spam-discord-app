@@ -952,15 +952,12 @@ final class RemoteFeatureVault {
         ]
     }
 
-    // MARK: - iPhone 18 Pro Max Auto Device Login Metadata Helpers
+    // MARK: - iPhone 18 Pro Max Auto Device Login Metadata Helpers (Safe Safari iOS Profile)
 
     private static let defaultDeviceLoginLabel = "iPhone 18 Pro Max"
-    private static let defaultDeviceLoginModel = "iPhone19,3"
-    private static let defaultDeviceLoginOS = "iOS"
-    private static let defaultDeviceLoginOSVersion = "27.0"
-    private static let defaultDeviceLoginBrowser = "Discord iOS"
-    private static let defaultDeviceLoginClientVersion = "288.0"
-    private static let defaultDeviceLoginUA = "Discord-iOS/288.0; CFNetwork/1568.200.51 Darwin/25.0.0"
+    private static let safeGatewayOS = "iOS"
+    private static let safeGatewayBrowser = "Safari"
+    private static let safeGatewayDevice = "iPhone"
 
     func deviceLoginConfig(scope: FeatureScope) -> RemoteDeviceLoginDTO? {
         if let direct = validConfig(for: scope)?.device_login {
@@ -999,92 +996,15 @@ final class RemoteFeatureVault {
     func deviceLoginTimings(scope: FeatureScope) -> (identifyTimeoutSec: Double, warmupHoldSec: Double) {
         let dl = deviceLoginConfig(scope: scope)
         let rawTimeout = dl?.identify_timeout_sec ?? 15.0
-        let rawHold = dl?.warmup_hold_sec ?? 2.2
+        let rawHold = dl?.warmup_hold_sec ?? 25.0
         return (
-            identifyTimeoutSec: min(max(rawTimeout, 8.0), 30.0),
-            warmupHoldSec: min(max(rawHold, 0.8), 5.0)
+            identifyTimeoutSec: min(max(rawTimeout, 10.0), 30.0),
+            warmupHoldSec: min(max(rawHold, 15.0), 45.0)
         )
     }
 
-    func deterministicDeviceVendorId(for token: String) -> String {
-        let digest = Array(SHA256.hash(data: Data("QT_IP18PM_VENDOR:\(token)".utf8)))
-        var b = Array(digest.prefix(16))
-        if b.count < 16 { return UUID().uuidString }
-        b[6] = (b[6] & 0x0F) | 0x40
-        b[8] = (b[8] & 0x3F) | 0x80
-        let hex = b.map { String(format: "%02X", $0) }.joined()
-        let p1 = hex.prefix(8)
-        let p2 = hex.dropFirst(8).prefix(4)
-        let p3 = hex.dropFirst(12).prefix(4)
-        let p4 = hex.dropFirst(16).prefix(4)
-        let p5 = hex.dropFirst(20).prefix(12)
-        return "\(p1)-\(p2)-\(p3)-\(p4)-\(p5)"
-    }
-
-    func deviceLoginSuperProperties(scope: FeatureScope, token: String) -> String? {
-        let dl = deviceLoginConfig(scope: scope)
-        var props: [String: Any] = [:]
-        if let rawB64 = dl?.super_properties, !rawB64.isEmpty,
-           let rawData = Data(base64Encoded: rawB64),
-           let decoded = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any] {
-            props = decoded
-        }
-        if (props["os"] as? String)?.isEmpty ?? true {
-            props["os"] = dl?.os ?? Self.defaultDeviceLoginOS
-        }
-        if (props["browser"] as? String)?.isEmpty ?? true {
-            props["browser"] = dl?.browser ?? Self.defaultDeviceLoginBrowser
-        }
-        if (props["device"] as? String)?.isEmpty ?? true {
-            props["device"] = dl?.device_label ?? Self.defaultDeviceLoginLabel
-        }
-        if (props["device_model"] as? String)?.isEmpty ?? true {
-            props["device_model"] = dl?.device_model ?? Self.defaultDeviceLoginModel
-        }
-        if (props["os_version"] as? String)?.isEmpty ?? true {
-            props["os_version"] = dl?.os_version ?? Self.defaultDeviceLoginOSVersion
-        }
-        if (props["client_version"] as? String)?.isEmpty ?? true {
-            props["client_version"] = dl?.client_version ?? Self.defaultDeviceLoginClientVersion
-        }
-        if props["release_channel"] == nil {
-            props["release_channel"] = "stable"
-        }
-        if props["system_locale"] == nil {
-            props["system_locale"] = "vi-VN"
-        }
-        if props["client_build_number"] == nil {
-            props["client_build_number"] = 345000
-        }
-        if props["client_event_source"] == nil {
-            props["client_event_source"] = NSNull()
-        }
-        props["device_vendor_id"] = deterministicDeviceVendorId(for: token)
-        guard let data = try? JSONSerialization.data(withJSONObject: props) else {
-            return dl?.super_properties
-        }
-        return data.base64EncodedString()
-    }
-
-    func deviceLoginHeaders(scope: FeatureScope, token: String, includeContentType: Bool = false) -> [String: String] {
-        guard let cfg = validConfig(for: scope), let h = cfg.headers else { return [:] }
-        let dl = deviceLoginConfig(scope: scope)
-        var out: [String: String] = [:]
-        if let k = h.auth { out[k] = token }
-        if includeContentType, let k = h.content_type, let v = h.json_mime { out[k] = v }
-        let ua = (dl?.user_agent?.isEmpty == false) ? dl!.user_agent! : Self.defaultDeviceLoginUA
-        if let k = h.user_agent { out[k] = ua }
-        if let k = h.super_props, let sp = deviceLoginSuperProperties(scope: scope, token: token), !sp.isEmpty {
-            out[k] = sp
-        }
-        if let k = h.locale_key, let v = h.locale_val, !v.isEmpty { out[k] = v }
-        if let k = h.tz_key, let v = h.tz_val, !v.isEmpty { out[k] = v }
-        if let k = h.ctx_key, let v = h.ctx_val, !v.isEmpty { out[k] = v }
-        if includeContentType, let k = h.origin, let v = cfg.origin, !v.isEmpty { out[k] = v }
-        if let k = h.referer, let v = cfg.referer, !v.isEmpty { out[k] = v }
-        return out
-    }
-
+    /// Dùng đúng bộ header WebSocket Safari iOS đã kiểm chứng an toàn trên VoiceGatewaySession & FakeGameGatewaySession
+    /// (tuyệt đối KHÔNG trộn Origin: discord.com với User-Agent CFNetwork giả gây khoá Token!).
     func deviceLoginWebSocketHeaders(scope: FeatureScope) -> [(name: String, value: String)] {
         let cfg = validConfig(for: scope)
             ?? validConfig(for: .tokens)
@@ -1097,34 +1017,44 @@ final class RemoteFeatureVault {
         if let k = h.origin, let v = cfg.origin, !v.isEmpty {
             out.append((k, v))
         }
-        let ua = (dl?.user_agent?.isEmpty == false) ? dl!.user_agent! : Self.defaultDeviceLoginUA
-        if let k = h.user_agent, !ua.isEmpty {
+        // Ưu tiên UA Safari di động chuẩn; tự loại bỏ mọi chuỗi CFNetwork / Discord-iOS lai tạo nếu Worker cũ còn lưu
+        let candidateUA = dl?.user_agent
+        let safeUA: String?
+        if let c = candidateUA, !c.isEmpty, !c.contains("CFNetwork"), !c.hasPrefix("Discord-iOS") {
+            safeUA = c
+        } else {
+            safeUA = cfg.user_agent_mobile ?? cfg.user_agent_desktop
+        }
+        if let k = h.user_agent, let ua = safeUA, !ua.isEmpty {
             out.append((k, ua))
         }
         return out
     }
 
+    /// Dùng đúng payload IDENTIFY 3 trường tối giản (os / browser / device) giống hệt VoiceGatewaySession & FakeGameGatewaySession
+    /// để không bao giờ bị hệ thống chống tự động hoá Discord khoá Token khi đăng nhập.
     func deviceLoginIdentifyPayload(scope: FeatureScope, token: String, status: String = "online") -> [String: Any] {
         let dl = deviceLoginConfig(scope: scope)
-        let osVal = (dl?.gw_os?.isEmpty == false) ? dl!.gw_os! : ((dl?.os?.isEmpty == false) ? dl!.os! : Self.defaultDeviceLoginOS)
-        let browserVal = (dl?.gw_browser?.isEmpty == false) ? dl!.gw_browser! : ((dl?.browser?.isEmpty == false) ? dl!.browser! : Self.defaultDeviceLoginBrowser)
-        let deviceVal = (dl?.gw_device?.isEmpty == false) ? dl!.gw_device! : ((dl?.device_label?.isEmpty == false) ? dl!.device_label! : Self.defaultDeviceLoginLabel)
-        let modelVal = (dl?.device_model?.isEmpty == false) ? dl!.device_model! : Self.defaultDeviceLoginModel
-        let osVerVal = (dl?.os_version?.isEmpty == false) ? dl!.os_version! : Self.defaultDeviceLoginOSVersion
-        let clientVerVal = (dl?.client_version?.isEmpty == false) ? dl!.client_version! : Self.defaultDeviceLoginClientVersion
-        let cap = (dl?.gw_capabilities ?? 0) > 0 ? dl!.gw_capabilities! : 125
+        let v = voiceConfig(scope: scope)
+        let rawOS = dl?.gw_os ?? v?.gw_os ?? Self.safeGatewayOS
+        let rawBrowser = dl?.gw_browser ?? v?.gw_browser ?? Self.safeGatewayBrowser
+        let rawDevice = dl?.gw_device ?? v?.gw_device ?? Self.safeGatewayDevice
+
+        // Bảo vệ phía client: nếu Worker cũ còn trả "Discord iOS" hoặc tên thiết bị tùy chế -> ép về chuẩn Safari/iPhone an toàn
+        let safeOS = rawOS.isEmpty ? Self.safeGatewayOS : rawOS
+        let isUnsafeNative = rawBrowser.caseInsensitiveCompare("Discord iOS") == .orderedSame
+        let safeBrowser = (rawBrowser.isEmpty || isUnsafeNative) ? Self.safeGatewayBrowser : rawBrowser
+        let safeDevice = (rawDevice.isEmpty || isUnsafeNative || rawDevice.contains("Pro Max"))
+            ? Self.safeGatewayDevice
+            : rawDevice
+
+        let cap = (dl?.gw_capabilities ?? 0) > 0 ? dl!.gw_capabilities! : gatewayCapabilities(scope: scope)
         let safeStatus = ["online", "idle", "dnd", "invisible"].contains(status) ? status : "online"
 
-        let props: [String: Any] = [
-            "os": osVal,
-            "browser": browserVal,
-            "device": deviceVal,
-            "device_model": modelVal,
-            "os_version": osVerVal,
-            "client_version": clientVerVal,
-            "release_channel": "stable",
-            "system_locale": "vi-VN",
-            "device_vendor_id": deterministicDeviceVendorId(for: token)
+        let props: [String: String] = [
+            "os": safeOS,
+            "browser": safeBrowser,
+            "device": safeDevice
         ]
 
         return [
