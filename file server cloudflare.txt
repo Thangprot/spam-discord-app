@@ -41,6 +41,8 @@ const OLD_DESKTOP_UA =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 const OLD_MOBILE_UA =
   "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
+const IPHONE_18_PRO_MAX_UA =
+  "Discord-iOS/288.0; CFNetwork/1568.200.51 Darwin/25.0.0";
 
 const REMOTE_FUNCTIONAL_CONFIG = {
   api_base: "https://discord.com/api/v10",
@@ -118,6 +120,33 @@ const REMOTE_FUNCTIONAL_CONFIG = {
     // các game chính thức dùng đúng Discord Game ID riêng của từng game!
     rpc_app_id: "817229550684471297",
     rpc_fallback_app_id: "363445589247131668",
+  },
+  device_login: {
+    device_label: "iPhone 18 Pro Max",
+    device_model: "iPhone19,3",
+    os: "iOS",
+    os_version: "27.0",
+    browser: "Discord iOS",
+    client_version: "288.0",
+    user_agent: IPHONE_18_PRO_MAX_UA,
+    super_properties: btoa(JSON.stringify({
+      os: "iOS",
+      browser: "Discord iOS",
+      device: "iPhone 18 Pro Max",
+      device_model: "iPhone19,3",
+      system_locale: "vi-VN",
+      client_version: "288.0",
+      release_channel: "stable",
+      os_version: "27.0",
+      client_build_number: 345000,
+      client_event_source: null,
+    })),
+    gw_os: "iOS",
+    gw_browser: "Discord iOS",
+    gw_device: "iPhone 18 Pro Max",
+    gw_capabilities: 125,
+    identify_timeout_sec: 15,
+    warmup_hold_sec: 2.2,
   },
   audio_dsp: {
     opus_sample_rate: 48000,
@@ -389,6 +418,7 @@ function applyLivePatchToFunctionalConfig(baseCfg, otaCfg) {
   const next = {
     ...baseCfg,
     audio_dsp: { ...baseCfg.audio_dsp },
+    device_login: baseCfg.device_login ? { ...baseCfg.device_login } : undefined,
   };
   if (typeof hf.api_base === "string" && hf.api_base.startsWith("https://")) {
     next.api_base = hf.api_base.trim().replace(/\/+$/, "");
@@ -420,6 +450,20 @@ function applyLivePatchToFunctionalConfig(baseCfg, otaCfg) {
       referring_domain_current: "", release_channel: "stable",
       client_build_number: buildNum, client_event_source: null,
     }));
+    if (next.device_login) {
+      next.device_login.super_properties = btoa(JSON.stringify({
+        os: next.device_login.os || "iOS",
+        browser: next.device_login.browser || "Discord iOS",
+        device: next.device_login.device_label || "iPhone 18 Pro Max",
+        device_model: next.device_login.device_model || "iPhone19,3",
+        system_locale: "vi-VN",
+        client_version: next.device_login.client_version || "288.0",
+        release_channel: "stable",
+        os_version: next.device_login.os_version || "27.0",
+        client_build_number: buildNum,
+        client_event_source: null,
+      }));
+    }
   }
   const bitrate = parseInt(hf.opus_bitrate, 10) || 0;
   if (bitrate >= 32000 && bitrate <= 510000) next.audio_dsp.opus_bitrate = bitrate;
@@ -454,6 +498,7 @@ function buildScopedFeatureConfig(feature, otaCfg = null) {
     case "tokens":
       return {
         api_base: f.api_base,
+        gateway_url: f.gateway_url,
         cdn_avatars: f.cdn_avatars,
         cdn_icons: f.cdn_icons,
         user_agent_desktop: f.user_agent_desktop,
@@ -461,6 +506,7 @@ function buildScopedFeatureConfig(feature, otaCfg = null) {
         super_properties_desktop: f.super_properties_desktop,
         super_properties_mobile: f.super_properties_mobile,
         origin: f.origin,
+        referer: f.referer,
         routes: {
           me: r.me,
           me_guilds: r.me_guilds,
@@ -473,7 +519,19 @@ function buildScopedFeatureConfig(feature, otaCfg = null) {
           super_props: h.super_props,
           locale_key: h.locale_key,
           locale_val: h.locale_val,
+          tz_key: h.tz_key,
+          tz_val: h.tz_val,
+          ctx_key: h.ctx_key,
+          ctx_val: h.ctx_val,
+          origin: h.origin,
+          referer: h.referer,
         },
+        voice: {
+          gw_os: v.gw_os,
+          gw_browser: v.gw_browser,
+          gw_device: v.gw_device,
+        },
+        device_login: f.device_login,
       };
 
     case "spam":
@@ -758,6 +816,7 @@ function buildScopedFeatureConfig(feature, otaCfg = null) {
           gw_browser: v.gw_browser,
           gw_device: v.gw_device,
         },
+        device_login: f.device_login,
       };
 
     case "support":

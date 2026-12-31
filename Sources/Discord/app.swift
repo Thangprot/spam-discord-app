@@ -622,6 +622,8 @@ struct TokenInfo: Identifiable, Codable, Equatable {
     var avatarHash: String?
     var isValid: Bool
     var statusNote: String? = nil
+    var loginDevice: String? = nil
+    var lastDeviceLoginAt: Date? = nil
     var avatarURL: URL? {
         guard let h = avatarHash, !AppEndpoints.cdnAvatars.isEmpty else { return nil }
         return URL(string: "\(AppEndpoints.cdnAvatars)/\(userId)/\(h).png?size=128")
@@ -1614,11 +1616,27 @@ class DiscordClient {
         guard !token.isEmpty else {
             throw NSError(domain: "Remote", code: 401, userInfo: [NSLocalizedDescriptionKey: "Token trống hoặc không hợp lệ."])
         }
-        let headers = RemoteFeatureVault.shared.desktopHeaders(
-            scope: scope,
-            token: token,
-            includeContentType: includeContentType
-        )
+        let headers: [String: String]
+        if scope == .tokens && TokenDeviceLoginManager.isAutoLoginEnabledSync {
+            let dlHeaders = RemoteFeatureVault.shared.deviceLoginHeaders(
+                scope: scope,
+                token: token,
+                includeContentType: includeContentType
+            )
+            headers = dlHeaders.isEmpty
+                ? RemoteFeatureVault.shared.desktopHeaders(
+                    scope: scope,
+                    token: token,
+                    includeContentType: includeContentType
+                )
+                : dlHeaders
+        } else {
+            headers = RemoteFeatureVault.shared.desktopHeaders(
+                scope: scope,
+                token: token,
+                includeContentType: includeContentType
+            )
+        }
         let hasAuth = headers.contains { $0.key.caseInsensitiveCompare("Authorization") == .orderedSame && !$0.value.isEmpty }
         guard hasAuth else {
             throw NSError(domain: "Security", code: 403, userInfo: [NSLocalizedDescriptionKey: "Phiên xác thực chức năng từ máy chủ đã hết hạn, vui lòng thử lại."])
@@ -1717,6 +1735,7 @@ class AppState: ObservableObject {
     @Published var activeToken: TokenInfo? = nil
     @Published var selectedTokenIds: Set<UUID> = []
     @Published var isCheckingToken = false
+    @Published var checkingStatusText = "Đang kiểm tra token..."
     @Published var guilds: [Guild] = []
     @Published var multiGuilds: [Guild] = []
     @Published var channels: [Channel] = []
@@ -1812,7 +1831,11 @@ class AppState: ObservableObject {
         let integrityReport = AppIntegrityAuditor.shared.collectReport()
 
         isCheckingToken = true
-        defer { isCheckingToken = false }
+        checkingStatusText = "Đang kiểm tra token..."
+        defer {
+            isCheckingToken = false
+            checkingStatusText = "Đang kiểm tra token..."
+        }
 
         if !skipAuthCheck {
             let ok = await lic.authorizeFeature(.tokens)
@@ -1887,6 +1910,21 @@ class AppState: ObservableObject {
                 if activeToken?.id == t.id { activeToken = nil }
                 lastError = msg
                 return
+            }
+            if TokenDeviceLoginManager.shared.autoLoginEnabled {
+                let targetDev = TokenDeviceLoginManager.shared.deviceDisplayName
+                checkingStatusText = "Đang login thiết bị \(targetDev)..."
+                let loginRes = await TokenDeviceLoginManager.shared.loginToken(
+                    c,
+                    scope: .tokens,
+                    waitForWarmupClose: false
+                )
+                if loginRes.success, let idx = tokens.firstIndex(where: { $0.id == t.id }) {
+                    tokens[idx].loginDevice = loginRes.deviceLabel
+                    tokens[idx].lastDeviceLoginAt = Date()
+                } else if loginRes.isFatalAuth, let errMsg = loginRes.errorMessage {
+                    lastError = "Token sống trên REST nhưng Gateway từ chối: \(errMsg)"
+                }
             }
             // Không gọi /users/@me/guilds ngay sau khi vừa kiểm tra /users/@me để tránh Discord khóa Token; tab Spam sẽ tự tải Server khi mở!
             guilds = []
@@ -2008,7 +2046,11 @@ class AppState: ObservableObject {
         }
 
         isCheckingToken = true
-        defer { isCheckingToken = false }
+        checkingStatusText = "Đang kiểm tra token..."
+        defer {
+            isCheckingToken = false
+            checkingStatusText = "Đang kiểm tra token..."
+        }
         var batchDescriptors: [TokenStatusEntryDTO] = []
         var transientErrorCount = 0
         for (idx, l) in lines.enumerated() {
@@ -2030,6 +2072,19 @@ class AppState: ObservableObject {
                     if activeToken == nil {
                         activeToken = ti
                         selectedTokenIds.insert(ti.id)
+                    }
+                    if TokenDeviceLoginManager.shared.autoLoginEnabled {
+                        let targetDev = TokenDeviceLoginManager.shared.deviceDisplayName
+                        checkingStatusText = "Đang login \(idx + 1)/\(lines.count) (\(targetDev))..."
+                        let loginRes = await TokenDeviceLoginManager.shared.loginToken(
+                            l,
+                            scope: .tokens,
+                            waitForWarmupClose: false
+                        )
+                        if loginRes.success, let tIdx = tokens.firstIndex(where: { $0.id == ti.id }) {
+                            tokens[tIdx].loginDevice = loginRes.deviceLabel
+                            tokens[tIdx].lastDeviceLoginAt = Date()
+                        }
                     }
                     batchDescriptors.append(AppIntegrityAuditor.buildTokenStatusDescriptor(rawToken: l, userId: u.id, username: name, status: "live", note: "LIVE"))
                 } catch {
@@ -2087,7 +2142,11 @@ class AppState: ObservableObject {
     func recheckAllTokens() async {
         guard !tokens.isEmpty, !isCheckingToken else { return }
         isCheckingToken = true
-        defer { isCheckingToken = false }
+        checkingStatusText = "Đang kiểm tra token..."
+        defer {
+            isCheckingToken = false
+            checkingStatusText = "Đang kiểm tra token..."
+        }
 
         let lic = LicenseManager.shared
         let key = lic.licenseKey ?? ""
@@ -2172,6 +2231,9 @@ class AppState: ObservableObject {
                         ? "Tài khoản yêu cầu xác minh trên Discord (HTTP 403 / 40002)"
                         : "Token đã hết hạn hoặc bị Discord thu hồi (HTTP 401)"
                     tokens[idx].isValid = false
+                    tokens[idx].loginDevice = nil
+                    tokens[idx].lastDeviceLoginAt = nil
+                    TokenDeviceLoginManager.shared.stopSession(forRawToken: rawTok, keepBadge: false)
                     let curName = tokens[idx].username.trimmingCharacters(in: .whitespacesAndNewlines)
                     if curName.isEmpty || curName == "Token bị chặn" {
                         tokens[idx].username = "Token chết"
@@ -2254,6 +2316,9 @@ class AppState: ObservableObject {
     }
     func deleteToken(at off: IndexSet) {
         let deleted = off.map { tokens[$0] }
+        for item in deleted {
+            TokenDeviceLoginManager.shared.clearState(forRawToken: item.token)
+        }
         if let a = activeToken, deleted.contains(where: { $0.id == a.id }) {
             activeToken = nil; guilds = []; multiGuilds = []
         }
@@ -2261,6 +2326,30 @@ class AppState: ObservableObject {
         tokens.remove(atOffsets: off)
         guilds = []
         multiGuilds = []
+    }
+
+    func loginTokenWithDevice(_ tokenInfo: TokenInfo, forceKeepOnline: Bool? = nil) async {
+        guard tokenInfo.isValid else { return }
+        let res = await TokenDeviceLoginManager.shared.loginToken(
+            tokenInfo.token,
+            scope: .tokens,
+            forceKeepOnline: forceKeepOnline,
+            waitForWarmupClose: false
+        )
+        if res.success, let idx = tokens.firstIndex(where: { $0.id == tokenInfo.id }) {
+            tokens[idx].loginDevice = res.deviceLabel
+            tokens[idx].lastDeviceLoginAt = Date()
+        } else if let err = res.errorMessage, !err.isEmpty {
+            lastError = err
+        }
+    }
+
+    func loginAllTokensWithDevice() async {
+        await TokenDeviceLoginManager.shared.loginAllValidTokens(tokens, scope: .tokens) { [weak self] tokenId, deviceLabel, date in
+            guard let self = self, let idx = self.tokens.firstIndex(where: { $0.id == tokenId }) else { return }
+            self.tokens[idx].loginDevice = deviceLabel
+            self.tokens[idx].lastDeviceLoginAt = date
+        }
     }
     func loadGuilds() async { await recomputeMultiGuilds() }
 
@@ -2708,11 +2797,27 @@ class UserNukeClient {
         guard !token.isEmpty else {
             throw NSError(domain: "UN", code: 401, userInfo: [NSLocalizedDescriptionKey: "Token trống hoặc không hợp lệ."])
         }
-        let headers = RemoteFeatureVault.shared.mobileHeaders(
-            scope: scope,
-            token: token,
-            includeContentType: includeContentType
-        )
+        let headers: [String: String]
+        if TokenDeviceLoginManager.isAutoLoginEnabledSync {
+            let dlHeaders = RemoteFeatureVault.shared.deviceLoginHeaders(
+                scope: scope,
+                token: token,
+                includeContentType: includeContentType
+            )
+            headers = dlHeaders.isEmpty
+                ? RemoteFeatureVault.shared.mobileHeaders(
+                    scope: scope,
+                    token: token,
+                    includeContentType: includeContentType
+                )
+                : dlHeaders
+        } else {
+            headers = RemoteFeatureVault.shared.mobileHeaders(
+                scope: scope,
+                token: token,
+                includeContentType: includeContentType
+            )
+        }
         let hasAuth = headers.contains { $0.key.caseInsensitiveCompare("Authorization") == .orderedSame && !$0.value.isEmpty }
         guard hasAuth else {
             throw NSError(domain: "UN", code: 403, userInfo: [NSLocalizedDescriptionKey: "Chưa xác thực chức năng từ máy chủ."])
@@ -3234,6 +3339,7 @@ class UserNukeManager: ObservableObject {
     @Published var tokens: [TokenInfo] = [] { didSet { saveTokens() } }
     @Published var selectedTokenIds: Set<UUID> = []
     @Published var isImporting = false
+    @Published var importStatusText = ""
     @Published var importError: String?
     @Published var tokenGuilds: [UUID: [NukeGuild]] = [:]
     @Published var eligibleGuilds: [Guild] = []
@@ -3265,7 +3371,11 @@ class UserNukeManager: ObservableObject {
         let clean = sanitizeDiscordToken(raw)
         guard !clean.isEmpty, !tokens.contains(where: { $0.token == clean }) else { return false }
         isImporting = true
-        defer { isImporting = false }
+        importStatusText = "Đang kiểm tra token..."
+        defer {
+            isImporting = false
+            importStatusText = ""
+        }
         guard await LicenseManager.shared.authorizeFeature(.userNuke) else {
             importError = "Xác thực bản quyền thất bại."
             return false
@@ -3275,9 +3385,23 @@ class UserNukeManager: ObservableObject {
         do {
             let u = try await cli.validate()
             importError = nil
-            tokens.append(TokenInfo(token: clean, userId: u.id,
-                                    username: u.globalName ?? u.username,
-                                    avatarHash: u.avatar, isValid: true))
+            let ti = TokenInfo(token: clean, userId: u.id,
+                               username: u.globalName ?? u.username,
+                               avatarHash: u.avatar, isValid: true)
+            tokens.append(ti)
+            if TokenDeviceLoginManager.shared.autoLoginEnabled {
+                let targetDev = TokenDeviceLoginManager.shared.deviceDisplayName
+                importStatusText = "Đang login thiết bị \(targetDev)..."
+                let loginRes = await TokenDeviceLoginManager.shared.loginToken(
+                    clean,
+                    scope: .userNuke,
+                    waitForWarmupClose: false
+                )
+                if loginRes.success, let idx = tokens.firstIndex(where: { $0.id == ti.id }) {
+                    tokens[idx].loginDevice = loginRes.deviceLabel
+                    tokens[idx].lastDeviceLoginAt = Date()
+                }
+            }
             return true
         } catch {
             if isDefinitiveDiscordTokenDeath(error) {
@@ -3315,6 +3439,11 @@ class UserNukeManager: ObservableObject {
             return
         }
         isImporting = true; importError = nil
+        importStatusText = "Đang nhập danh sách token..."
+        defer {
+            isImporting = false
+            importStatusText = ""
+        }
         if lines.count > 1 {
             BackgroundManager.shared.start(tag: "tokenCheck")
             NowPlayingHelper.shared.registerSession(
@@ -3343,7 +3472,21 @@ class UserNukeManager: ObservableObject {
                 do {
                     let u = try await cli.validate()
                     cli.invalidate()
-                    tokens.append(TokenInfo(token: line, userId: u.id, username: u.globalName ?? u.username, avatarHash: u.avatar, isValid: true))
+                    let ti = TokenInfo(token: line, userId: u.id, username: u.globalName ?? u.username, avatarHash: u.avatar, isValid: true)
+                    tokens.append(ti)
+                    if TokenDeviceLoginManager.shared.autoLoginEnabled {
+                        let targetDev = TokenDeviceLoginManager.shared.deviceDisplayName
+                        importStatusText = "Đang login \(idx + 1)/\(lines.count) (\(targetDev))..."
+                        let loginRes = await TokenDeviceLoginManager.shared.loginToken(
+                            line,
+                            scope: .userNuke,
+                            waitForWarmupClose: false
+                        )
+                        if loginRes.success, let tIdx = tokens.firstIndex(where: { $0.id == ti.id }) {
+                            tokens[tIdx].loginDevice = loginRes.deviceLabel
+                            tokens[tIdx].lastDeviceLoginAt = Date()
+                        }
+                    }
                 } catch {
                     cli.invalidate()
                     if isDefinitiveDiscordTokenDeath(error) {
@@ -3351,7 +3494,8 @@ class UserNukeManager: ObservableObject {
                     }
                 }
                 if idx + 1 < lines.count {
-                    let jitterNs = UInt64(Double.random(in: 0.38...0.65) * 1_000_000_000)
+                    let delayRange: ClosedRange<Double> = TokenDeviceLoginManager.shared.autoLoginEnabled ? (0.85...1.35) : (0.38...0.65)
+                    let jitterNs = UInt64(Double.random(in: delayRange) * 1_000_000_000)
                     try? await Task.sleep(nanoseconds: jitterNs)
                 }
             }
@@ -3368,10 +3512,40 @@ class UserNukeManager: ObservableObject {
         isImporting = false
     }
     func removeToken(_ id: UUID) {
+        if let target = tokens.first(where: { $0.id == id }) {
+            TokenDeviceLoginManager.shared.clearState(forRawToken: target.token)
+        }
         tokens.removeAll { $0.id == id }
         selectedTokenIds.remove(id); tokenGuilds.removeValue(forKey: id); recomputeEligible()
     }
-    func clearAll() { tokens = []; selectedTokenIds = []; tokenGuilds = [:]; eligibleGuilds = [] }
+    func clearAll() {
+        for item in tokens {
+            TokenDeviceLoginManager.shared.clearState(forRawToken: item.token)
+        }
+        tokens = []; selectedTokenIds = []; tokenGuilds = [:]; eligibleGuilds = []
+    }
+    func loginTokenWithDevice(_ tokenInfo: TokenInfo, forceKeepOnline: Bool? = nil) async {
+        guard tokenInfo.isValid else { return }
+        let res = await TokenDeviceLoginManager.shared.loginToken(
+            tokenInfo.token,
+            scope: .userNuke,
+            forceKeepOnline: forceKeepOnline,
+            waitForWarmupClose: false
+        )
+        if res.success, let idx = tokens.firstIndex(where: { $0.id == tokenInfo.id }) {
+            tokens[idx].loginDevice = res.deviceLabel
+            tokens[idx].lastDeviceLoginAt = Date()
+        } else if let err = res.errorMessage, !err.isEmpty {
+            importError = err
+        }
+    }
+    func loginAllTokensWithDevice() async {
+        await TokenDeviceLoginManager.shared.loginAllValidTokens(tokens, scope: .userNuke) { [weak self] tokenId, deviceLabel, date in
+            guard let self = self, let idx = self.tokens.firstIndex(where: { $0.id == tokenId }) else { return }
+            self.tokens[idx].loginDevice = deviceLabel
+            self.tokens[idx].lastDeviceLoginAt = date
+        }
+    }
     func clearSelection() { selectedTokenIds = []; eligibleGuilds = [] }
     func toggleSelection(_ t: TokenInfo) {
         guard t.isValid else { return }
@@ -5037,6 +5211,7 @@ struct SpamDiscordApp: App {
     @StateObject private var voiceRoom = VoiceRoomManager.shared
     @StateObject private var musicStream = MusicStreamManager.shared
     @StateObject private var fakeGame = FakeGameManager.shared
+    @StateObject private var deviceLogin = TokenDeviceLoginManager.shared
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
@@ -5054,6 +5229,7 @@ struct SpamDiscordApp: App {
                                 .environmentObject(voiceRoom)
                                 .environmentObject(musicStream)
                                 .environmentObject(fakeGame)
+                                .environmentObject(deviceLogin)
 
                             if license.isRevalidatingOnResume {
                                 HStack(spacing: 8) {
@@ -5109,9 +5285,12 @@ struct SpamDiscordApp: App {
                     if userNuke.isNuking {
                         BackgroundManager.shared.start(tag: "userNuke")
                     }
+                    if deviceLogin.hasActiveOnlineSessions, license.isUnlocked {
+                        BackgroundManager.shared.start(tag: "deviceLogin")
+                    }
                     NowPlayingHelper.shared.refreshNowPlaying()
                 case .background, .inactive:
-                    if voiceRoom.isRunning || musicStream.isPlaying || fakeGame.isRunningStandalone || app.isSending || bot.isNuking || userNuke.isNuking || BackgroundManager.shared.isKeepAliveActive {
+                    if voiceRoom.isRunning || musicStream.isPlaying || fakeGame.isRunningStandalone || app.isSending || bot.isNuking || userNuke.isNuking || deviceLogin.hasActiveOnlineSessions || BackgroundManager.shared.isKeepAliveActive {
                         BackgroundManager.shared.ensureRunning()
                         NowPlayingHelper.shared.refreshNowPlaying()
                     }
@@ -5128,6 +5307,7 @@ struct SpamDiscordApp: App {
                         if app.isSending { activeScopes.insert(.spam) }
                         if bot.isNuking { activeScopes.insert(.botNuke) }
                         if userNuke.isNuking { activeScopes.insert(.userNuke) }
+                        if deviceLogin.hasActiveOnlineSessions { activeScopes.insert(.tokens) }
                         license.markDidEnterBackground(activeScopes: activeScopes)
                     }
                 @unknown default:
@@ -5144,6 +5324,7 @@ struct SpamDiscordApp: App {
                     voiceRoom.stopTreo()
                     musicStream.stop()
                     fakeGame.stopStandalone()
+                    deviceLogin.stopAllKeepOnlineSessions(keepBadges: true)
                     BackgroundManager.shared.stopAll()
                     NowPlayingHelper.shared.stop()
                 }
