@@ -6,7 +6,7 @@ import UIKit
 // MARK: - DISCORD AUTO QUEST ENGINE & UI (PORTED FROM AUTO-QUEST-DISCORD / QUESTFLOW)
 // ==============================================================================
 
-enum DiscordQuestTaskType: String, CaseIterable, Hashable {
+enum DiscordQuestTaskType: String, CaseIterable, Hashable, Sendable {
     case watchVideo = "WATCH_VIDEO"
     case watchVideoOnMobile = "WATCH_VIDEO_ON_MOBILE"
     case playOnDesktop = "PLAY_ON_DESKTOP"
@@ -68,7 +68,7 @@ enum DiscordQuestDateParser {
     }
 }
 
-struct DiscordQuestItem: Identifiable, Equatable {
+struct DiscordQuestItem: Identifiable, Equatable, Sendable {
     let id: String
     let questName: String
     let appId: String
@@ -274,11 +274,24 @@ struct DiscordQuestLogEntry: Identifiable {
     }
 }
 
+struct ActiveQuestProgressInfo: Identifiable, Equatable, Sendable {
+    let key: String
+    let tokenId: UUID
+    let username: String
+    let questId: String
+    let questName: String
+    let taskLabel: String
+    var progressText: String
+    var progressFraction: Double
+
+    var id: String { key }
+}
+
 // ==============================================================================
 // MARK: - DISCORD AUTO QUEST REST CLIENT (100% ROUTE TỪ CLOUDFLARE WORKER)
 // ==============================================================================
 
-final class DiscordAutoQuestAPI {
+final class DiscordAutoQuestAPI: @unchecked Sendable {
     private let token: String
     private let session: URLSession
 
@@ -307,7 +320,9 @@ final class DiscordAutoQuestAPI {
 
         let bodyData: Data? = try body.map { try JSONSerialization.data(withJSONObject: $0) }
         var attempts = 0
-        while attempts < 5 {
+        let maxAttempts = 8
+        while attempts < maxAttempts {
+            try Task.checkCancellation()
             attempts += 1
             let includeCT = (bodyData != nil || method == "POST")
             let headers = RemoteFeatureVault.shared.desktopHeaders(
@@ -334,13 +349,14 @@ final class DiscordAutoQuestAPI {
                 throw NSError(domain: "QuestAPI", code: -1, userInfo: [NSLocalizedDescriptionKey: "Không nhận được phản hồi HTTP."])
             }
 
-            if http.statusCode == 429 && attempts < 5 {
+            if http.statusCode == 429 && attempts < maxAttempts {
                 var retrySec = 2.0
                 if let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
                     if let d = j["retry_after"] as? Double { retrySec = d }
                     else if let n = j["retry_after"] as? NSNumber { retrySec = n.doubleValue }
                 }
-                let wait = min(max(retrySec, 0.5), 35.0) + 0.4
+                let jitter = Double.random(in: 0.35...0.85)
+                let wait = min(max(retrySec, 0.5), 35.0) + jitter
                 try await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
                 continue
             }
@@ -447,7 +463,7 @@ final class DiscordAutoQuestManager: ObservableObject {
     @Published var orbsGainedSession: Int = 0
     @Published var isLoading: Bool = false
     @Published var isRunning: Bool = false
-    @Published var activeQuestId: String? = nil
+    @Published var activeRuns: [String: ActiveQuestProgressInfo] = [:]
     @Published var activeQuestTitle: String = ""
     @Published var activeAccountName: String = ""
     @Published var activeProgressText: String = ""
@@ -457,6 +473,7 @@ final class DiscordAutoQuestManager: ObservableObject {
     @Published var lastError: String? = nil
 
     private var runTask: Task<Void, Never>? = nil
+    private var displayedTokenId: UUID? = nil
     private var isCancelled: Bool = false
     private var isRenewingPermit: Bool = false
     private var lastNPUpdate: Date = .distantPast
@@ -480,12 +497,46 @@ final class DiscordAutoQuestManager: ObservableObject {
         return quests.filter { $0.isPending(excludedIds: excl) }
     }
 
+    var runnablePendingQuests: [DiscordQuestItem] {
+        pendingQuests.filter { isQuestRunnable($0) }
+    }
+
     var claimableQuests: [DiscordQuestItem] {
         visibleQuests.filter { $0.isClaimable }
     }
 
     var completedQuestsCount: Int {
         visibleQuests.filter { $0.isCompleted }.count
+    }
+
+    var activeRunList: [ActiveQuestProgressInfo] {
+        activeRuns.values.sorted {
+            if $0.username != $1.username { return $0.username < $1.username }
+            return $0.questName < $1.questName
+        }
+    }
+
+    var activeRunningCount: Int {
+        activeRuns.count
+    }
+
+    func isQuestRunnable(_ quest: DiscordQuestItem) -> Bool {
+        guard let taskType = quest.taskType, quest.isSupported else { return false }
+        if taskType == .playOnDesktop && quest.effectiveAppId.isEmpty {
+            return false
+        }
+        return true
+    }
+
+    func activeRunInfo(for questId: String) -> ActiveQuestProgressInfo? {
+        if let tid = displayedTokenId {
+            return activeRuns["\(tid.uuidString):\(questId)"]
+        }
+        return activeRuns.values.first { $0.questId == questId }
+    }
+
+    func isQuestRunning(_ questId: String) -> Bool {
+        return isRunning && activeRunInfo(for: questId) != nil
     }
 
     func resolvePrimaryToken(from app: AppState) -> TokenInfo? {
@@ -528,8 +579,11 @@ final class DiscordAutoQuestManager: ObservableObject {
     private func ensureAutoQuestPermitAlive() async -> Bool {
         if RemoteFeatureVault.shared.hasValidPermit(for: .autoQuest) { return true }
         if isRenewingPermit {
-            try? await Task.sleep(nanoseconds: 400_000_000)
-            return RemoteFeatureVault.shared.hasValidPermit(for: .autoQuest)
+            for _ in 0..<15 {
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                if !isRenewingPermit { break }
+            }
+            if RemoteFeatureVault.shared.hasValidPermit(for: .autoQuest) { return true }
         }
         isRenewingPermit = true
         defer { isRenewingPermit = false }
@@ -566,9 +620,12 @@ final class DiscordAutoQuestManager: ObservableObject {
             async let bFetch: Int? = try? await api.fetchOrbsBalance()
             let loadedQuests = try await qFetch
             let bal = await bFetch
+            self.displayedTokenId = token.id
             self.quests = loadedQuests
             if let b = bal { self.orbsBalance = b }
-            self.activeAccountName = token.username
+            if !self.isRunning {
+                self.activeAccountName = token.username
+            }
             addLog("🔄 Đã tải \(visibleQuests.count) Quest cho \(token.username) (\(pendingQuests.count) đang chờ, \(claimableQuests.count) chờ nhận quà).", level: .info)
         } catch {
             let msg = error.localizedDescription
@@ -666,9 +723,11 @@ final class DiscordAutoQuestManager: ObservableObject {
         completedInSession = 0
         claimedInSession = 0
         orbsGainedSession = 0
-        activeQuestId = singleQuestId
-        activeQuestTitle = "Đang khởi động..."
-        activeAccountName = targetTokens.first?.username ?? ""
+        activeRuns.removeAll()
+        let primaryTok = resolvePrimaryToken(from: app) ?? targetTokens.first
+        displayedTokenId = primaryTok?.id
+        activeQuestTitle = singleQuestId != nil ? "Đang khởi động Quest..." : "Đang khởi động chạy song song..."
+        activeAccountName = targetTokens.count > 1 ? "\(targetTokens.count) tài khoản" : (primaryTok?.username ?? "")
         activeProgressText = "Đang xác thực Cloudflare..."
 
         MultiTaskCoordinator.shared.registerActive(
@@ -694,11 +753,12 @@ final class DiscordAutoQuestManager: ObservableObject {
             focus: true
         )
 
+        let displayId = displayedTokenId
         runTask = Task { @MainActor [weak self] in
             guard let self = self else { return }
             defer {
                 self.isRunning = false
-                self.activeQuestId = nil
+                self.activeRuns.removeAll()
                 self.activeQuestTitle = ""
                 self.activeProgressText = ""
                 BackgroundManager.shared.stop(tag: "autoQuest")
@@ -723,13 +783,63 @@ final class DiscordAutoQuestManager: ObservableObject {
                 return
             }
 
-            self.addLog("🚀 Bắt đầu Auto Quest cho \(targetTokens.count) tài khoản...", level: .info)
+            self.addLog("🚀 Bắt đầu chạy SONG SONG Auto Quest cho \(targetTokens.count) tài khoản...", level: .info)
 
-            for (tokIdx, token) in targetTokens.enumerated() {
-                if self.isCancelled || Task.isCancelled { break }
-                await self.processAccount(token: token, singleQuestId: singleQuestId, accountIndex: tokIdx + 1, totalAccounts: targetTokens.count)
-                if tokIdx + 1 < targetTokens.count && !self.isCancelled {
-                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+            if targetTokens.count == 1, let singleTok = targetTokens.first {
+                await self.processAccount(
+                    token: singleTok,
+                    singleQuestId: singleQuestId,
+                    accountIndex: 1,
+                    totalAccounts: 1,
+                    syncToMainList: true
+                )
+            } else {
+                // Chạy song song tối đa 6 tài khoản cùng lúc; trong mỗi tài khoản chạy song song toàn bộ Quest hợp lệ
+                let maxConcurrentAccounts = 6
+                await withTaskGroup(of: Void.self) { group in
+                    var nextIndex = 0
+                    let initialBatch = min(maxConcurrentAccounts, targetTokens.count)
+                    while nextIndex < initialBatch {
+                        let idx = nextIndex
+                        let tok = targetTokens[idx]
+                        let isDisplay = (tok.id == displayId)
+                        nextIndex += 1
+                        group.addTask { @MainActor [weak self] in
+                            guard let self = self else { return }
+                            if idx > 0 {
+                                try? await Task.sleep(nanoseconds: UInt64(idx) * 350_000_000)
+                            }
+                            if self.isCancelled || Task.isCancelled { return }
+                            await self.processAccount(
+                                token: tok,
+                                singleQuestId: singleQuestId,
+                                accountIndex: idx + 1,
+                                totalAccounts: targetTokens.count,
+                                syncToMainList: isDisplay
+                            )
+                        }
+                    }
+
+                    while await group.next() != nil {
+                        if self.isCancelled || Task.isCancelled { break }
+                        if nextIndex < targetTokens.count {
+                            let idx = nextIndex
+                            let tok = targetTokens[idx]
+                            let isDisplay = (tok.id == displayId)
+                            nextIndex += 1
+                            group.addTask { @MainActor [weak self] in
+                                guard let self = self else { return }
+                                if self.isCancelled || Task.isCancelled { return }
+                                await self.processAccount(
+                                    token: tok,
+                                    singleQuestId: singleQuestId,
+                                    accountIndex: idx + 1,
+                                    totalAccounts: targetTokens.count,
+                                    syncToMainList: isDisplay
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
@@ -741,8 +851,13 @@ final class DiscordAutoQuestManager: ObservableObject {
         }
     }
 
-    private func processAccount(token: TokenInfo, singleQuestId: String?, accountIndex: Int, totalAccounts: Int) async {
-        activeAccountName = token.username
+    private func processAccount(
+        token: TokenInfo,
+        singleQuestId: String?,
+        accountIndex: Int,
+        totalAccounts: Int,
+        syncToMainList: Bool
+    ) async {
         let api = DiscordAutoQuestAPI(token: token.token)
         let cfg = RemoteFeatureVault.shared.autoQuestConfig()
         let defaultTarget = cfg?.default_target_sec ?? 900.0
@@ -754,7 +869,7 @@ final class DiscordAutoQuestManager: ObservableObject {
         }
 
         let startBalance = try? await api.fetchOrbsBalance()
-        if let sb = startBalance, !multiTokenMode || accountIndex == 1 {
+        if let sb = startBalance, syncToMainList {
             orbsBalance = sb
         }
 
@@ -763,12 +878,15 @@ final class DiscordAutoQuestManager: ObservableObject {
             fetched = try await api.fetchQuests(defaultTargetSec: defaultTarget)
         } catch {
             addLog("❌ [\(token.username)] Lỗi tải danh sách Quest: \(error.localizedDescription)", level: .error)
-            lastError = error.localizedDescription
+            if syncToMainList { lastError = error.localizedDescription }
             return
         }
 
-        quests = fetched
-        addLog("📋 [\(token.username)] (\(accountIndex)/\(totalAccounts)): \(visibleQuests.count) Quest • Orbs: \(startBalance.map(String.init) ?? "—")", level: .info)
+        if syncToMainList {
+            quests = fetched
+        }
+        let accountVisibleCount = fetched.filter { !excl.contains($0.id) }.count
+        addLog("📋 [\(token.username)] (\(accountIndex)/\(totalAccounts)): \(accountVisibleCount) Quest • Orbs: \(startBalance.map(String.init) ?? "—")", level: .info)
 
         // Nhận trước các quà đã hoàn thành từ trước
         if singleQuestId == nil {
@@ -777,9 +895,10 @@ final class DiscordAutoQuestManager: ObservableObject {
                 if isCancelled || Task.isCancelled { break }
                 if (try? await api.claimReward(questId: cq.id)) != nil {
                     claimedInSession += 1
-                    markQuestClaimed(cq.id)
+                    if syncToMainList { markQuestClaimed(cq.id) }
                     addLog("🎁 [\(token.username)] Đã nhận sẵn quà: \(cq.questName) (\(cq.rewardLabel))", level: .success)
                 }
+                try? await Task.sleep(nanoseconds: 250_000_000)
             }
         }
 
@@ -790,18 +909,53 @@ final class DiscordAutoQuestManager: ObservableObject {
             queue = fetched.filter { $0.isPending(excludedIds: excl) }
         }
 
-        if queue.isEmpty {
-            addLog("✅ [\(token.username)] Không có Quest nào đang chờ.", level: .info)
+        var runnable: [DiscordQuestItem] = []
+        for item in queue {
+            guard let taskType = item.taskType else {
+                addLog("⏭️ [\(token.username)] Bỏ qua \"\(item.questName)\": không xác định được loại nhiệm vụ.", level: .warning)
+                continue
+            }
+            guard item.isSupported else {
+                addLog("⏭️ [\(token.username)] Bỏ qua \"\(item.questName)\" (\(taskType.displayName)): cần thiết bị/stream thực tế.", level: .warning)
+                continue
+            }
+            if taskType == .playOnDesktop && item.effectiveAppId.isEmpty {
+                addLog("⏭️ [\(token.username)] Bỏ qua \"\(item.questName)\": thiếu Application ID từ Discord.", level: .warning)
+                continue
+            }
+            runnable.append(item)
+        }
+
+        if runnable.isEmpty {
+            addLog("✅ [\(token.username)] Không có Quest nào đang chờ có thể tự làm.", level: .info)
+        } else if runnable.count == 1, let onlyQuest = runnable.first {
+            addLog("⚡ [\(token.username)] Bắt đầu chạy 1 Quest: \"\(onlyQuest.questName)\"...", level: .info)
+            await executeSingleQuest(onlyQuest, api: api, tokenId: token.id, username: token.username, syncToMainList: syncToMainList)
         } else {
-            addLog("⚡ [\(token.username)] Bắt đầu xử lý \(queue.count) Quest đang chờ...", level: .info)
-            for item in queue {
-                if isCancelled || Task.isCancelled { break }
-                await executeSingleQuest(item, api: api, username: token.username)
+            addLog("⚡ [\(token.username)] Khởi chạy SONG SONG \(runnable.count) Quest cùng 1 lúc!", level: .info)
+            await withTaskGroup(of: Void.self) { group in
+                for (qIdx, item) in runnable.enumerated() {
+                    group.addTask { @MainActor [weak self] in
+                        guard let self = self else { return }
+                        // Giãn khởi động 350ms giữa các Quest cùng tài khoản để tránh burst 429 lúc mở đầu
+                        if qIdx > 0 {
+                            try? await Task.sleep(nanoseconds: UInt64(qIdx) * 350_000_000)
+                        }
+                        if self.isCancelled || Task.isCancelled { return }
+                        await self.executeSingleQuest(
+                            item,
+                            api: api,
+                            tokenId: token.id,
+                            username: token.username,
+                            syncToMainList: syncToMainList
+                        )
+                    }
+                }
             }
         }
 
         if !isCancelled, let endBalance = try? await api.fetchOrbsBalance() {
-            orbsBalance = endBalance
+            if syncToMainList { orbsBalance = endBalance }
             if let sb = startBalance, endBalance > sb {
                 let gained = endBalance - sb
                 orbsGainedSession += gained
@@ -810,20 +964,35 @@ final class DiscordAutoQuestManager: ObservableObject {
         }
     }
 
-    private func executeSingleQuest(_ initialQuest: DiscordQuestItem, api: DiscordAutoQuestAPI, username: String) async {
+    private func executeSingleQuest(
+        _ initialQuest: DiscordQuestItem,
+        api: DiscordAutoQuestAPI,
+        tokenId: UUID,
+        username: String,
+        syncToMainList: Bool
+    ) async {
         var quest = initialQuest
-        guard let taskType = quest.taskType else {
-            addLog("⏭️ [\(username)] Bỏ qua \"\(quest.questName)\": không xác định được loại nhiệm vụ.", level: .warning)
-            return
-        }
-        guard quest.isSupported else {
-            addLog("⏭️ [\(username)] Bỏ qua \"\(quest.questName)\" (\(taskType.displayName)): loại nhiệm vụ này cần thiết bị/stream thực tế.", level: .warning)
-            return
-        }
+        guard let taskType = quest.taskType, quest.isSupported else { return }
+        if taskType == .playOnDesktop && quest.effectiveAppId.isEmpty { return }
 
-        activeQuestId = quest.id
-        activeQuestTitle = quest.questName
-        updateQuestInList(quest)
+        let runKey = "\(tokenId.uuidString):\(quest.id)"
+        activeRuns[runKey] = ActiveQuestProgressInfo(
+            key: runKey,
+            tokenId: tokenId,
+            username: username,
+            questId: quest.id,
+            questName: quest.questName,
+            taskLabel: taskType.displayName,
+            progressText: "Đang chuẩn bị...",
+            progressFraction: quest.progressFraction
+        )
+        refreshAggregateStatus(forceNowPlaying: true)
+        if syncToMainList { updateQuestInList(quest) }
+
+        defer {
+            activeRuns.removeValue(forKey: runKey)
+            refreshAggregateStatus(forceNowPlaying: true)
+        }
 
         let cfg = RemoteFeatureVault.shared.autoQuestConfig()
         let enrollLocation = cfg?.enroll_location ?? 11
@@ -831,14 +1000,13 @@ final class DiscordAutoQuestManager: ObservableObject {
         // 1. Tự động nhận nhiệm vụ (Enroll) nếu chưa nhận
         if !quest.isEnrolled {
             guard await ensureAutoQuestPermitAlive() else { return }
-            activeProgressText = "Đang nhận Quest..."
-            updateNowPlaying(force: true)
+            updateRunProgress(key: runKey, text: "Đang nhận Quest...", fraction: quest.progressFraction, forceNowPlaying: true)
             do {
                 let resp = try await api.enrollQuest(questId: quest.id, location: enrollLocation)
                 let statusObj = (resp["user_status"] as? [String: Any]) ?? resp
                 quest.applyUserStatus(statusObj)
                 if quest.enrolledAt == nil { quest.enrolledAt = Date() }
-                updateQuestInList(quest)
+                if syncToMainList { updateQuestInList(quest) }
                 addLog("📌 [\(username)] Đã nhận Quest: \(quest.questName) (\(taskType.displayName))", level: .info)
             } catch {
                 addLog("❌ [\(username)] Nhận Quest \"\(quest.questName)\" thất bại: \(error.localizedDescription)", level: .error)
@@ -849,18 +1017,13 @@ final class DiscordAutoQuestManager: ObservableObject {
         // 2. Chạy tiến trình theo đúng loại nhiệm vụ (khớp 100% logic Auto-Quest-Discord.exe)
         switch taskType {
         case .watchVideo, .watchVideoOnMobile:
-            await runWatchVideoQuest(&quest, api: api, username: username)
+            await runWatchVideoQuest(&quest, api: api, runKey: runKey, username: username, syncToMainList: syncToMainList)
 
         case .playOnDesktop:
-            let targetAppId = quest.effectiveAppId
-            guard !targetAppId.isEmpty else {
-                addLog("⏭️ [\(username)] Bỏ qua \"\(quest.questName)\": thiếu Application ID từ Discord.", level: .warning)
-                return
-            }
-            await runHeartbeatQuest(&quest, api: api, username: username, appId: targetAppId, streamKey: nil)
+            await runHeartbeatQuest(&quest, api: api, runKey: runKey, username: username, appId: quest.effectiveAppId, streamKey: nil, syncToMainList: syncToMainList)
 
         case .playActivity:
-            await runHeartbeatQuest(&quest, api: api, username: username, appId: nil, streamKey: "call:0:1")
+            await runHeartbeatQuest(&quest, api: api, runKey: runKey, username: username, appId: nil, streamKey: "call:0:1", syncToMainList: syncToMainList)
 
         case .streamOnDesktop, .playOnPlayStation, .playOnXbox:
             return
@@ -871,13 +1034,14 @@ final class DiscordAutoQuestManager: ObservableObject {
         // 3. Tự động nhận thưởng khi hoàn tất
         if quest.isCompleted {
             completedInSession += 1
+            updateRunProgress(key: runKey, text: "Hoàn tất! Đang nhận thưởng...", fraction: 1.0, forceNowPlaying: true)
             addLog("✅ [\(username)] Hoàn tất \"\(quest.questName)\"! Đang nhận thưởng (\(quest.rewardLabel))...", level: .success)
             guard await ensureAutoQuestPermitAlive() else { return }
             do {
                 _ = try await api.claimReward(questId: quest.id)
                 quest.claimedAt = Date()
                 claimedInSession += 1
-                updateQuestInList(quest)
+                if syncToMainList { updateQuestInList(quest) }
                 addLog("🎁 [\(username)] Đã nhận thành công: \(quest.rewardLabel)!", level: .success)
             } catch {
                 addLog("⚠️ [\(username)] Đã xong Quest nhưng chưa tự claim được (\(error.localizedDescription)) — bạn có thể bấm Nhận Quà trong Discord hoặc thử lại.", level: .warning)
@@ -885,7 +1049,13 @@ final class DiscordAutoQuestManager: ObservableObject {
         }
     }
 
-    private func runWatchVideoQuest(_ quest: inout DiscordQuestItem, api: DiscordAutoQuestAPI, username: String) async {
+    private func runWatchVideoQuest(
+        _ quest: inout DiscordQuestItem,
+        api: DiscordAutoQuestAPI,
+        runKey: String,
+        username: String,
+        syncToMainList: Bool
+    ) async {
         let cfg = RemoteFeatureVault.shared.autoQuestConfig()
         let stepSec = max(1.0, cfg?.video_step_sec ?? 7.0)
         let thresholdSec = max(1.0, cfg?.video_threshold_sec ?? 7.0)
@@ -915,20 +1085,26 @@ final class DiscordAutoQuestManager: ObservableObject {
                     quest.applyUserStatus(statusObj)
                     currentProgress = max(quest.progressSeconds, min(target, nextTs))
                     quest.progressSeconds = currentProgress
-                    updateQuestInList(quest)
+                    if syncToMainList { updateQuestInList(quest) }
                     let pct = Int((quest.progressFraction * 100.0).rounded())
-                    activeProgressText = "Xem Video • \(Int(currentProgress))/\(Int(target))s (\(pct)%)"
-                    updateNowPlaying()
+                    updateRunProgress(
+                        key: runKey,
+                        text: "Xem Video • \(Int(currentProgress))/\(Int(target))s (\(pct)%)",
+                        fraction: quest.progressFraction
+                    )
                     if nextTs >= target || quest.completedAt != nil { break }
                 } catch {
-                    addLog("⚠️ [\(username)] Lỗi gửi video-progress: \(error.localizedDescription)", level: .warning)
+                    addLog("⚠️ [\(username)] Lỗi gửi video-progress (\(quest.questName)): \(error.localizedDescription)", level: .warning)
                     try? await Task.sleep(nanoseconds: 2_500_000_000)
                     continue
                 }
             } else {
                 let pct = Int((quest.progressFraction * 100.0).rounded())
-                activeProgressText = "Xem Video • \(Int(currentProgress))/\(Int(target))s (\(pct)%)"
-                updateNowPlaying()
+                updateRunProgress(
+                    key: runKey,
+                    text: "Xem Video • \(Int(currentProgress))/\(Int(target))s (\(pct)%)",
+                    fraction: quest.progressFraction
+                )
             }
 
             do { try await Task.sleep(nanoseconds: pollNs) } catch { return }
@@ -942,7 +1118,8 @@ final class DiscordAutoQuestManager: ObservableObject {
                 let statusObj = (resp["user_status"] as? [String: Any]) ?? resp
                 quest.applyUserStatus(statusObj)
                 quest.progressSeconds = target
-                updateQuestInList(quest)
+                if syncToMainList { updateQuestInList(quest) }
+                updateRunProgress(key: runKey, text: "Xem Video • \(Int(target))/\(Int(target))s (100%)", fraction: 1.0)
             }
         }
     }
@@ -950,9 +1127,11 @@ final class DiscordAutoQuestManager: ObservableObject {
     private func runHeartbeatQuest(
         _ quest: inout DiscordQuestItem,
         api: DiscordAutoQuestAPI,
+        runKey: String,
         username: String,
         appId: String?,
-        streamKey: String?
+        streamKey: String?,
+        syncToMainList: Bool
     ) async {
         let cfg = RemoteFeatureVault.shared.autoQuestConfig()
         let intervalMs = min(120_000, max(15_000, cfg?.heartbeat_interval_ms ?? 60_000))
@@ -976,14 +1155,18 @@ final class DiscordAutoQuestManager: ObservableObject {
                 consecutiveErr = 0
                 let statusObj = (resp["user_status"] as? [String: Any]) ?? resp
                 quest.applyUserStatus(statusObj)
-                updateQuestInList(quest)
+                if syncToMainList { updateQuestInList(quest) }
 
                 let pct = Int((quest.progressFraction * 100.0).rounded())
-                activeProgressText = "\(modeName) • \(Self.formatDuration(quest.effectiveProgress))/\(Self.formatDuration(quest.targetSeconds)) (\(pct)%)"
-                updateNowPlaying(force: true)
+                updateRunProgress(
+                    key: runKey,
+                    text: "\(modeName) • \(Self.formatDuration(quest.effectiveProgress))/\(Self.formatDuration(quest.targetSeconds)) (\(pct)%)",
+                    fraction: quest.progressFraction,
+                    forceNowPlaying: true
+                )
             } catch {
                 consecutiveErr += 1
-                addLog("⚠️ [\(username)] Lỗi heartbeat (\(consecutiveErr)): \(error.localizedDescription)", level: .warning)
+                addLog("⚠️ [\(username)] Lỗi heartbeat \"\(quest.questName)\" (\(consecutiveErr)): \(error.localizedDescription)", level: .warning)
                 if consecutiveErr >= 5 {
                     addLog("❌ [\(username)] Dừng Quest \"\(quest.questName)\" sau 5 lần lỗi liên tiếp.", level: .error)
                     return
@@ -996,10 +1179,11 @@ final class DiscordAutoQuestManager: ObservableObject {
             for remainingTick in stride(from: intervalSec, through: 1, by: -1) {
                 if isCancelled || Task.isCancelled { break }
                 let pct = Int((quest.progressFraction * 100.0).rounded())
-                activeProgressText = "\(modeName) • \(Self.formatDuration(quest.effectiveProgress))/\(Self.formatDuration(quest.targetSeconds)) (\(pct)%) • Nhịp sau \(remainingTick)s"
-                if remainingTick % 5 == 0 {
-                    updateNowPlaying()
-                }
+                updateRunProgress(
+                    key: runKey,
+                    text: "\(modeName) • \(Self.formatDuration(quest.effectiveProgress))/\(Self.formatDuration(quest.targetSeconds)) (\(pct)%) • Nhịp sau \(remainingTick)s",
+                    fraction: quest.progressFraction
+                )
                 do { try await Task.sleep(nanoseconds: 1_000_000_000) } catch { return }
             }
         }
@@ -1014,9 +1198,41 @@ final class DiscordAutoQuestManager: ObservableObject {
             ) {
                 let statusObj = (resp["user_status"] as? [String: Any]) ?? resp
                 quest.applyUserStatus(statusObj)
-                updateQuestInList(quest)
+                if syncToMainList { updateQuestInList(quest) }
+                updateRunProgress(key: runKey, text: "\(modeName) • Hoàn tất (100%)", fraction: 1.0, forceNowPlaying: true)
             }
         }
+    }
+
+    private func updateRunProgress(key: String, text: String, fraction: Double, forceNowPlaying: Bool = false) {
+        if var info = activeRuns[key] {
+            info.progressText = text
+            info.progressFraction = min(1.0, max(0.0, fraction))
+            activeRuns[key] = info
+        }
+        refreshAggregateStatus(forceNowPlaying: forceNowPlaying)
+    }
+
+    private func refreshAggregateStatus(forceNowPlaying: Bool = false) {
+        let runs = activeRunList
+        if runs.isEmpty {
+            if isRunning {
+                activeQuestTitle = "Đang đồng bộ nhiệm vụ..."
+                activeProgressText = completedInSession > 0 ? "Đã xong \(completedInSession) Quest" : "Đang kiểm tra Quest..."
+            }
+        } else if runs.count == 1, let only = runs.first {
+            activeQuestTitle = only.questName
+            activeAccountName = only.username
+            activeProgressText = only.progressText
+        } else {
+            let avgFrac = runs.reduce(0.0) { $0 + $1.progressFraction } / Double(runs.count)
+            let avgPct = Int((avgFrac * 100.0).rounded())
+            let uniqueUsers = Set(runs.map { $0.username }).count
+            activeQuestTitle = "Song song \(runs.count) Quest cùng lúc"
+            activeAccountName = uniqueUsers > 1 ? "\(uniqueUsers) tài khoản" : (runs.first?.username ?? activeAccountName)
+            activeProgressText = "Đang chạy \(runs.count) Quest • TB \(avgPct)% • Xong \(completedInSession)"
+        }
+        updateNowPlaying(force: forceNowPlaying)
     }
 
     private func updateQuestInList(_ updated: DiscordQuestItem) {
@@ -1048,7 +1264,7 @@ final class DiscordAutoQuestManager: ObservableObject {
         runTask?.cancel()
         runTask = nil
         isRunning = false
-        activeQuestId = nil
+        activeRuns.removeAll()
         activeQuestTitle = ""
         activeProgressText = ""
         BackgroundManager.shared.stop(tag: "autoQuest")
@@ -1320,9 +1536,17 @@ struct DiscordAutoQuestView: View {
                     manager.startAutoRun(app: app, singleQuestId: nil)
                 } label: {
                     HStack(spacing: 8) {
-                        Image(systemName: "play.fill")
-                        Text(manager.multiTokenMode ? "CHẠY AUTO QUEST CẢ DÀN" : "CHẠY TẤT CẢ QUEST")
-                            .font(.system(size: 15, weight: .heavy, design: .rounded))
+                        Image(systemName: "bolt.fill")
+                        Text(
+                            manager.multiTokenMode
+                                ? "CHẠY SONG SONG CẢ DÀN (\(selectedLiveCount) token)"
+                                : (manager.runnablePendingQuests.count > 0
+                                    ? "CHẠY TẤT CẢ CÙNG LÚC (\(manager.runnablePendingQuests.count) Quest)"
+                                    : "CHẠY TẤT CẢ QUEST CÙNG LÚC")
+                        )
+                            .font(.system(size: 14.5, weight: .heavy, design: .rounded))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                     }
                     .foregroundColor(.white)
                     .frame(maxWidth: .infinity)
@@ -1371,7 +1595,7 @@ struct DiscordAutoQuestView: View {
                 .disabled(manager.claimableQuests.isEmpty || manager.isRunning)
             }
 
-            Text("Hỗ trợ tự nhận & hoàn thành Xem Video (PC/Mobile), Chơi Game PC (60s/nhịp) và Activity — chạy nền 24/7 kể cả khi tắt màn hình.")
+            Text("Tự động nhận & chạy SONG SONG toàn bộ nhiệm vụ hỗ trợ cùng 1 lúc (Xem Video PC/Mobile, Chơi Game PC 60s/nhịp, Activity) — chạy nền 24/7 kể cả khi tắt màn hình.")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1380,7 +1604,7 @@ struct DiscordAutoQuestView: View {
     }
 
     private var activeRunnerBanner: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 ProgressView().scaleEffect(0.85).tint(.purple)
                 VStack(alignment: .leading, spacing: 2) {
@@ -1393,6 +1617,62 @@ struct DiscordAutoQuestView: View {
                         .lineLimit(2)
                 }
                 Spacer()
+                if manager.activeRunningCount > 1 {
+                    Text("\(manager.activeRunningCount) LUỒNG")
+                        .font(.system(size: 10, weight: .black, design: .rounded))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(StudioPalette.autoQuestGradient, in: Capsule())
+                }
+            }
+
+            if !manager.activeRunList.isEmpty {
+                VStack(spacing: 7) {
+                    ForEach(manager.activeRunList.prefix(10)) { run in
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                Text(run.questName)
+                                    .font(.caption.bold())
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                if manager.multiTokenMode {
+                                    Text("[\(run.username)]")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: 4)
+                                Text("\(Int((run.progressFraction * 100.0).rounded()))%")
+                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(.purple)
+                            }
+                            Text(run.progressText)
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            GeometryReader { geo in
+                                ZStack(alignment: .leading) {
+                                    Capsule()
+                                        .fill(Color.primary.opacity(0.08))
+                                        .frame(height: 4)
+                                    Capsule()
+                                        .fill(StudioPalette.autoQuestGradient)
+                                        .frame(width: max(0, geo.size.width * CGFloat(run.progressFraction)), height: 4)
+                                }
+                            }
+                            .frame(height: 4)
+                        }
+                        .padding(8)
+                        .background(Color(UIColor.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                    if manager.activeRunList.count > 10 {
+                        Text("+ \(manager.activeRunList.count - 10) Quest khác đang chạy song song...")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .trailing)
+                    }
+                }
             }
         }
         .studioCard()
@@ -1452,7 +1732,8 @@ struct DiscordAutoQuestView: View {
     }
 
     private func questRow(_ q: DiscordQuestItem) -> some View {
-        let isThisRunning = manager.isRunning && manager.activeQuestId == q.id
+        let runInfo = manager.activeRunInfo(for: q.id)
+        let isThisRunning = manager.isRunning && runInfo != nil
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 10) {
                 ZStack {
@@ -1511,6 +1792,14 @@ struct DiscordAutoQuestView: View {
                     Text("\(Int((q.progressFraction * 100.0).rounded()))%")
                         .font(.system(size: 10, weight: .bold, design: .monospaced))
                         .foregroundStyle(q.isCompleted ? .green : .purple)
+                }
+
+                if let live = runInfo, isThisRunning {
+                    Text(live.progressText)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.purple)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
         }
