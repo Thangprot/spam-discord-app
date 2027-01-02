@@ -27,7 +27,7 @@ enum NowPlayingFeature: String, CaseIterable, Identifiable, Hashable {
         case .music: return "Xả Nhạc VIP"
         case .treoVoice: return "Treo Voice 24/7"
         case .fakeGame: return "Fake Game 24/7"
-        case .spam: return "Spam Tin Nhắn"
+        case .spam: return "Treo Nhây / Ngôn"
         case .botNuke: return "Bot Nuke"
         case .userNuke: return "User Nuke"
         case .tokenCheck: return "Check Token"
@@ -191,6 +191,10 @@ enum NowPlayingArtworkFactory {
 enum StudioPalette {
     static let spamGradient = LinearGradient(
         colors: [Color(red: 0.28, green: 0.39, blue: 0.98), Color(red: 0.16, green: 0.67, blue: 0.96)],
+        startPoint: .topLeading, endPoint: .bottomTrailing
+    )
+    static let treoNgonGradient = LinearGradient(
+        colors: [Color(red: 0.49, green: 0.25, blue: 0.96), Color(red: 0.84, green: 0.24, blue: 0.68)],
         startPoint: .topLeading, endPoint: .bottomTrailing
     )
     static let tokenGradient = LinearGradient(

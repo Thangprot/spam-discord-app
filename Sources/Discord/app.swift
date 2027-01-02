@@ -638,6 +638,59 @@ struct Channel: Codable, Identifiable, Hashable {
 }
 struct ParsedMessage: Identifiable, Hashable { let id = UUID(); let body: String }
 
+enum SpamMode: String, CaseIterable, Identifiable, Hashable {
+    case treoNhay = "treo_nhay"
+    case treoNgon = "treo_ngon"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .treoNhay: return "Treo Nhây"
+        case .treoNgon: return "Treo Ngôn"
+        }
+    }
+
+    var shortBadge: String {
+        switch self {
+        case .treoNhay: return "NHÂY"
+        case .treoNgon: return "NGÔN"
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .treoNhay: return "paperplane.fill"
+        case .treoNgon: return "doc.text.fill"
+        }
+    }
+
+    var accentColors: [Color] {
+        switch self {
+        case .treoNhay:
+            return [Color(red: 0.28, green: 0.39, blue: 0.98), Color(red: 0.16, green: 0.67, blue: 0.96)]
+        case .treoNgon:
+            return [Color(red: 0.49, green: 0.25, blue: 0.96), Color(red: 0.84, green: 0.24, blue: 0.68)]
+        }
+    }
+
+    var tintColor: Color {
+        switch self {
+        case .treoNhay: return .indigo
+        case .treoNgon: return .purple
+        }
+    }
+}
+
+struct BuiltSpamMessage {
+    let content: String
+    let requestedLines: Int
+    let actualLines: Int
+    let scalarCount: Int
+    let maxChars: Int
+    let wasTruncated: Bool
+}
+
 struct BotInfo: Codable { let id, username: String; let discriminator, avatar: String?; let bot: Bool? }
 struct BotConfig: Codable {
     var token, username, userId: String
@@ -1768,6 +1821,21 @@ class AppState: ObservableObject {
     @Published var channels: [Channel] = []
     @Published var isLoading = false
     @Published var delaySeconds: Double = 2.0
+    @Published var spamMode: SpamMode = .treoNhay {
+        didSet {
+            if isSending { updateNowPlaying(force: true) }
+        }
+    }
+    @Published var treoNgonLineCount: Int = 10 {
+        didSet {
+            let clamped = max(1, min(200, treoNgonLineCount))
+            if treoNgonLineCount != clamped { treoNgonLineCount = clamped }
+            if isSending && spamMode == .treoNgon { updateNowPlaying(force: true) }
+        }
+    }
+    @Published var treoNgonLoop = true
+    @Published var treoNgonTagEveryLine = false
+    @Published var treoNgonNitroLimit = false
     @Published var useTag = true
     @Published var targetUserId = ""
     @Published var addPrefix = false
@@ -1780,6 +1848,8 @@ class AppState: ObservableObject {
     @Published var currentMessageStr = ""
     @Published var tokenSendCount: [UUID: Int] = [:]
     @Published var lastError: String?
+
+    var treoNgonMaxChars: Int { treoNgonNitroLimit ? 4000 : 2000 }
 
     private var isCancelled = false
     private var sendTask: Task<Void, Never>?
@@ -2776,10 +2846,98 @@ class AppState: ObservableObject {
         }
     }
 
+    /// Tạo nội dung gửi ra theo chế độ hiện tại (Treo Nhây: 1 dòng/tin; Treo Ngôn: nhân bản 1 dòng thành nhiều dòng trong 1 tin).
+    func buildOutgoingMessage(
+        for body: String,
+        mode: SpamMode? = nil,
+        maxCharsOverride: Int? = nil
+    ) -> BuiltSpamMessage {
+        let effectiveMode = mode ?? spamMode
+        let cleanTarget = targetUserId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasTag = useTag && !cleanTarget.isEmpty
+        let tagStr = hasTag ? "<@\(cleanTarget)>" : ""
+
+        var prefixStr = ""
+        if addPrefix { prefixStr += "> " }
+        if addSuffix { prefixStr += "# " }
+
+        if effectiveMode == .treoNhay {
+            var fc = prefixStr + body
+            if hasTag { fc += " " + tagStr }
+            let limit = max(1, maxCharsOverride ?? 2000)
+            return BuiltSpamMessage(
+                content: fc,
+                requestedLines: 1,
+                actualLines: 1,
+                scalarCount: fc.unicodeScalars.count,
+                maxChars: limit,
+                wasTruncated: false
+            )
+        }
+
+        // Treo Ngôn: mỗi dòng người dùng nhập là 1 tin riêng, nhân bản thành N dòng gửi trong 1 lần
+        let limit = max(1, maxCharsOverride ?? treoNgonMaxChars)
+        let requested = max(1, treoNgonLineCount)
+
+        let singleLine: String
+        let trailingTag: String
+        if hasTag && treoNgonTagEveryLine {
+            singleLine = prefixStr + body + " " + tagStr
+            trailingTag = ""
+        } else if hasTag {
+            singleLine = prefixStr + body
+            trailingTag = "\n" + tagStr
+        } else {
+            singleLine = prefixStr + body
+            trailingTag = ""
+        }
+
+        let trailingLen = trailingTag.unicodeScalars.count
+        let budget = limit - trailingLen
+        if budget <= 0 {
+            let fallback = String(String.UnicodeScalarView(singleLine.unicodeScalars.prefix(limit)))
+            return BuiltSpamMessage(
+                content: fallback,
+                requestedLines: requested,
+                actualLines: 1,
+                scalarCount: fallback.unicodeScalars.count,
+                maxChars: limit,
+                wasTruncated: true
+            )
+        }
+
+        let lineLen = singleLine.unicodeScalars.count
+        if lineLen > budget {
+            let trimmed = String(String.UnicodeScalarView(singleLine.unicodeScalars.prefix(budget)))
+            let finalContent = trimmed + trailingTag
+            return BuiltSpamMessage(
+                content: finalContent,
+                requestedLines: requested,
+                actualLines: 1,
+                scalarCount: finalContent.unicodeScalars.count,
+                maxChars: limit,
+                wasTruncated: true
+            )
+        }
+
+        let maxFit = max(1, (budget + 1) / (lineLen + 1))
+        let actualLines = min(requested, maxFit)
+        let joined = Array(repeating: singleLine, count: actualLines).joined(separator: "\n")
+        let finalContent = joined + trailingTag
+        return BuiltSpamMessage(
+            content: finalContent,
+            requestedLines: requested,
+            actualLines: actualLines,
+            scalarCount: finalContent.unicodeScalars.count,
+            maxChars: limit,
+            wasTruncated: actualLines < requested
+        )
+    }
+
     func startSending(channel: Channel) {
         let selectedTokens = tokens.filter { selectedTokenIds.contains($0.id) && $0.isValid }
         guard !selectedTokens.isEmpty, !messages.isEmpty else { return }
-        if useTag && targetUserId.isEmpty { return }
+        if useTag && targetUserId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return }
 
         isSending = true
         isPausedSending = false
@@ -2790,13 +2948,14 @@ class AppState: ObservableObject {
         tokenSendCount = Dictionary(uniqueKeysWithValues: selectedTokens.map { ($0.id, 0) })
         let channelId = channel.id
         let totalTokens = selectedTokens.count
+        let modeDetailPart = spamMode == .treoNgon ? " • \(treoNgonLineCount) dòng/tin" : ""
 
         BackgroundManager.shared.start(tag: "spam")
         NowPlayingHelper.shared.registerSession(
             NowPlayingSessionState(
                 feature: .spam,
-                title: "Spam • #\(channel.displayName)",
-                detail: "0 tin • \(totalTokens) token • Delay \(String(format: "%.1fs", delaySeconds))",
+                title: "\(spamMode.displayName) • #\(channel.displayName)",
+                detail: "0 tin\(modeDetailPart) • \(totalTokens) token • Delay \(String(format: "%.1fs", delaySeconds))",
                 controlsHint: "⏸ Tạm dừng/Tiếp tục • ◀◀/▶▶ Chỉnh Delay",
                 isPaused: false,
                 elapsedTime: 0,
@@ -2844,6 +3003,7 @@ class AppState: ObservableObject {
         var i = startIndex
         var consecutiveErrors = 0
         var perTokenTotal = 0
+        var perTokenMaxCharsOverride: Int? = nil
 
         while !isCancelled && !Task.isCancelled {
             if isPausedSending {
@@ -2851,6 +3011,9 @@ class AppState: ObservableObject {
                 continue
             }
             guard !messages.isEmpty else { break }
+
+            let isSinglePassTreoNgon = (spamMode == .treoNgon && !treoNgonLoop)
+            if isSinglePassTreoNgon && i >= messages.count { break }
 
             // Gia hạn chủ động permit .spam trước khi hết TTL 5 phút để treo hàng nghìn tin 24/7 không bao giờ bị chặn 403!
             if !RemoteFeatureVault.shared.hasValidPermit(for: .spam) {
@@ -2866,12 +3029,10 @@ class AppState: ObservableObject {
                 BackgroundManager.shared.ensureRunning()
             }
 
-            let m = messages[i % messages.count]
-            var p = ""
-            if addPrefix { p += "> " }
-            if addSuffix { p += "# " }
-            var fc = p + m.body
-            if useTag && !targetUserId.isEmpty { fc += " <@\(targetUserId)>" }
+            let msgIndex = isSinglePassTreoNgon ? i : (i % messages.count)
+            let m = messages[msgIndex]
+            let built = buildOutgoingMessage(for: m.body, maxCharsOverride: perTokenMaxCharsOverride)
+            let fc = built.content
 
             do {
                 try await client.sendMessage(channelId: channelId, content: fc)
@@ -2914,6 +3075,19 @@ class AppState: ObservableObject {
                     }
                 }
 
+                // Nếu token không có Nitro nhưng bật giới hạn 4000 ký tự -> Discord trả 400 -> tự hạ riêng token này về 2000 ký tự
+                if nsErr.code == 400 && spamMode == .treoNgon {
+                    let activeLimit = perTokenMaxCharsOverride ?? treoNgonMaxChars
+                    if activeLimit > 2000 {
+                        perTokenMaxCharsOverride = 2000
+                        lastError = "Token \(token.username) không hỗ trợ 4000 ký tự — tự hạ về 2000 ký tự và gửi tiếp."
+                        try? await Task.sleep(nanoseconds: 350_000_000)
+                        continue
+                    } else {
+                        lastError = "Discord từ chối nội dung (HTTP 400): \(nsErr.localizedDescription)"
+                    }
+                }
+
                 // Với mọi lỗi mạng thoáng qua (chuyển Wi-Fi/4G, timeout, 429 slowmode, 500/502/503 Cloudflare):
                 // Tạo lại kết nối mới và nghỉ ngắn rồi TIẾP TỤC SPAM 24/7 (tuyệt đối không thoát vòng lặp!)
                 if consecutiveErrors >= 3 {
@@ -2926,7 +3100,12 @@ class AppState: ObservableObject {
                 continue
             }
 
-            i = (i + step) % max(1, messages.count)
+            if isSinglePassTreoNgon {
+                i += step
+                if i >= messages.count { break }
+            } else {
+                i = (i + step) % max(1, messages.count)
+            }
             let floorSec = max(0.1, LiveUpdateManager.shared.minSpamDelaySec)
             let baseDelay = max(floorSec, delaySeconds)
             let d = max(floorSec, baseDelay + Double.random(in: -0.25...0.25) * baseDelay)
@@ -2966,11 +3145,12 @@ class AppState: ObservableObject {
         let now = Date()
         guard force || now.timeIntervalSince(lastNPUpdate) >= 0.5 else { return }
         lastNPUpdate = now
-        let titlePrefix = isPausedSending ? "Tạm dừng" : "Spam"
+        let titlePrefix = isPausedSending ? "Tạm dừng" : spamMode.displayName
+        let modeDetailPart = spamMode == .treoNgon ? " • \(treoNgonLineCount) dòng/tin" : ""
         NowPlayingHelper.shared.updateSession(
             .spam,
             title: "\(titlePrefix) • #\(activeSpamChannelName)",
-            detail: "\(totalSent) tin • \(selectedTokenIds.count) token • Delay \(String(format: "%.1fs", delaySeconds))",
+            detail: "\(totalSent) tin\(modeDetailPart) • \(selectedTokenIds.count) token • Delay \(String(format: "%.1fs", delaySeconds))",
             isPaused: isPausedSending
         )
     }

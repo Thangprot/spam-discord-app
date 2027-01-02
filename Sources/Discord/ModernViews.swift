@@ -2896,8 +2896,55 @@ struct AddTokenSheet: View {
 }
 
 // ==============================================================================
-// MARK: - SPAM STUDIO VIEWS (MODERN)
+// MARK: - SPAM STUDIO VIEWS (MODERN — TREO NHÂY & TREO NGÔN)
 // ==============================================================================
+private struct SpamModeSwitcher: View {
+    @Binding var mode: SpamMode
+    let isSending: Bool
+
+    var body: some View {
+        HStack(spacing: 6) {
+            modePill(.treoNhay)
+            modePill(.treoNgon)
+        }
+        .padding(4)
+        .background(Color(UIColor.secondarySystemGroupedBackground), in: Capsule())
+        .overlay(Capsule().stroke(Color.primary.opacity(0.08), lineWidth: 1))
+        .shadow(color: Color.black.opacity(0.06), radius: 8, y: 3)
+    }
+
+    private func modePill(_ target: SpamMode) -> some View {
+        let selected = (mode == target)
+        return Button {
+            withAnimation(.spring(response: 0.32, dampingFraction: 0.78)) {
+                mode = target
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: target.symbolName)
+                    .font(.system(size: 12, weight: .bold))
+                Text(target.displayName)
+                    .font(.system(size: 13, weight: .bold, design: .rounded))
+                if isSending && selected {
+                    Circle()
+                        .fill(Color.white)
+                        .frame(width: 7, height: 7)
+                }
+            }
+            .foregroundColor(selected ? .white : .secondary)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 9)
+            .background(
+                selected
+                    ? AnyShapeStyle(LinearGradient(colors: target.accentColors, startPoint: .leading, endPoint: .trailing))
+                    : AnyShapeStyle(Color.clear),
+                in: Capsule()
+            )
+        }
+        .buttonStyle(.plain)
+    }
+}
+
 struct SpamView: View {
     @EnvironmentObject var app: AppState
     var isActive: Bool = true
@@ -2910,33 +2957,48 @@ struct SpamView: View {
             : displayedGuilds.filter { $0.name.localizedCaseInsensitiveContains(searchText) }
     }
 
+    private var activeColors: [Color] { app.spamMode.accentColors }
+    private var activeTint: Color { app.spamMode.tintColor }
+
     var body: some View {
         NavigationStack {
             ZStack(alignment: .top) {
                 StudioAmbientBackdrop(
-                    topColor: Color(red: 0.28, green: 0.39, blue: 0.98),
-                    secondColor: Color(red: 0.16, green: 0.67, blue: 0.96)
+                    topColor: activeColors[0],
+                    secondColor: activeColors[1]
                 )
 
                 VStack(spacing: 0) {
+                    let spamBase = RemoteUIBundleVault.shared.tab(index: 0)?.header_title ?? ""
+                    let headerTitle = spamBase.isEmpty ? app.spamMode.displayName : "\(spamBase) • \(app.spamMode.displayName)"
+
                     StudioTopHeaderBar(
-                        icon: RemoteUIBundleVault.shared.tab(index: 0)?.icon ?? "paperplane.fill",
-                        title: RemoteUIBundleVault.shared.tab(index: 0)?.header_title ?? "",
+                        icon: app.spamMode == .treoNhay
+                            ? (RemoteUIBundleVault.shared.tab(index: 0)?.icon ?? "paperplane.fill")
+                            : app.spamMode.symbolName,
+                        title: headerTitle,
                         subtitle: "\(app.selectedTokenIds.count) token • \(app.multiGuilds.count) server chung",
                         isLive: app.isSending,
-                        liveText: app.isPausedSending ? "TẠM DỪNG • \(app.totalSent) TIN" : "ĐANG GỬI • \(app.totalSent) TIN",
-                        colors: [Color(red: 0.28, green: 0.39, blue: 0.98), Color(red: 0.16, green: 0.67, blue: 0.96)]
+                        liveText: app.isPausedSending
+                            ? "TẠM DỪNG • \(app.totalSent) TIN"
+                            : "\(app.spamMode.displayName.uppercased()) • \(app.totalSent) TIN",
+                        colors: activeColors
                     ) {
                         Button {
                             Task { await app.recomputeMultiGuilds(forceRefresh: true) }
                         } label: {
                             Image(systemName: "arrow.clockwise")
                                 .font(.system(size: 13, weight: .bold))
-                                .foregroundColor(.indigo)
+                                .foregroundColor(activeTint)
                                 .frame(width: 34, height: 34)
-                                .background(Color.indigo.opacity(0.14), in: Circle())
+                                .background(activeTint.opacity(0.14), in: Circle())
                         }
                     }
+
+                    SpamModeSwitcher(mode: $app.spamMode, isSending: app.isSending)
+                        .padding(.horizontal, 16)
+                        .padding(.top, 4)
+                        .padding(.bottom, 10)
 
                     if app.selectedTokenIds.isEmpty {
                         EmptyStateView(
@@ -2955,17 +3017,30 @@ struct SpamView: View {
                             VStack(spacing: 12) {
                                 StudioSearchBar(text: $searchText, placeholder: "Tìm kiếm Server...")
 
-                                if app.selectedTokenIds.count >= 2 {
+                                if app.spamMode == .treoNgon {
                                     HStack(spacing: 8) {
-                                        Image(systemName: "person.3.fill").foregroundStyle(.indigo)
-                                        Text("\(app.selectedTokenIds.count) token đồng bộ • \(app.multiGuilds.count) Server chung")
+                                        Image(systemName: "doc.text.fill").foregroundStyle(.purple)
+                                        Text("Treo Ngôn • Nhân bản mỗi dòng thành \(app.treoNgonLineCount) dòng và gửi trong 1 tin")
                                             .font(.caption.bold())
-                                            .foregroundStyle(.indigo)
+                                            .foregroundStyle(.purple)
                                         Spacer()
                                     }
                                     .padding(.horizontal, 12)
                                     .padding(.vertical, 9)
-                                    .background(Color.indigo.opacity(0.11), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                    .background(Color.purple.opacity(0.11), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                }
+
+                                if app.selectedTokenIds.count >= 2 {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: "person.3.fill").foregroundStyle(activeTint)
+                                        Text("\(app.selectedTokenIds.count) token đồng bộ • \(app.multiGuilds.count) Server chung")
+                                            .font(.caption.bold())
+                                            .foregroundStyle(activeTint)
+                                        Spacer()
+                                    }
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 9)
+                                    .background(activeTint.opacity(0.11), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                                 }
 
                                 if filtered.isEmpty {
@@ -3044,11 +3119,14 @@ struct ChannelListView: View {
         }
     }
 
+    private var activeColors: [Color] { app.spamMode.accentColors }
+    private var activeTint: Color { app.spamMode.tintColor }
+
     var body: some View {
         ZStack(alignment: .top) {
             StudioAmbientBackdrop(
-                topColor: Color(red: 0.28, green: 0.39, blue: 0.98),
-                secondColor: Color(red: 0.16, green: 0.67, blue: 0.96)
+                topColor: activeColors[0],
+                secondColor: activeColors[1]
             )
 
             if app.isLoading {
@@ -3075,9 +3153,9 @@ struct ChannelListView: View {
                                             HStack(spacing: 10) {
                                                 Image(systemName: c.type == 5 ? "megaphone.fill" : "number")
                                                     .font(.system(size: 13, weight: .bold))
-                                                    .foregroundColor(.indigo)
+                                                    .foregroundColor(activeTint)
                                                     .frame(width: 28, height: 28)
-                                                    .background(Color.indigo.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                                    .background(activeTint.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                                                 Text(c.displayName)
                                                     .font(.subheadline.weight(.semibold))
                                                     .foregroundStyle(.primary)
@@ -3122,234 +3200,52 @@ struct SendView: View {
     @EnvironmentObject var app: AppState
     let channel: Channel
     @State private var showImport = false
+    @State private var lineCountText = "10"
+    @FocusState private var isLineCountFocused: Bool
+
+    private var activeColors: [Color] { app.spamMode.accentColors }
+    private var activeTint: Color { app.spamMode.tintColor }
+    private var activeGradient: LinearGradient {
+        app.spamMode == .treoNhay ? StudioPalette.spamGradient : StudioPalette.treoNgonGradient
+    }
+
+    private var treoNgonSliderBinding: Binding<Double> {
+        Binding(
+            get: { Double(min(100, max(1, app.treoNgonLineCount))) },
+            set: { newVal in
+                isLineCountFocused = false
+                let rounded = max(1, min(100, Int(newVal.rounded())))
+                if app.treoNgonLineCount != rounded {
+                    app.treoNgonLineCount = rounded
+                }
+            }
+        )
+    }
 
     var body: some View {
         ZStack(alignment: .top) {
             StudioAmbientBackdrop(
-                topColor: Color(red: 0.28, green: 0.39, blue: 0.98),
-                secondColor: Color(red: 0.16, green: 0.67, blue: 0.96)
+                topColor: activeColors[0],
+                secondColor: activeColors[1]
             )
 
             ScrollView(showsIndicators: false) {
                 VStack(spacing: 16) {
-                    // Hero Channel Card
-                    HStack(spacing: 12) {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                                .fill(StudioPalette.spamGradient)
-                                .frame(width: 44, height: 44)
-                            Image(systemName: "number")
-                                .font(.system(size: 19, weight: .bold))
-                                .foregroundColor(.white)
-                        }
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(channel.displayName)
-                                .font(.system(size: 17, weight: .bold, design: .rounded))
-                                .lineLimit(1)
-                            Text("\(app.selectedTokenIds.count) token sẵn sàng • Điều khiển được trên Màn hình khóa")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                        Spacer()
+                    heroChannelCard
+
+                    SpamModeSwitcher(mode: $app.spamMode, isSending: app.isSending)
+
+                    if app.spamMode == .treoNgon {
+                        treoNgonConfigCard
                     }
-                    .studioCard()
 
-                    // Config Card
-                    VStack(alignment: .leading, spacing: 14) {
-                        Text("CẤU HÌNH GỬI TIN")
-                            .font(.caption2.bold())
-                            .foregroundStyle(.secondary)
+                    sendConfigCard
+                    messageEditorCard
 
-                        Toggle(isOn: $app.useTag) {
-                            Label("Tag User ID", systemImage: "at")
-                                .font(.subheadline.weight(.semibold))
-                        }
-                        .tint(.indigo)
-
-                        if app.useTag {
-                            HStack(spacing: 8) {
-                                Image(systemName: "person.fill").foregroundStyle(.secondary).font(.caption)
-                                TextField("Nhập User ID cần tag...", text: $app.targetUserId)
-                                    .keyboardType(.numberPad)
-                                    .font(.system(.subheadline, design: .monospaced))
-                            }
-                            .padding(11)
-                            .background(Color(UIColor.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                        }
-
-                        HStack(spacing: 10) {
-                            spamMiniToggle(title: "Tiền tố '>'", isOn: $app.addPrefix)
-                            spamMiniToggle(title: "Hậu tố '#'", isOn: $app.addSuffix)
-                        }
-
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack {
-                                Label("Tốc độ Delay", systemImage: "timer")
-                                    .font(.subheadline.weight(.semibold))
-                                Spacer()
-                                Text("\(String(format: "%.1f", app.delaySeconds))s")
-                                    .font(.system(size: 14, weight: .heavy, design: .monospaced))
-                                    .foregroundStyle(app.delaySeconds < 1.0 ? .red : .indigo)
-                            }
-                            StudioSmoothDoubleSlider(value: $app.delaySeconds, range: 0.1...5.0, step: 0.1, tint: .indigo)
-                            HStack(spacing: 6) {
-                                ForEach([0.5, 1.0, 2.0, 3.0], id: \.self) { val in
-                                    let active = abs(app.delaySeconds - val) < 0.05
-                                    Button { app.delaySeconds = val } label: {
-                                        Text("\(String(format: "%.1f", val))s")
-                                            .font(.caption2.bold())
-                                            .frame(maxWidth: .infinity)
-                                            .padding(.vertical, 6)
-                                            .background(active ? Color.indigo : Color(UIColor.tertiarySystemGroupedBackground), in: Capsule())
-                                            .foregroundColor(active ? .white : .primary)
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                        }
-                    }
-                    .studioCard()
-
-                    // Message Editor Card
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            Text("NỘI DUNG TIN NHẮN")
-                                .font(.caption2.bold())
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            if !app.messages.isEmpty {
-                                Text("\(app.messages.count) dòng")
-                                    .font(.system(size: 10, weight: .bold))
-                                    .foregroundColor(.green)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3)
-                                    .background(Color.green.opacity(0.14), in: Capsule())
-                            }
-                            Button { showImport = true } label: {
-                                Label("Import", systemImage: "doc.badge.plus")
-                                    .font(.caption.bold())
-                                    .foregroundColor(.indigo)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .background(Color.indigo.opacity(0.14), in: Capsule())
-                            }
-                        }
-
-                        ZStack(alignment: .topTrailing) {
-                            TextEditor(text: $app.inputText)
-                                .scrollContentBackground(.hidden)
-                                .frame(height: 110)
-                                .padding(10)
-                                .background(Color(UIColor.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                .onChange(of: app.inputText) { _ in app.parseDirectInput() }
-                            if !app.inputText.isEmpty {
-                                Button {
-                                    app.inputText = ""
-                                    app.parseDirectInput()
-                                } label: {
-                                    Image(systemName: "xmark.circle.fill")
-                                        .foregroundStyle(.secondary)
-                                        .padding(12)
-                                }
-                            }
-                        }
-                    }
-                    .studioCard()
-
-                    // Live Control or Start CTA
                     if app.isSending {
-                        VStack(spacing: 14) {
-                            HStack {
-                                Circle()
-                                    .fill(app.isPausedSending ? Color.orange : Color.green)
-                                    .frame(width: 10, height: 10)
-                                Text(app.isPausedSending ? "ĐANG TẠM DỪNG" : "ĐANG GỬI LIÊN TỤC")
-                                    .font(.subheadline.bold())
-                                    .foregroundStyle(app.isPausedSending ? .orange : .green)
-                                Spacer()
-                                Text("\(app.totalSent) tin")
-                                    .font(.system(size: 18, weight: .black, design: .rounded))
-                                    .foregroundStyle(.indigo)
-                                    .monospacedDigit()
-                            }
-
-                            if !app.currentMessageStr.isEmpty {
-                                Text(app.currentMessageStr)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(2)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(10)
-                                    .background(Color(UIColor.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            }
-
-                            if !app.tokenSendCount.isEmpty {
-                                VStack(spacing: 6) {
-                                    ForEach(Array(app.tokenSendCount.keys), id: \.self) { id in
-                                        if let t = app.tokens.first(where: { $0.id == id }) {
-                                            HStack {
-                                                Text(t.username).font(.caption.bold())
-                                                Spacer()
-                                                Text("\(app.tokenSendCount[id] ?? 0) tin")
-                                                    .font(.system(.caption, design: .monospaced).bold())
-                                                    .foregroundStyle(.indigo)
-                                            }
-                                        }
-                                    }
-                                }
-                                .padding(10)
-                                .background(Color(UIColor.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            }
-
-                            HStack(spacing: 10) {
-                                Button {
-                                    if app.isPausedSending { app.resumeSending() } else { app.pauseSending() }
-                                } label: {
-                                    Label(app.isPausedSending ? "Tiếp tục" : "Tạm dừng", systemImage: app.isPausedSending ? "play.fill" : "pause.fill")
-                                        .font(.subheadline.bold())
-                                        .foregroundColor(app.isPausedSending ? .green : .orange)
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 13)
-                                        .background((app.isPausedSending ? Color.green : Color.orange).opacity(0.16), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
-                                }
-
-                                Button(role: .destructive) {
-                                    app.stopSending()
-                                } label: {
-                                    Label("Dừng hẳn", systemImage: "stop.fill")
-                                        .font(.subheadline.bold())
-                                        .foregroundColor(.white)
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 13)
-                                        .background(Color.red, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
-                                }
-                            }
-                        }
-                        .studioCard()
+                        liveControlCard
                     } else {
-                        let canStart = !app.messages.isEmpty && !(app.useTag && app.targetUserId.isEmpty)
-                        Button {
-                            app.hideKeyboard()
-                            app.startSending(channel: channel)
-                        } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: "paperplane.fill")
-                                Text("BẮT ĐẦU SPAM")
-                                    .font(.system(size: 15, weight: .heavy, design: .rounded))
-                            }
-                            .foregroundColor(.white)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 16)
-                            .background(
-                                canStart
-                                    ? AnyShapeStyle(StudioPalette.spamGradient)
-                                    : AnyShapeStyle(Color.gray.opacity(0.5)),
-                                in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            )
-                            .shadow(color: canStart ? Color.indigo.opacity(0.35) : .clear, radius: 10, y: 5)
-                        }
-                        .disabled(!canStart)
+                        startActionButton
                     }
 
                     if let err = app.lastError {
@@ -3364,29 +3260,497 @@ struct SendView: View {
             }
             .scrollDismissesKeyboard(.interactively)
         }
-        .navigationTitle("Gửi Tin")
+        .navigationTitle(app.spamMode.displayName)
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            lineCountText = "\(app.treoNgonLineCount)"
+        }
+        .onChange(of: app.treoNgonLineCount) { newVal in
+            if !isLineCountFocused {
+                lineCountText = "\(newVal)"
+            }
+        }
+        .onChange(of: isLineCountFocused) { focused in
+            if !focused {
+                lineCountText = "\(app.treoNgonLineCount)"
+            }
+        }
         .sheet(isPresented: $showImport) {
             DocumentPicker(contentTypes: [.plainText, .text, .item]) { u in app.parseFile(url: u) }
         }
     }
 
-    private func spamMiniToggle(title: String, isOn: Binding<Bool>) -> some View {
+    private var heroChannelCard: some View {
+        HStack(spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .fill(activeGradient)
+                    .frame(width: 44, height: 44)
+                Image(systemName: app.spamMode == .treoNhay ? "number" : "doc.text.fill")
+                    .font(.system(size: 19, weight: .bold))
+                    .foregroundColor(.white)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(channel.displayName)
+                    .font(.system(size: 17, weight: .bold, design: .rounded))
+                    .lineLimit(1)
+                Text("\(app.selectedTokenIds.count) token sẵn sàng • Điều khiển được trên Màn hình khóa")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer()
+            Text(app.spamMode.shortBadge)
+                .font(.system(size: 10, weight: .black, design: .rounded))
+                .foregroundColor(.white)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(activeGradient, in: Capsule())
+        }
+        .studioCard()
+    }
+
+    private var treoNgonConfigCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("CẤU HÌNH TREO NGÔN")
+                    .font(.caption2.bold())
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text("1 TIN NHIỀU DÒNG")
+                    .font(.system(size: 10, weight: .heavy, design: .rounded))
+                    .foregroundColor(.purple)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Color.purple.opacity(0.14), in: Capsule())
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Label("Số dòng mỗi tin", systemImage: "text.justify.left")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+
+                    HStack(spacing: 6) {
+                        Button {
+                            isLineCountFocused = false
+                            app.treoNgonLineCount = max(1, app.treoNgonLineCount - 1)
+                        } label: {
+                            Image(systemName: "minus")
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundColor(.purple)
+                                .frame(width: 28, height: 28)
+                                .background(Color.purple.opacity(0.14), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+
+                        TextField("", text: $lineCountText)
+                            .keyboardType(.numberPad)
+                            .focused($isLineCountFocused)
+                            .multilineTextAlignment(.center)
+                            .font(.system(size: 14, weight: .heavy, design: .monospaced))
+                            .foregroundStyle(.purple)
+                            .frame(width: 50, height: 30)
+                            .background(Color.purple.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .onChange(of: lineCountText) { raw in
+                                let digits = raw.filter { $0.isNumber }
+                                if digits != raw {
+                                    lineCountText = digits
+                                    return
+                                }
+                                if let n = Int(digits), n >= 1 {
+                                    let clamped = min(200, n)
+                                    if app.treoNgonLineCount != clamped {
+                                        app.treoNgonLineCount = clamped
+                                    }
+                                    if clamped != n {
+                                        lineCountText = "\(clamped)"
+                                    }
+                                }
+                            }
+
+                        Button {
+                            isLineCountFocused = false
+                            app.treoNgonLineCount = min(200, app.treoNgonLineCount + 1)
+                        } label: {
+                            Image(systemName: "plus")
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundColor(.purple)
+                                .frame(width: 28, height: 28)
+                                .background(Color.purple.opacity(0.14), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                StudioSmoothDoubleSlider(value: treoNgonSliderBinding, range: 1...100, step: 1, tint: .purple)
+
+                HStack(spacing: 6) {
+                    ForEach([5, 10, 15, 20, 30, 50], id: \.self) { count in
+                        let active = app.treoNgonLineCount == count
+                        Button {
+                            isLineCountFocused = false
+                            app.treoNgonLineCount = count
+                        } label: {
+                            Text("\(count)")
+                                .font(.caption2.bold())
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
+                                .background(active ? Color.purple : Color(UIColor.tertiarySystemGroupedBackground), in: Capsule())
+                                .foregroundColor(active ? .white : .primary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            HStack(spacing: 10) {
+                spamMiniToggle(title: "Lặp liên tục 24/7", isOn: $app.treoNgonLoop, tint: .purple)
+                spamMiniToggle(title: "Nitro 4000 ký tự", isOn: $app.treoNgonNitroLimit, tint: .purple)
+            }
+
+            Text("Mỗi dòng văn bản nhập bên dưới là 1 tin nhắn riêng — tự nhân bản lên \(app.treoNgonLineCount) dòng và gửi trong 1 lần (tối đa \(app.treoNgonMaxChars) ký tự/tin).")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+        .studioCard()
+    }
+
+    private var sendConfigCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("CẤU HÌNH GỬI TIN")
+                .font(.caption2.bold())
+                .foregroundStyle(.secondary)
+
+            Toggle(isOn: $app.useTag) {
+                Label("Tag User ID", systemImage: "at")
+                    .font(.subheadline.weight(.semibold))
+            }
+            .tint(activeTint)
+
+            if app.useTag {
+                HStack(spacing: 8) {
+                    Image(systemName: "person.fill").foregroundStyle(.secondary).font(.caption)
+                    TextField("Nhập User ID cần tag...", text: $app.targetUserId)
+                        .keyboardType(.numberPad)
+                        .font(.system(.subheadline, design: .monospaced))
+                }
+                .padding(11)
+                .background(Color(UIColor.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+
+                if app.spamMode == .treoNgon {
+                    spamMiniToggle(
+                        title: "Tag ở mỗi dòng (tắt = gắn 1 lần cuối tin)",
+                        isOn: $app.treoNgonTagEveryLine,
+                        tint: .purple
+                    )
+                }
+            }
+
+            HStack(spacing: 10) {
+                spamMiniToggle(title: "Tiền tố '>'", isOn: $app.addPrefix, tint: activeTint)
+                spamMiniToggle(title: "Hậu tố '#'", isOn: $app.addSuffix, tint: activeTint)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Label("Tốc độ Delay", systemImage: "timer")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Text("\(String(format: "%.1f", app.delaySeconds))s")
+                        .font(.system(size: 14, weight: .heavy, design: .monospaced))
+                        .foregroundStyle(app.delaySeconds < 1.0 ? .red : activeTint)
+                }
+                StudioSmoothDoubleSlider(value: $app.delaySeconds, range: 0.1...5.0, step: 0.1, tint: activeTint)
+                HStack(spacing: 6) {
+                    ForEach([0.5, 1.0, 2.0, 3.0], id: \.self) { val in
+                        let active = abs(app.delaySeconds - val) < 0.05
+                        Button { app.delaySeconds = val } label: {
+                            Text("\(String(format: "%.1f", val))s")
+                                .font(.caption2.bold())
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
+                                .background(active ? activeTint : Color(UIColor.tertiarySystemGroupedBackground), in: Capsule())
+                                .foregroundColor(active ? .white : .primary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .studioCard()
+    }
+
+    private var messageEditorCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("NỘI DUNG TIN NHẮN")
+                    .font(.caption2.bold())
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if !app.messages.isEmpty {
+                    Text(app.spamMode == .treoNgon
+                         ? "\(app.messages.count) mẫu × \(app.treoNgonLineCount) dòng"
+                         : "\(app.messages.count) dòng")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(.green)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.green.opacity(0.14), in: Capsule())
+                }
+                Button { showImport = true } label: {
+                    Label("Import", systemImage: "doc.badge.plus")
+                        .font(.caption.bold())
+                        .foregroundColor(activeTint)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(activeTint.opacity(0.14), in: Capsule())
+                }
+            }
+
+            ZStack(alignment: .topTrailing) {
+                ZStack(alignment: .topLeading) {
+                    TextEditor(text: $app.inputText)
+                        .scrollContentBackground(.hidden)
+                        .frame(height: 110)
+                        .padding(10)
+                        .background(Color(UIColor.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .onChange(of: app.inputText) { _ in app.parseDirectInput() }
+
+                    if app.inputText.isEmpty {
+                        Text(app.spamMode == .treoNgon
+                             ? "Nhập mỗi dòng là 1 tin nhắn riêng...\nKhi gửi sẽ tự nhân bản thành \(app.treoNgonLineCount) dòng trong 1 tin."
+                             : "Nhập mỗi dòng là 1 tin nhắn (hoặc bấm Import file .txt)...")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary.opacity(0.65))
+                            .padding(.horizontal, 15)
+                            .padding(.vertical, 18)
+                            .allowsHitTesting(false)
+                    }
+                }
+
+                if !app.inputText.isEmpty {
+                    Button {
+                        app.inputText = ""
+                        app.parseDirectInput()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                            .padding(12)
+                    }
+                }
+            }
+
+            if app.spamMode == .treoNgon, let firstMsg = app.messages.first {
+                treoNgonPreviewBox(firstBody: firstMsg.body)
+            }
+        }
+        .studioCard()
+    }
+
+    @ViewBuilder
+    private func treoNgonPreviewBox(firstBody: String) -> some View {
+        let preview = app.buildOutgoingMessage(for: firstBody, mode: .treoNgon)
+        let previewLines = preview.content.components(separatedBy: "\n")
+        let maxShown = 5
+        let shownText = previewLines.prefix(maxShown).joined(separator: "\n")
+        let extraLines = max(0, previewLines.count - maxShown)
+        let truncatedCount = countTruncatedTreoNgonTemplates()
+
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Label("Xem trước tin #1", systemImage: "eye.fill")
+                    .font(.caption2.bold())
+                    .foregroundStyle(.purple)
+                Spacer()
+                Text("\(preview.actualLines) dòng • \(preview.scalarCount)/\(preview.maxChars) ký tự")
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundColor(preview.wasTruncated ? .orange : .purple)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background((preview.wasTruncated ? Color.orange : Color.purple).opacity(0.14), in: Capsule())
+            }
+
+            Text(extraLines > 0 ? "\(shownText)\n... (+\(extraLines) dòng nữa)" : shownText)
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(9)
+                .background(Color(UIColor.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+            if truncatedCount > 0 {
+                Text("⚠️ \(truncatedCount)/\(app.messages.count) mẫu vượt giới hạn \(app.treoNgonMaxChars) ký tự của Discord — app sẽ tự tối ưu số dòng vừa đủ để gửi không bị lỗi.")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+            }
+        }
+        .padding(.top, 2)
+    }
+
+    private var liveControlCard: some View {
+        VStack(spacing: 14) {
+            HStack {
+                Circle()
+                    .fill(app.isPausedSending ? Color.orange : Color.green)
+                    .frame(width: 10, height: 10)
+                Text(liveStatusHeadline)
+                    .font(.subheadline.bold())
+                    .foregroundStyle(app.isPausedSending ? .orange : .green)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                Spacer()
+                Text("\(app.totalSent) tin")
+                    .font(.system(size: 18, weight: .black, design: .rounded))
+                    .foregroundStyle(activeTint)
+                    .monospacedDigit()
+            }
+
+            if !app.currentMessageStr.isEmpty {
+                Text(app.currentMessageStr)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(app.spamMode == .treoNgon ? 4 : 2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+                    .background(Color(UIColor.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+
+            if !app.tokenSendCount.isEmpty {
+                VStack(spacing: 6) {
+                    ForEach(Array(app.tokenSendCount.keys), id: \.self) { id in
+                        if let t = app.tokens.first(where: { $0.id == id }) {
+                            HStack {
+                                Text(t.username).font(.caption.bold())
+                                Spacer()
+                                Text("\(app.tokenSendCount[id] ?? 0) tin")
+                                    .font(.system(.caption, design: .monospaced).bold())
+                                    .foregroundStyle(activeTint)
+                            }
+                        }
+                    }
+                }
+                .padding(10)
+                .background(Color(UIColor.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    if app.isPausedSending { app.resumeSending() } else { app.pauseSending() }
+                } label: {
+                    Label(app.isPausedSending ? "Tiếp tục" : "Tạm dừng", systemImage: app.isPausedSending ? "play.fill" : "pause.fill")
+                        .font(.subheadline.bold())
+                        .foregroundColor(app.isPausedSending ? .green : .orange)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 13)
+                        .background((app.isPausedSending ? Color.green : Color.orange).opacity(0.16), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                }
+
+                Button(role: .destructive) {
+                    app.stopSending()
+                } label: {
+                    Label("Dừng hẳn", systemImage: "stop.fill")
+                        .font(.subheadline.bold())
+                        .foregroundColor(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 13)
+                        .background(Color.red, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                }
+            }
+        }
+        .studioCard()
+    }
+
+    private var liveStatusHeadline: String {
+        if app.isPausedSending {
+            return "ĐANG TẠM DỪNG (\(app.spamMode.displayName.uppercased()))"
+        }
+        if app.spamMode == .treoNgon {
+            return app.treoNgonLoop
+                ? "ĐANG TREO NGÔN • \(app.treoNgonLineCount) DÒNG/TIN"
+                : "ĐANG GỬI NGÔN 1 LƯỢT • \(app.treoNgonLineCount) DÒNG/TIN"
+        }
+        return "ĐANG TREO NHÂY LIÊN TỤC"
+    }
+
+    private var startActionButton: some View {
+        let trimmedTarget = app.targetUserId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let canStart = !app.messages.isEmpty && !(app.useTag && trimmedTarget.isEmpty)
+        let buttonTitle: String = {
+            if app.spamMode == .treoNhay {
+                return "BẮT ĐẦU TREO NHÂY"
+            }
+            return app.treoNgonLoop
+                ? "BẮT ĐẦU TREO NGÔN (\(app.treoNgonLineCount) DÒNG)"
+                : "GỬI NGÔN 1 LƯỢT (\(app.treoNgonLineCount) DÒNG)"
+        }()
+
+        return Button {
+            isLineCountFocused = false
+            app.hideKeyboard()
+            app.startSending(channel: channel)
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: app.spamMode.symbolName)
+                Text(buttonTitle)
+                    .font(.system(size: 15, weight: .heavy, design: .rounded))
+            }
+            .foregroundColor(.white)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 16)
+            .background(
+                canStart
+                    ? AnyShapeStyle(activeGradient)
+                    : AnyShapeStyle(Color.gray.opacity(0.5)),
+                in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+            )
+            .shadow(color: canStart ? activeTint.opacity(0.35) : .clear, radius: 10, y: 5)
+        }
+        .disabled(!canStart)
+    }
+
+    private func countTruncatedTreoNgonTemplates() -> Int {
+        let limit = app.treoNgonMaxChars
+        let requested = max(1, app.treoNgonLineCount)
+        let cleanTarget = app.targetUserId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasTag = app.useTag && !cleanTarget.isEmpty
+        let tagLen = hasTag ? (cleanTarget.unicodeScalars.count + 3) : 0
+        let prefixLen = (app.addPrefix ? 2 : 0) + (app.addSuffix ? 2 : 0)
+        let trailingLen = (hasTag && !app.treoNgonTagEveryLine) ? (1 + tagLen) : 0
+        let perLineExtra = prefixLen + ((hasTag && app.treoNgonTagEveryLine) ? (1 + tagLen) : 0)
+        let budget = limit - trailingLen
+        guard budget > 0 else { return app.messages.count }
+
+        var count = 0
+        for msg in app.messages {
+            let lineLen = perLineExtra + msg.body.unicodeScalars.count
+            if lineLen > budget {
+                count += 1
+            } else {
+                let maxFit = max(1, (budget + 1) / (lineLen + 1))
+                if requested > maxFit { count += 1 }
+            }
+        }
+        return count
+    }
+
+    private func spamMiniToggle(title: String, isOn: Binding<Bool>, tint: Color = .indigo) -> some View {
         Button {
             withAnimation(.easeInOut(duration: 0.18)) { isOn.wrappedValue.toggle() }
         } label: {
             HStack {
-                Text(title).font(.caption.bold())
+                Text(title)
+                    .font(.caption.bold())
+                    .multilineTextAlignment(.leading)
                 Spacer()
                 Image(systemName: isOn.wrappedValue ? "checkmark.circle.fill" : "circle")
-                    .foregroundColor(isOn.wrappedValue ? .indigo : .secondary)
+                    .foregroundColor(isOn.wrappedValue ? tint : .secondary)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
-            .background(isOn.wrappedValue ? Color.indigo.opacity(0.14) : Color(UIColor.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .background(isOn.wrappedValue ? tint.opacity(0.14) : Color(UIColor.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .stroke(isOn.wrappedValue ? Color.indigo.opacity(0.4) : Color.clear, lineWidth: 1)
+                    .stroke(isOn.wrappedValue ? tint.opacity(0.4) : Color.clear, lineWidth: 1)
             )
         }
         .buttonStyle(.plain)
