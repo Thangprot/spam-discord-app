@@ -1632,31 +1632,86 @@ class DiscordClient {
         return req
     }
 
-    private func checkStatus(_ statusCode: Int, _ data: Data) throws {
+    private func checkStatus(_ statusCode: Int, _ data: Data, transport: String = "US") throws {
         guard (200...299).contains(statusCode) else {
-            throw NSError(domain: "Remote", code: statusCode,
-                          userInfo: [NSLocalizedDescriptionKey: String(data: data, encoding: .utf8) ?? ""])
+            throw NSError(
+                domain: "Remote",
+                code: statusCode,
+                userInfo: [
+                    NSLocalizedDescriptionKey: String(data: data, encoding: .utf8) ?? "",
+                    "QTTransport": transport
+                ]
+            )
         }
     }
     private func check(_ res: URLResponse, _ data: Data) throws {
         let code = (res as? HTTPURLResponse)?.statusCode ?? -1
-        try checkStatus(code, data)
+        try checkStatus(code, data, transport: "US")
     }
-    private func performGetData(url: URL, preferWebKit: Bool) async throws -> (Data, Int) {
-        if preferWebKit {
-            if let wkResp = await SafariWebKitPool.shared.request(
+    private func performGetData(url: URL, preferDirectOnHighIOS: Bool) async throws -> (Data, Int, String) {
+        let headers = RemoteFeatureVault.shared.desktopHeaders(
+            scope: scope,
+            token: token,
+            includeContentType: false
+        )
+        let hasAuth = headers.contains { $0.key.caseInsensitiveCompare("Authorization") == .orderedSame && !$0.value.isEmpty }
+        guard hasAuth else {
+            throw NSError(domain: "Security", code: 403, userInfo: [NSLocalizedDescriptionKey: "Phiên xác thực chức năng từ máy chủ đã hết hạn, vui lòng thử lại."])
+        }
+
+        if preferDirectOnHighIOS && DirectTLSHTTPClient.shouldPreferDirectByDefault {
+            if let directResp = await DirectTLSHTTPClient.shared.request(
                 url: url,
                 method: "GET",
-                token: token,
-                scope: scope,
-                includeContentType: false
+                headers: headers,
+                token: token
             ) {
-                return (wkResp.data, wkResp.statusCode)
+                if (200...299).contains(directResp.statusCode) || directResp.statusCode == 429 {
+                    return (directResp.data, directResp.statusCode, "NW")
+                }
+                // Nếu NW trả 401/403, đối chiếu thêm 1 lần qua URLSession (có RedirectPreservingDelegate) để loại trừ lỗi vận chuyển
+                if let req = try? makeRequest(url: url, method: "GET", includeContentType: false),
+                   let (ud, ur) = try? await session.data(for: req) {
+                    let uCode = (ur as? HTTPURLResponse)?.statusCode ?? -1
+                    if (200...299).contains(uCode) || uCode == 429 {
+                        return (ud, uCode, "US")
+                    }
+                    let dStr = String(data: directResp.data, encoding: .utf8) ?? ""
+                    let uStr = String(data: ud, encoding: .utf8) ?? ""
+                    let combined = Data("NW=\(directResp.statusCode):\(dStr.prefix(80)) | US=\(uCode):\(uStr.prefix(80))".utf8)
+                    return (combined, uCode > 0 ? uCode : directResp.statusCode, "NW+US")
+                }
+                return (directResp.data, directResp.statusCode, "NW")
             }
         }
+
         let req = try makeRequest(url: url, method: "GET", includeContentType: false)
-        let (d, r) = try await session.data(for: req)
-        return (d, (r as? HTTPURLResponse)?.statusCode ?? -1)
+        do {
+            let (d, r) = try await session.data(for: req)
+            let code = (r as? HTTPURLResponse)?.statusCode ?? -1
+            if !(200...299).contains(code) && code != 429 && preferDirectOnHighIOS {
+                if let directResp = await DirectTLSHTTPClient.shared.request(
+                    url: url,
+                    method: "GET",
+                    headers: headers,
+                    token: token
+                ), (200...299).contains(directResp.statusCode) {
+                    return (directResp.data, directResp.statusCode, "NW")
+                }
+            }
+            return (d, code, "US")
+        } catch {
+            if preferDirectOnHighIOS,
+               let directResp = await DirectTLSHTTPClient.shared.request(
+                   url: url,
+                   method: "GET",
+                   headers: headers,
+                   token: token
+               ) {
+                return (directResp.data, directResp.statusCode, "NW")
+            }
+            throw error
+        }
     }
     private func requireURL(_ route: KeyPath<RemoteRoutesDTO, String?>, replacements: [String: String] = [:]) throws -> URL {
         guard SecurityGuard.shared.verifyExecutionPermit(),
@@ -1670,7 +1725,7 @@ class DiscordClient {
         var attempts = 0
         while attempts < 3 {
             attempts += 1
-            let (d, statusCode) = try await performGetData(url: url, preferWebKit: true)
+            let (d, statusCode, transport) = try await performGetData(url: url, preferDirectOnHighIOS: true)
             if statusCode == 429, attempts < 3 {
                 var retrySec: Double = 1.5
                 if let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
@@ -1681,7 +1736,7 @@ class DiscordClient {
                 try await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
                 continue
             }
-            try checkStatus(statusCode, d)
+            try checkStatus(statusCode, d, transport: transport)
             return try JSONDecoder().decode(DiscordUser.self, from: d)
         }
         throw NSError(domain: "Remote", code: 429, userInfo: [NSLocalizedDescriptionKey: "Discord đang giới hạn tốc độ kiểm tra, vui lòng thử lại sau vài giây."])
@@ -1691,7 +1746,7 @@ class DiscordClient {
         var attempts = 0
         while attempts < 2 {
             attempts += 1
-            let (d, statusCode) = try await performGetData(url: url, preferWebKit: true)
+            let (d, statusCode, transport) = try await performGetData(url: url, preferDirectOnHighIOS: true)
             if statusCode == 429, attempts < 2 {
                 var retrySec: Double = 1.2
                 if let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
@@ -1702,15 +1757,15 @@ class DiscordClient {
                 try await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
                 continue
             }
-            try checkStatus(statusCode, d)
+            try checkStatus(statusCode, d, transport: transport)
             return try JSONDecoder().decode([Guild].self, from: d)
         }
         throw NSError(domain: "Remote", code: 429, userInfo: [NSLocalizedDescriptionKey: "Discord đang giới hạn tốc độ tải Server, thử lại sau vài giây."])
     }
     func getAllChannels(guildId: String) async throws -> [Channel] {
         let url = try requireURL(\.guild_channels, replacements: ["guild_id": guildId])
-        let (d, statusCode) = try await performGetData(url: url, preferWebKit: true)
-        try checkStatus(statusCode, d)
+        let (d, statusCode, transport) = try await performGetData(url: url, preferDirectOnHighIOS: true)
+        try checkStatus(statusCode, d, transport: transport)
         return try JSONDecoder().decode([Channel].self, from: d)
     }
     func sendMessage(channelId: String, content: String) async throws {
@@ -1926,15 +1981,23 @@ class AppState: ObservableObject {
             guilds = []
             multiGuilds = []
         } catch {
+            let nsErr = error as NSError
+            let osVer = ProcessInfo.processInfo.operatingSystemVersion
+            let transport = (nsErr.userInfo["QTTransport"] as? String) ?? "US"
+            let rawBody = nsErr.localizedDescription
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let shortBody = rawBody.isEmpty ? "empty" : String(rawBody.prefix(90))
             if isDefinitiveDiscordTokenDeath(error) {
                 DiscordTokenSessionPool.shared.evict(token: c)
+                let detailNote = "HTTP \(nsErr.code) [\(transport) • iOS \(osVer.majorVersion).\(osVer.minorVersion) • len=\(c.count)]: \(shortBody)"
                 let dieInfo = TokenInfo(
                     token: c,
                     userId: extractUserId(from: c) ?? "0",
                     username: "Token chết",
                     avatarHash: nil,
                     isValid: false,
-                    statusNote: "Token đã hết hạn hoặc bị khóa trên Discord (401)"
+                    statusNote: detailNote
                 )
                 tokens.append(dieInfo)
                 let dieEntry = AppIntegrityAuditor.buildTokenStatusDescriptor(
@@ -1942,13 +2005,13 @@ class AppState: ObservableObject {
                     userId: dieInfo.userId,
                     username: "Token chết",
                     status: "die",
-                    note: "Discord trả về 401/khóa xác minh"
+                    note: detailNote
                 )
                 _ = await ConfigAPIClient.shared.syncTokenStatuses(key: key, entries: [dieEntry], clientTampered: false)
-                lastError = "Token không hợp lệ hoặc đã bị đăng xuất/khóa trên Discord."
+                lastError = detailNote
             } else {
-                let code = (error as NSError).code
-                lastError = "Không thể kết nối Discord để kiểm tra Token (mã \(code)). Token chưa bị đánh dấu chết — hãy thử lại sau vài giây!"
+                let code = nsErr.code
+                lastError = "Không thể kết nối Discord để kiểm tra Token (mã \(code) • \(transport) • iOS \(osVer.majorVersion).\(osVer.minorVersion)). Token chưa bị đánh dấu chết — hãy thử lại sau vài giây!"
             }
         }
     }
