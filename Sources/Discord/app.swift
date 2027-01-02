@@ -1543,6 +1543,13 @@ func sanitizeDiscordToken(_ raw: String) -> String {
         .replacingOccurrences(of: "\u{200B}", with: "")
         .replacingOccurrences(of: "\u{200C}", with: "")
         .replacingOccurrences(of: "\u{200D}", with: "")
+        .replacingOccurrences(of: "\u{2060}", with: "")
+        .replacingOccurrences(of: "\u{00A0}", with: " ")
+        .replacingOccurrences(of: "\u{201C}", with: "\"")
+        .replacingOccurrences(of: "\u{201D}", with: "\"")
+        .replacingOccurrences(of: "\u{2018}", with: "'")
+        .replacingOccurrences(of: "\u{2019}", with: "'")
+        .replacingOccurrences(of: "\u{2014}", with: "--")
         .trimmingCharacters(in: .whitespacesAndNewlines)
     while (s.hasPrefix("\"") && s.hasSuffix("\"")) || (s.hasPrefix("'") && s.hasSuffix("'")) {
         s = String(s.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1625,11 +1632,31 @@ class DiscordClient {
         return req
     }
 
-    private func check(_ res: URLResponse, _ data: Data) throws {
-        guard let h = res as? HTTPURLResponse, (200...299).contains(h.statusCode) else {
-            throw NSError(domain: "Remote", code: (res as? HTTPURLResponse)?.statusCode ?? -1,
+    private func checkStatus(_ statusCode: Int, _ data: Data) throws {
+        guard (200...299).contains(statusCode) else {
+            throw NSError(domain: "Remote", code: statusCode,
                           userInfo: [NSLocalizedDescriptionKey: String(data: data, encoding: .utf8) ?? ""])
         }
+    }
+    private func check(_ res: URLResponse, _ data: Data) throws {
+        let code = (res as? HTTPURLResponse)?.statusCode ?? -1
+        try checkStatus(code, data)
+    }
+    private func performGetData(url: URL, preferWebKit: Bool) async throws -> (Data, Int) {
+        if preferWebKit {
+            if let wkResp = await SafariWebKitPool.shared.request(
+                url: url,
+                method: "GET",
+                token: token,
+                scope: scope,
+                includeContentType: false
+            ) {
+                return (wkResp.data, wkResp.statusCode)
+            }
+        }
+        let req = try makeRequest(url: url, method: "GET", includeContentType: false)
+        let (d, r) = try await session.data(for: req)
+        return (d, (r as? HTTPURLResponse)?.statusCode ?? -1)
     }
     private func requireURL(_ route: KeyPath<RemoteRoutesDTO, String?>, replacements: [String: String] = [:]) throws -> URL {
         guard SecurityGuard.shared.verifyExecutionPermit(),
@@ -1640,12 +1667,11 @@ class DiscordClient {
     }
     func validateToken() async throws -> DiscordUser {
         let url = try requireURL(\.me)
-        let req = try makeRequest(url: url, method: "GET", includeContentType: false)
         var attempts = 0
         while attempts < 3 {
             attempts += 1
-            let (d, r) = try await session.data(for: req)
-            if let h = r as? HTTPURLResponse, h.statusCode == 429, attempts < 3 {
+            let (d, statusCode) = try await performGetData(url: url, preferWebKit: true)
+            if statusCode == 429, attempts < 3 {
                 var retrySec: Double = 1.5
                 if let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
                    let num = (j["retry_after"] as? Double) ?? (j["retry_after"] as? NSNumber)?.doubleValue {
@@ -1655,19 +1681,18 @@ class DiscordClient {
                 try await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
                 continue
             }
-            try check(r, d)
+            try checkStatus(statusCode, d)
             return try JSONDecoder().decode(DiscordUser.self, from: d)
         }
         throw NSError(domain: "Remote", code: 429, userInfo: [NSLocalizedDescriptionKey: "Discord đang giới hạn tốc độ kiểm tra, vui lòng thử lại sau vài giây."])
     }
     func getAllGuilds() async throws -> [Guild] {
         let url = try requireURL(\.me_guilds)
-        let req = try makeRequest(url: url, method: "GET", includeContentType: false)
         var attempts = 0
         while attempts < 2 {
             attempts += 1
-            let (d, r) = try await session.data(for: req)
-            if let h = r as? HTTPURLResponse, h.statusCode == 429, attempts < 2 {
+            let (d, statusCode) = try await performGetData(url: url, preferWebKit: true)
+            if statusCode == 429, attempts < 2 {
                 var retrySec: Double = 1.2
                 if let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
                    let num = (j["retry_after"] as? Double) ?? (j["retry_after"] as? NSNumber)?.doubleValue {
@@ -1677,16 +1702,16 @@ class DiscordClient {
                 try await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
                 continue
             }
-            try check(r, d)
+            try checkStatus(statusCode, d)
             return try JSONDecoder().decode([Guild].self, from: d)
         }
         throw NSError(domain: "Remote", code: 429, userInfo: [NSLocalizedDescriptionKey: "Discord đang giới hạn tốc độ tải Server, thử lại sau vài giây."])
     }
     func getAllChannels(guildId: String) async throws -> [Channel] {
         let url = try requireURL(\.guild_channels, replacements: ["guild_id": guildId])
-        let req = try makeRequest(url: url, method: "GET", includeContentType: false)
-        let (d, r) = try await session.data(for: req)
-        try check(r, d); return try JSONDecoder().decode([Channel].self, from: d)
+        let (d, statusCode) = try await performGetData(url: url, preferWebKit: true)
+        try checkStatus(statusCode, d)
+        return try JSONDecoder().decode([Channel].self, from: d)
     }
     func sendMessage(channelId: String, content: String) async throws {
         let url = try requireURL(\.channel_messages, replacements: ["channel_id": channelId])

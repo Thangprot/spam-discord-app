@@ -4,6 +4,7 @@ import CFNetwork
 import Darwin
 import MachO
 import UIKit
+import WebKit
 
 // ==============================================================================
 // MARK: - FEATURE SCOPES (YÊU CẦU XÁC THỰC KEY TRÊN SERVER CHO TỪNG CHỨC NĂNG)
@@ -873,6 +874,37 @@ final class RemoteFeatureVault {
         return out
     }
 
+    var safariDesktopUserAgent: String {
+        return Self.safeSafariUA
+    }
+
+    func originURLString(scope: FeatureScope) -> String? {
+        guard let raw = validConfig(for: scope)?.origin?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else { return nil }
+        return raw.hasSuffix("/") ? String(raw.dropLast()) : raw
+    }
+
+    func refererPath(scope: FeatureScope) -> String {
+        if let raw = validConfig(for: scope)?.referer?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let u = URL(string: raw),
+           !u.path.isEmpty {
+            return u.path
+        }
+        return "/channels/@me"
+    }
+
+    /// Bộ header tối giản dùng cho `fetch()` bên trong WKWebView thật (để WebKit tự gắn User-Agent, Cookie, Referer, Origin, Sec-Fetch-* chuẩn Safari theo đúng phiên bản iOS).
+    func webKitFetchHeaders(scope: FeatureScope, token: String, includeContentType: Bool = false) -> [String: String] {
+        guard let cfg = validConfig(for: scope), let h = cfg.headers else { return [:] }
+        var out: [String: String] = [:]
+        if let k = h.auth { out[k] = token }
+        if includeContentType, let k = h.content_type, let v = h.json_mime { out[k] = v }
+        if let k = h.super_props, let v = unifiedSuperPropertiesBase64(from: cfg), !v.isEmpty { out[k] = v }
+        if let k = h.locale_key, let v = h.locale_val, !v.isEmpty { out[k] = v }
+        if let k = h.tz_key, let tz = resolvedTimezone(from: h) { out[k] = tz }
+        return out
+    }
+
     func desktopHeaders(scope: FeatureScope, token: String, includeContentType: Bool = false) -> [String: String] {
         return buildUnifiedSafariHeaders(scope: scope, token: token, includeContentType: includeContentType)
     }
@@ -1184,6 +1216,33 @@ final class DiscordTokenSessionPool: @unchecked Sendable {
         oldSession?.finishTasksAndInvalidate()
     }
 
+    func importCookies(_ cookies: [HTTPCookie], for rawToken: String) {
+        guard !cookies.isEmpty else { return }
+        let key = tokenHash(rawToken)
+        lock.lock()
+        let entry = getOrCreateEntryLocked(for: key)
+        let st = entry.cookiesIsolated ? entry.cookieStorage : nil
+        lock.unlock()
+        if let storage = st {
+            for cookie in cookies {
+                storage.setCookie(cookie)
+            }
+        }
+    }
+
+    func exportCookies(for rawToken: String) -> [HTTPCookie] {
+        let key = tokenHash(rawToken)
+        lock.lock()
+        let st = entries[key]?.cookiesIsolated == true ? entries[key]?.cookieStorage : nil
+        lock.unlock()
+        return st?.cookies ?? []
+    }
+
+    func hasSessionCookies(for rawToken: String) -> Bool {
+        let cookies = exportCookies(for: rawToken)
+        return cookies.contains { $0.name == "__dcfduid" || $0.name == "__sdcfduid" }
+    }
+
     func evict(token rawToken: String) {
         let key = tokenHash(rawToken)
         var removed: PoolEntry?
@@ -1195,6 +1254,9 @@ final class DiscordTokenSessionPool: @unchecked Sendable {
                 for c in st.cookies ?? [] { st.deleteCookie(c) }
             }
             entry.restSession.invalidateAndCancel()
+        }
+        Task { @MainActor in
+            SafariWebKitPool.shared.evict(tokenKey: key)
         }
     }
 
@@ -1209,6 +1271,378 @@ final class DiscordTokenSessionPool: @unchecked Sendable {
                 for c in st.cookies ?? [] { st.deleteCookie(c) }
             }
             entry.restSession.invalidateAndCancel()
+        }
+        Task { @MainActor in
+            SafariWebKitPool.shared.evictAll()
+        }
+    }
+}
+
+// ==============================================================================
+// MARK: - REAL SAFARI WEBKIT TRANSPORT POOL (KHẮC PHỤC LỖI DIE TOKEN TRÊN iOS 17 / 18 / 26)
+// ==============================================================================
+// Trên iOS 17 / 18 / 26, Apple thay đổi TLS ClientHello (PQ X25519MLKEM768) + HTTP/2 + HTTP/3 của
+// URLSession (CFNetwork). Thực thi REST kiểm tra Token / tải Server / tải Kênh qua chính động cơ
+// WebKit (WKWebView) thật với WKWebsiteDataStore.nonPersistent() cô lập theo từng Token giúp:
+// - 100% TLS JA4, HTTP/2, HTTP/3, Sec-Fetch-*, Referer và Cookie (__dcfduid/__sdcfduid/_cfuvid)
+//   là của trình duyệt Apple Safari thật trên đúng phiên bản iOS của máy!
+// - Đồng bộ ngược cookie thật vào DiscordTokenSessionPool cho các kết nối Gateway WebSocket sau đó.
+
+@MainActor
+private final class WebKitNavBridge: NSObject, WKNavigationDelegate {
+    private var continuation: CheckedContinuation<Void, Error>?
+    private var navGeneration: UInt64 = 0
+    var onProcessTerminated: (() -> Void)?
+
+    func waitForNavigation(timeoutSeconds: Double = 10.0, start: () -> Void) async throws {
+        if let prev = continuation {
+            continuation = nil
+            prev.resume(throwing: CancellationError())
+        }
+        navGeneration &+= 1
+        let gen = navGeneration
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            self.continuation = cont
+            start()
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+                guard let self = self, self.navGeneration == gen, let pending = self.continuation else { return }
+                self.continuation = nil
+                pending.resume(throwing: NSError(
+                    domain: "WebKit",
+                    code: -1001,
+                    userInfo: [NSLocalizedDescriptionKey: "WebKit navigation timeout"]
+                ))
+            }
+        }
+    }
+
+    private func finish(_ result: Result<Void, Error>) {
+        guard let cont = continuation else { return }
+        continuation = nil
+        cont.resume(with: result)
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        finish(.success(()))
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        finish(.failure(error))
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        finish(.failure(error))
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        finish(.failure(NSError(
+            domain: "WebKit",
+            code: -1005,
+            userInfo: [NSLocalizedDescriptionKey: "WebKit WebContent terminated"]
+        )))
+        onProcessTerminated?()
+    }
+}
+
+struct SafariWebKitHTTPResponse: Sendable {
+    let statusCode: Int
+    let data: Data
+}
+
+@MainActor
+final class SafariWebKitPool {
+    static let shared = SafariWebKitPool()
+
+    private final class Context {
+        let key: String
+        let dataStore: WKWebsiteDataStore
+        let webView: WKWebView
+        let navBridge: WebKitNavBridge
+        var bootstrappedOrigin: String?
+        var warmedUpCookies: Bool = false
+        var isBusy: Bool = false
+        var lastUsedAt: Date = Date()
+
+        init(key: String, dataStore: WKWebsiteDataStore, webView: WKWebView, navBridge: WebKitNavBridge) {
+            self.key = key
+            self.dataStore = dataStore
+            self.webView = webView
+            self.navBridge = navBridge
+        }
+    }
+
+    private var contexts: [String: Context] = [:]
+    private let maxActiveContexts = 2
+
+    private init() {}
+
+    private func tokenKey(for rawToken: String) -> String {
+        let clean = sanitizeDiscordToken(rawToken)
+        let digest = SHA256.hash(data: Data(clean.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func activeKeyWindow() -> UIWindow? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let activeScene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
+        return activeScene?.windows.first(where: { $0.isKeyWindow }) ?? activeScene?.windows.first
+    }
+
+    private func attachHiddenIfNeeded(_ webView: WKWebView) {
+        guard webView.superview == nil, let win = activeKeyWindow() else { return }
+        webView.frame = CGRect(x: -8, y: -8, width: 2, height: 2)
+        webView.alpha = 0.01
+        webView.isUserInteractionEnabled = false
+        webView.isHidden = false
+        win.addSubview(webView)
+    }
+
+    private func tearDownContext(_ ctx: Context) {
+        ctx.webView.stopLoading()
+        ctx.webView.navigationDelegate = nil
+        ctx.webView.removeFromSuperview()
+    }
+
+    private func evictOldestIfNeeded(excluding keepKey: String) {
+        while contexts.count >= maxActiveContexts {
+            let candidates = contexts.values.filter { $0.key != keepKey && !$0.isBusy }
+            guard let oldest = candidates.min(by: { $0.lastUsedAt < $1.lastUsedAt }) else { break }
+            contexts.removeValue(forKey: oldest.key)
+            tearDownContext(oldest)
+        }
+    }
+
+    func evict(tokenKey key: String) {
+        if let ctx = contexts.removeValue(forKey: key) {
+            tearDownContext(ctx)
+        }
+    }
+
+    func evictAll() {
+        let all = Array(contexts.values)
+        contexts.removeAll()
+        for ctx in all {
+            tearDownContext(ctx)
+        }
+    }
+
+    private final class OnceGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var fired = false
+        func tryEnter() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if fired { return false }
+            fired = true
+            return true
+        }
+    }
+
+    private func seedCookies(_ cookies: [HTTPCookie], into store: WKHTTPCookieStore) async {
+        for cookie in cookies {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                let gate = OnceGate()
+                store.setCookie(cookie) {
+                    if gate.tryEnter() {
+                        cont.resume()
+                    }
+                }
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 1_200_000_000)
+                    if gate.tryEnter() {
+                        cont.resume()
+                    }
+                }
+            }
+        }
+    }
+
+    private func readCookies(from store: WKHTTPCookieStore) async -> [HTTPCookie] {
+        await withCheckedContinuation { (cont: CheckedContinuation<[HTTPCookie], Never>) in
+            let gate = OnceGate()
+            store.getAllCookies { cookies in
+                if gate.tryEnter() {
+                    cont.resume(returning: cookies)
+                }
+            }
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                if gate.tryEnter() {
+                    cont.resume(returning: [])
+                }
+            }
+        }
+    }
+
+    private func acquireContext(for rawToken: String) async -> Context {
+        let key = tokenKey(for: rawToken)
+        if let existing = contexts[key] {
+            existing.lastUsedAt = Date()
+            attachHiddenIfNeeded(existing.webView)
+            return existing
+        }
+
+        evictOldestIfNeeded(excluding: key)
+
+        let dataStore = WKWebsiteDataStore.nonPersistent()
+        let cfg = WKWebViewConfiguration()
+        cfg.websiteDataStore = dataStore
+        cfg.defaultWebpagePreferences.preferredContentMode = .desktop
+        cfg.defaultWebpagePreferences.allowsContentJavaScript = true
+
+        let wv = WKWebView(frame: CGRect(x: -8, y: -8, width: 2, height: 2), configuration: cfg)
+        wv.customUserAgent = RemoteFeatureVault.shared.safariDesktopUserAgent
+        wv.isOpaque = false
+        wv.backgroundColor = .clear
+
+        let bridge = WebKitNavBridge()
+        wv.navigationDelegate = bridge
+
+        let ctx = Context(key: key, dataStore: dataStore, webView: wv, navBridge: bridge)
+        ctx.warmedUpCookies = DiscordTokenSessionPool.shared.hasSessionCookies(for: rawToken)
+        bridge.onProcessTerminated = { [weak self] in
+            self?.evict(tokenKey: key)
+        }
+
+        attachHiddenIfNeeded(wv)
+        contexts[key] = ctx
+
+        let savedCookies = DiscordTokenSessionPool.shared.exportCookies(for: rawToken)
+        if !savedCookies.isEmpty {
+            await seedCookies(savedCookies, into: dataStore.httpCookieStore)
+        }
+
+        return ctx
+    }
+
+    /// Thực thi request HTTPS cùng origin thông qua WKWebView thật (Safari WebKit engine).
+    /// Trả về `nil` nếu ứng dụng đang chạy nền hoặc WebKit không khả dụng để tầng gọi fallback sang URLSession.
+    func request(
+        url: URL,
+        method: String = "GET",
+        token: String,
+        scope: FeatureScope,
+        includeContentType: Bool = false,
+        bodyString: String? = nil
+    ) async -> SafariWebKitHTTPResponse? {
+        guard UIApplication.shared.applicationState != .background else { return nil }
+        let cleanTok = sanitizeDiscordToken(token)
+        guard !cleanTok.isEmpty,
+              let origin = RemoteFeatureVault.shared.originURLString(scope: scope),
+              let bootstrapURL = URL(string: "\(origin)/robots.txt"),
+              url.host?.lowercased() == bootstrapURL.host?.lowercased() else { return nil }
+
+        let fetchHeaders = RemoteFeatureVault.shared.webKitFetchHeaders(
+            scope: scope,
+            token: cleanTok,
+            includeContentType: includeContentType
+        )
+        let hasAuth = fetchHeaders.contains { $0.key.caseInsensitiveCompare("Authorization") == .orderedSame && !$0.value.isEmpty }
+        guard hasAuth else { return nil }
+
+        let ctx = await acquireContext(for: cleanTok)
+
+        // Tuần tự hóa nếu cùng 1 token có nhiều tác vụ WebKit song song (tránh đè navigation/cookie)
+        var waitTicks = 0
+        while ctx.isBusy && waitTicks < 80 {
+            waitTicks += 1
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        if ctx.isBusy { return nil }
+
+        ctx.isBusy = true
+        ctx.lastUsedAt = Date()
+        defer {
+            ctx.isBusy = false
+            ctx.lastUsedAt = Date()
+        }
+
+        attachHiddenIfNeeded(ctx.webView)
+
+        if ctx.bootstrappedOrigin != origin {
+            do {
+                var navReq = URLRequest(url: bootstrapURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+                navReq.httpMethod = "GET"
+                try await ctx.navBridge.waitForNavigation(timeoutSeconds: 10.0) {
+                    _ = ctx.webView.load(navReq)
+                }
+                ctx.bootstrappedOrigin = origin
+            } catch {
+                evict(tokenKey: ctx.key)
+                return nil
+            }
+        }
+
+        let needWarmup = !ctx.warmedUpCookies && !DiscordTokenSessionPool.shared.hasSessionCookies(for: cleanTok)
+        let refPath = RemoteFeatureVault.shared.refererPath(scope: scope)
+        let jsBody = """
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 14000);
+        try {
+          if (refPath && typeof history !== "undefined" && history.replaceState) {
+            try { history.replaceState(null, "", refPath); } catch (_) {}
+          }
+          if (doWarmup) {
+            try {
+              await fetch("/login", { method: "GET", credentials: "include", signal: ctrl.signal });
+              await new Promise(r => setTimeout(r, 180 + Math.floor(Math.random() * 160)));
+            } catch (_) {}
+          }
+          const opts = {
+            method: method,
+            credentials: "include",
+            mode: "same-origin",
+            cache: "no-store",
+            headers: headers,
+            signal: ctrl.signal
+          };
+          if (bodyStr && bodyStr.length > 0) {
+            opts.body = bodyStr;
+          }
+          const resp = await fetch(url, opts);
+          const text = await resp.text();
+          return { status: resp.status, body: text };
+        } finally {
+          clearTimeout(timer);
+        }
+        """
+
+        let jsArgs: [String: Any] = [
+            "url": url.absoluteString,
+            "method": method,
+            "headers": fetchHeaders,
+            "bodyStr": bodyString ?? "",
+            "doWarmup": needWarmup,
+            "refPath": refPath
+        ]
+
+        do {
+            let rawResult = try await ctx.webView.callAsyncJavaScript(
+                jsBody,
+                arguments: jsArgs,
+                in: nil,
+                contentWorld: .page
+            )
+            let cookies = await readCookies(from: ctx.dataStore.httpCookieStore)
+            if !cookies.isEmpty {
+                DiscordTokenSessionPool.shared.importCookies(cookies, for: cleanTok)
+                if cookies.contains(where: { $0.name == "__dcfduid" || $0.name == "__sdcfduid" }) {
+                    ctx.warmedUpCookies = true
+                }
+            }
+            if let dict = rawResult as? [String: Any],
+               let status = (dict["status"] as? Int) ?? (dict["status"] as? NSNumber)?.intValue {
+                let bodyText = (dict["body"] as? String) ?? ""
+                return SafariWebKitHTTPResponse(statusCode: status, data: Data(bodyText.utf8))
+            }
+            return nil
+        } catch {
+            let cookies = await readCookies(from: ctx.dataStore.httpCookieStore)
+            if !cookies.isEmpty {
+                DiscordTokenSessionPool.shared.importCookies(cookies, for: cleanTok)
+            }
+            return nil
         }
     }
 }
