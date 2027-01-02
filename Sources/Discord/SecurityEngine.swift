@@ -757,6 +757,51 @@ final class RemoteFeatureVault {
         return URL(string: "\(cleanBase)/experiments")
     }
 
+    func gatewayDiscoveryURL(scope: FeatureScope) -> URL? {
+        guard let cfg = validConfig(for: scope),
+              let base = cfg.api_base, !base.isEmpty else { return nil }
+        let cleanBase = base.hasSuffix("/") ? String(base.dropLast()) : base
+        return URL(string: "\(cleanBase)/gateway")
+    }
+
+    func anyAvailableGatewayURL(preferred scope: FeatureScope) -> URL? {
+        if let direct = gatewayURL(scope: scope) {
+            return direct
+        }
+        guard SecurityGuard.shared.verifyExecutionPermit() else { return nil }
+        lock.lock()
+        let now = Date().timeIntervalSince1970
+        let foundRaw = _scopes.values.first(where: { entry in
+            entry.exp + 900.0 > now && !(entry.config.gateway_url ?? "").isEmpty
+        })?.config.gateway_url
+        lock.unlock()
+        if let raw = foundRaw, let u = URL(string: raw) {
+            return u
+        }
+        return nil
+    }
+
+    func discordOriginString(scope: FeatureScope) -> String? {
+        guard let raw = validConfig(for: scope)?.origin?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else { return nil }
+        return raw.hasSuffix("/") ? String(raw.dropLast()) : raw
+    }
+
+    func discordAppURL(scope: FeatureScope) -> URL? {
+        if let rawRef = validConfig(for: scope)?.referer?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawRef.isEmpty,
+           let u = URL(string: rawRef) {
+            return u
+        }
+        guard let origin = discordOriginString(scope: scope) else { return nil }
+        return URL(string: "\(origin)/channels/@me")
+    }
+
+    func discordLoginURL(scope: FeatureScope) -> URL? {
+        guard let origin = discordOriginString(scope: scope) else { return nil }
+        return URL(string: "\(origin)/login")
+    }
+
     func jsonContentTypeHeader(scope: FeatureScope) -> (name: String, value: String)? {
         guard let cfg = validConfig(for: scope),
               let h = cfg.headers,
@@ -765,17 +810,140 @@ final class RemoteFeatureVault {
         return (k, v)
     }
 
-    // MARK: - Native Discord iOS Identity (Khớp 100% Apple CFNetwork TLS / HTTP/2 thật trên mọi bản iOS 16 / 17 / 18 / 26 / 27 & ESign / KSign / TrollStore)
+    // MARK: - Live Captured Real Discord WebKit Profile (Đồng bộ 1:1 từ chính JS Discord thật trên iPhone đang chạy)
 
-    private static func cCharTupleToString(_ tuple: Any) -> String {
-        var bytes: [UInt8] = []
-        for child in Mirror(reflecting: tuple).children {
-            guard let v = child.value as? Int8 else { continue }
-            if v == 0 { break }
-            bytes.append(UInt8(bitPattern: v))
-        }
-        return String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    struct CapturedWebClientProfile: Codable {
+        let iosVersion: String
+        let userAgent: String
+        let superPropertiesBase64: String
+        let gatewayCapabilities: Int?
+        let origin: String?
+        let referer: String?
+        let locale: String?
+        let timezone: String?
+        let fromHttpHeader: Bool?
+        let capturedAt: Double
     }
+
+    private static let capturedWebProfileKey = "QT_CapturedWebProfile_v2"
+    private var _capturedWebProfile: CapturedWebClientProfile? = nil
+    private var _didLoadCapturedWebProfile = false
+
+    private func decodeBase64JSONObject(_ b64: String) -> [String: Any]? {
+        let trimmed = b64.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let data: Data?
+        if let d = Data(base64Encoded: trimmed) {
+            data = d
+        } else {
+            var norm = trimmed.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+            let rem = norm.count % 4
+            if rem > 0 { norm += String(repeating: "=", count: 4 - rem) }
+            data = Data(base64Encoded: norm)
+        }
+        guard let raw = data else { return nil }
+        return try? JSONSerialization.jsonObject(with: raw) as? [String: Any]
+    }
+
+    /// Chuẩn hóa X-Super-Properties bắt được từ Discord Web thật:
+    /// - Nếu lấy dự phòng từ Gateway IDENTIFY, loại bỏ các trường chỉ dành cho WS (`is_fast_connect`, `gateway_connect_reasons`).
+    /// - Giữ nguyên toàn bộ `client_build_number`, `browser_version`, `browser_user_agent` thật của máy iPhone hiện tại.
+    private func sanitizeCapturedSuperProperties(_ rawBase64: String, fromHttpHeader: Bool) -> String? {
+        guard var obj = decodeBase64JSONObject(rawBase64),
+              obj["browser"] != nil || obj["client_build_number"] != nil else { return nil }
+        if fromHttpHeader {
+            if let mods = obj["has_client_mods"] as? Bool, mods == true {
+                obj["has_client_mods"] = false
+                if let d = try? JSONSerialization.data(withJSONObject: obj) {
+                    return d.base64EncodedString()
+                }
+            }
+            return rawBase64
+        }
+        obj.removeValue(forKey: "is_fast_connect")
+        obj.removeValue(forKey: "gateway_connect_reasons")
+        obj["has_client_mods"] = false
+        guard let d = try? JSONSerialization.data(withJSONObject: obj) else {
+            return rawBase64
+        }
+        return d.base64EncodedString()
+    }
+
+    func recordCapturedWebProfile(
+        userAgent: String,
+        superPropsBase64: String?,
+        gatewayCapabilities: Int?,
+        origin: String?,
+        referer: String?,
+        locale: String? = nil,
+        timezone: String? = nil,
+        fromHttpHeader: Bool = true
+    ) {
+        let cleanUA = userAgent.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawSP = (superPropsBase64 ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanUA.isEmpty,
+              !rawSP.isEmpty,
+              let cleanSP = sanitizeCapturedSuperProperties(rawSP, fromHttpHeader: fromHttpHeader) else { return }
+
+        lock.lock()
+        let prev = _capturedWebProfile
+        // Nếu đã có X-Super-Properties chuẩn từ HTTP header của cùng phiên iOS, không để bản WS ghi đè ngược lại
+        let finalSP: String
+        let finalFromHttp: Bool
+        if !fromHttpHeader, let existing = prev, existing.iosVersion == Self.realIOSVersion, existing.fromHttpHeader == true {
+            finalSP = existing.superPropertiesBase64
+            finalFromHttp = true
+        } else {
+            finalSP = cleanSP
+            finalFromHttp = fromHttpHeader
+        }
+        let resolvedCaps: Int? = {
+            if let c = gatewayCapabilities, c >= 16381 { return c }
+            if let p = prev?.gatewayCapabilities, p >= 16381 { return p }
+            return nil
+        }()
+        let cleanLoc = locale?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanTz = timezone?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let profile = CapturedWebClientProfile(
+            iosVersion: Self.realIOSVersion,
+            userAgent: cleanUA,
+            superPropertiesBase64: finalSP,
+            gatewayCapabilities: resolvedCaps,
+            origin: origin?.trimmingCharacters(in: .whitespacesAndNewlines),
+            referer: referer?.trimmingCharacters(in: .whitespacesAndNewlines),
+            locale: (cleanLoc?.isEmpty == false) ? cleanLoc : prev?.locale,
+            timezone: (cleanTz?.isEmpty == false) ? cleanTz : prev?.timezone,
+            fromHttpHeader: finalFromHttp,
+            capturedAt: Date().timeIntervalSince1970
+        )
+        _capturedWebProfile = profile
+        _didLoadCapturedWebProfile = true
+        lock.unlock()
+
+        if let encoded = try? JSONEncoder().encode(profile) {
+            UserDefaults.standard.set(encoded, forKey: Self.capturedWebProfileKey)
+        }
+    }
+
+    func currentCapturedWebProfile() -> CapturedWebClientProfile? {
+        lock.lock()
+        if !_didLoadCapturedWebProfile {
+            _didLoadCapturedWebProfile = true
+            if let data = UserDefaults.standard.data(forKey: Self.capturedWebProfileKey),
+               let saved = try? JSONDecoder().decode(CapturedWebClientProfile.self, from: data),
+               saved.iosVersion == Self.realIOSVersion,
+               !saved.userAgent.isEmpty,
+               !saved.superPropertiesBase64.isEmpty {
+                _capturedWebProfile = saved
+            }
+        }
+        let prof = _capturedWebProfile
+        lock.unlock()
+        return prof
+    }
+
+    // MARK: - Unified Apple WebKit Safari Desktop Identity (Đồng nhất 1:1 với WKWebView .desktop trên iOS 16 / 17 / 18 / 26 / 27)
+    // Không nhảy nền tảng giữa "Discord iOS" và "Safari Desktop" — mọi phiên WebView, REST & Gateway dùng chung 1 danh tính Safari thật của đúng phiên bản iOS.
 
     private static let realIOSVersion: String = {
         let v = ProcessInfo.processInfo.operatingSystemVersion
@@ -785,90 +953,62 @@ final class RemoteFeatureVault {
         return "\(v.majorVersion).\(v.minorVersion)"
     }()
 
-    private static let realCFNetworkVersion: String = {
-        if let ver = Bundle(identifier: "com.apple.CFNetwork")?.infoDictionary?["CFBundleVersion"] as? String {
-            let clean = ver.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !clean.isEmpty { return clean }
-        }
-        let maj = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
-        if maj <= 16 { return "1410.0.3" }
-        if maj == 17 { return "1498.700.2" }
-        if maj == 18 { return "1568.300.101" }
-        return "3826.400.120"
+    private static let matchedSafariVersion: String = {
+        let v = ProcessInfo.processInfo.operatingSystemVersion
+        let maj = max(16, v.majorVersion)
+        let min = max(0, v.minorVersion)
+        return "\(maj).\(min)"
     }()
 
-    private static let realDarwinVersion: String = {
-        var info = utsname()
-        if uname(&info) == 0 {
-            let rel = cCharTupleToString(info.release)
-            if !rel.isEmpty { return rel }
-        }
-        let maj = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
-        if maj <= 16 { return "22.6.0" }
-        if maj == 17 { return "23.6.0" }
-        if maj == 18 { return "24.3.0" }
-        return "25.2.0"
-    }()
+    private static let fallbackSafariDesktopUA: String =
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/\(matchedSafariVersion) Safari/605.1.15"
 
-    private static let realDeviceModelIdentifier: String = {
-        var info = utsname()
-        if uname(&info) == 0 {
-            let mach = cCharTupleToString(info.machine)
-            if mach.hasPrefix("iPhone") || mach.hasPrefix("iPad") {
-                return mach
-            }
-        }
-        return "iPhone16,2"
-    }()
-
-    private static let iosClientVersion = "359.1"
-    private static let iosClientBuildNumber = 112450
+    private static let fallbackWebBuildNumber = 492850
     private static let safeGatewayCapabilities = 30717
 
-    private static let nativeIOSUserAgent: String =
-        "Discord/\(iosClientBuildNumber) CFNetwork/\(realCFNetworkVersion) Darwin/\(realDarwinVersion)"
-
-    /// Sinh UUID IDFV ổn định theo từng Token (cố định xuyên suốt REST + Gateway + mọi lần mở app, không trùng giữa nhiều tài khoản).
-    private static func stableVendorUUID(for rawToken: String) -> String {
-        let clean = sanitizeDiscordToken(rawToken)
-        let seed = clean.isEmpty ? "QT_IOS_DEFAULT_DEVICE" : "QT_IOS_IDFV_V1|\(clean)"
-        var bytes = Array(SHA256.hash(data: Data(seed.utf8)).prefix(16))
-        bytes[6] = (bytes[6] & 0x0F) | 0x40
-        bytes[8] = (bytes[8] & 0x3F) | 0x80
-        let hex = bytes.map { String(format: "%02X", $0) }.joined()
-        let p1 = hex.prefix(8)
-        let p2 = hex.dropFirst(8).prefix(4)
-        let p3 = hex.dropFirst(12).prefix(4)
-        let p4 = hex.dropFirst(16).prefix(4)
-        let p5 = hex.dropFirst(20).prefix(12)
-        return "\(p1)-\(p2)-\(p3)-\(p4)-\(p5)"
+    private func resolvedWebBuildNumber(from cfg: RemoteConfigDTO) -> Int {
+        for rawB64 in [cfg.super_properties_desktop, cfg.super_properties_mobile] {
+            if let b64 = rawB64,
+               let obj = decodeBase64JSONObject(b64),
+               let bn = (obj["client_build_number"] as? Int) ?? (obj["client_build_number"] as? NSNumber)?.intValue,
+               bn >= Self.fallbackWebBuildNumber {
+                return bn
+            }
+        }
+        return Self.fallbackWebBuildNumber
     }
 
-    /// Trả về User-Agent chuẩn Discord iOS khớp 1:1 với Apple CFNetwork & Darwin kernel thật đang chạy trên iPhone.
+    /// Trả về User-Agent Safari Desktop khớp đúng thế hệ Apple WebKit / CFNetwork trên máy iPhone đang chạy.
     private func unifiedUserAgent(from cfg: RemoteConfigDTO) -> String {
         _ = cfg
-        return Self.nativeIOSUserAgent
+        if let live = currentCapturedWebProfile(), !live.userAgent.isEmpty {
+            return live.userAgent
+        }
+        return Self.fallbackSafariDesktopUA
     }
 
-    /// Tạo đầy đủ trường Super Properties chuẩn Discord iOS thật (khớp 1:1 giữa REST X-Super-Properties và Gateway Op 2 IDENTIFY).
+    /// Tạo đầy đủ trường Super Properties chuẩn Safari Desktop (khớp 1:1 giữa WKWebView .desktop, REST và Gateway Op 2 IDENTIFY).
     private func unifiedSuperPropertiesDict(from cfg: RemoteConfigDTO, token: String) -> [String: Any] {
+        _ = token
         let localeVal = cfg.headers?.locale_val?.trimmingCharacters(in: .whitespacesAndNewlines)
         let locale = (localeVal?.isEmpty == false) ? localeVal! : "en-US"
+        let ua = Self.fallbackSafariDesktopUA
 
         return [
-            "os": "iOS",
-            "browser": "Discord iOS",
-            "device": Self.realDeviceModelIdentifier,
+            "os": "Mac OS X",
+            "browser": "Safari",
+            "device": "",
             "system_locale": locale,
             "has_client_mods": false,
-            "client_version": Self.iosClientVersion,
+            "browser_user_agent": ua,
+            "browser_version": Self.matchedSafariVersion,
+            "os_version": "10.15.7",
+            "referrer": "",
+            "referring_domain": "",
+            "referrer_current": "",
+            "referring_domain_current": "",
             "release_channel": "stable",
-            "device_vendor_id": Self.stableVendorUUID(for: token),
-            "design_id": 2,
-            "browser_user_agent": "",
-            "browser_version": "",
-            "os_version": Self.realIOSVersion,
-            "client_build_number": Self.iosClientBuildNumber,
+            "client_build_number": resolvedWebBuildNumber(from: cfg),
             "client_event_source": NSNull()
         ]
     }
@@ -876,7 +1016,7 @@ final class RemoteFeatureVault {
     private func unifiedSuperPropertiesBase64(from cfg: RemoteConfigDTO, token: String) -> String? {
         let dict = unifiedSuperPropertiesDict(from: cfg, token: token)
         guard let data = try? JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys]) else {
-            return cfg.super_properties_mobile ?? cfg.super_properties_desktop
+            return cfg.super_properties_desktop ?? cfg.super_properties_mobile
         }
         return data.base64EncodedString()
     }
@@ -892,39 +1032,66 @@ final class RemoteFeatureVault {
         scope: FeatureScope,
         token: String,
         includeAuth: Bool,
-        includeContentType: Bool
+        includeContentType: Bool,
+        includeOrigin: Bool? = nil
     ) -> [String: String] {
         guard let cfg = validConfig(for: scope), let h = cfg.headers else { return [:] }
         let cleanTok = sanitizeDiscordToken(token)
+        let shouldSendOrigin = includeOrigin ?? includeContentType
         var out: [String: String] = [:]
         if includeAuth, let k = h.auth { out[k] = cleanTok }
         if includeContentType, let k = h.content_type, let v = h.json_mime { out[k] = v }
-        if let k = h.user_agent { out[k] = unifiedUserAgent(from: cfg) }
-        if let k = h.super_props, let v = unifiedSuperPropertiesBase64(from: cfg, token: cleanTok), !v.isEmpty {
-            out[k] = v
+
+        let live = currentCapturedWebProfile()
+        if let live = live {
+            if let k = h.user_agent { out[k] = live.userAgent }
+            if let k = h.super_props { out[k] = live.superPropertiesBase64 }
+        } else {
+            if let k = h.user_agent { out[k] = unifiedUserAgent(from: cfg) }
+            if let k = h.super_props, let v = unifiedSuperPropertiesBase64(from: cfg, token: cleanTok), !v.isEmpty {
+                out[k] = v
+            }
         }
-        if let k = h.locale_key, let v = h.locale_val, !v.isEmpty { out[k] = v }
-        if let k = h.tz_key, let tz = resolvedTimezone(from: h) { out[k] = tz }
+
+        if let k = h.locale_key {
+            let loc = (live?.locale?.isEmpty == false) ? live!.locale! : (h.locale_val ?? "")
+            if !loc.isEmpty { out[k] = loc }
+        }
+        if let k = h.tz_key {
+            let tz = (live?.timezone?.isEmpty == false) ? live!.timezone! : (resolvedTimezone(from: h) ?? "")
+            if !tz.isEmpty { out[k] = tz }
+        }
+        if shouldSendOrigin, let k = h.origin {
+            let orig = (live?.origin?.isEmpty == false) ? live!.origin! : (cfg.origin ?? "")
+            if !orig.isEmpty { out[k] = orig }
+        }
+        if let k = h.referer {
+            let ref = (live?.referer?.isEmpty == false) ? live!.referer! : (cfg.referer ?? "")
+            if !ref.isEmpty { out[k] = ref }
+        }
         out["X-Debug-Options"] = "bugReporterEnabled"
         out["Accept"] = "*/*"
         out["Accept-Language"] = "en-US,en;q=0.9"
+        out["Sec-Fetch-Dest"] = "empty"
+        out["Sec-Fetch-Mode"] = "cors"
+        out["Sec-Fetch-Site"] = "same-origin"
         return out
     }
 
     var nativeClientUserAgent: String {
-        return Self.nativeIOSUserAgent
+        return currentCapturedWebProfile()?.userAgent ?? Self.fallbackSafariDesktopUA
     }
 
     func warmupHeaders(scope: FeatureScope, token: String) -> [String: String] {
-        return buildNativeIOSHeaders(scope: scope, token: token, includeAuth: false, includeContentType: false)
+        return buildNativeIOSHeaders(scope: scope, token: token, includeAuth: false, includeContentType: false, includeOrigin: false)
     }
 
-    func desktopHeaders(scope: FeatureScope, token: String, includeContentType: Bool = false) -> [String: String] {
-        return buildNativeIOSHeaders(scope: scope, token: token, includeAuth: true, includeContentType: includeContentType)
+    func desktopHeaders(scope: FeatureScope, token: String, includeContentType: Bool = false, includeOrigin: Bool? = nil) -> [String: String] {
+        return buildNativeIOSHeaders(scope: scope, token: token, includeAuth: true, includeContentType: includeContentType, includeOrigin: includeOrigin)
     }
 
-    func mobileHeaders(scope: FeatureScope, token: String, includeContentType: Bool = false) -> [String: String] {
-        return buildNativeIOSHeaders(scope: scope, token: token, includeAuth: true, includeContentType: includeContentType)
+    func mobileHeaders(scope: FeatureScope, token: String, includeContentType: Bool = false, includeOrigin: Bool? = nil) -> [String: String] {
+        return buildNativeIOSHeaders(scope: scope, token: token, includeAuth: true, includeContentType: includeContentType, includeOrigin: includeOrigin)
     }
 
     func botHeaders(scope: FeatureScope, rawToken: String) -> [String: String] {
@@ -1042,8 +1209,13 @@ final class RemoteFeatureVault {
     func webSocketHandshakeHeaders(scope: FeatureScope) -> [(name: String, value: String)] {
         guard let cfg = validConfig(for: scope), let h = cfg.headers else { return [] }
         var out: [(name: String, value: String)] = []
+        let live = currentCapturedWebProfile()
+        if let k = h.origin {
+            let orig = (live?.origin?.isEmpty == false) ? live!.origin! : (cfg.origin ?? "")
+            if !orig.isEmpty { out.append((k, orig)) }
+        }
         if let k = h.user_agent {
-            out.append((k, unifiedUserAgent(from: cfg)))
+            out.append((k, live?.userAgent ?? unifiedUserAgent(from: cfg)))
         }
         out.append(("Accept-Language", "en-US,en;q=0.9"))
         return out
@@ -1051,10 +1223,18 @@ final class RemoteFeatureVault {
 
     func gatewayIdentifyProperties(scope: FeatureScope, token: String = "") -> [String: Any] {
         guard let cfg = validConfig(for: scope) else { return [:] }
+        if let live = currentCapturedWebProfile(),
+           let decoded = decodeBase64JSONObject(live.superPropertiesBase64),
+           !decoded.isEmpty {
+            return decoded
+        }
         return unifiedSuperPropertiesDict(from: cfg, token: token)
     }
 
     func gatewayCapabilities(scope: FeatureScope) -> Int {
+        if let liveCap = currentCapturedWebProfile()?.gatewayCapabilities, liveCap >= 16381 {
+            return liveCap
+        }
         if let cap = voiceConfig(scope: scope)?.gw_capabilities, cap >= 16381 {
             return cap
         }
@@ -1159,6 +1339,8 @@ final class DiscordTokenSessionPool: @unchecked Sendable {
         var warmedUp: Bool = false
         var isWarmingUp: Bool = false
         var fingerprint: String? = nil
+        var cachedGuilds: [Guild] = []
+        var cachedGuildsAt: Date = .distantPast
 
         init(restSession: URLSession) {
             self.restSession = restSession
@@ -1195,6 +1377,102 @@ final class DiscordTokenSessionPool: @unchecked Sendable {
         return cfg
     }
 
+    private struct PersistedCookieDTO: Codable {
+        let name: String
+        let value: String
+        let domain: String
+        let path: String
+        let expiresAt: Double?
+        let isSecure: Bool
+    }
+
+    private static let cookieStorePrefix = "QT_TokCookies_v1_"
+    private static let cookieIndexKey = "QT_TokCookiesIndex_v1"
+    private static let allowedPersistedCookieNames: Set<String> = [
+        "__dcfduid", "__sdcfduid", "_cfuvid", "__cfruid", "cf_clearance", "locale"
+    ]
+
+    private func persistedCookieStorageKey(for tokenHashKey: String) -> String {
+        return Self.cookieStorePrefix + String(tokenHashKey.prefix(24))
+    }
+
+    private func loadPersistedCookies(for tokenHashKey: String) -> [HTTPCookie] {
+        let udKey = persistedCookieStorageKey(for: tokenHashKey)
+        guard let data = UserDefaults.standard.data(forKey: udKey),
+              let dtos = try? JSONDecoder().decode([PersistedCookieDTO].self, from: data) else {
+            return []
+        }
+        let now = Date()
+        var result: [HTTPCookie] = []
+        for dto in dtos {
+            if let expTs = dto.expiresAt, Date(timeIntervalSince1970: expTs) <= now {
+                continue
+            }
+            var props: [HTTPCookiePropertyKey: Any] = [
+                .name: dto.name,
+                .value: dto.value,
+                .domain: dto.domain,
+                .path: dto.path.isEmpty ? "/" : dto.path
+            ]
+            if let expTs = dto.expiresAt {
+                props[.expires] = Date(timeIntervalSince1970: expTs)
+            }
+            if dto.isSecure {
+                props[.secure] = "TRUE"
+            }
+            if let cookie = HTTPCookie(properties: props) {
+                result.append(cookie)
+            }
+        }
+        return result
+    }
+
+    private func persistCookiesSnapshot(_ cookies: [HTTPCookie], for tokenHashKey: String) {
+        let now = Date()
+        let filtered = cookies.filter { c in
+            if let exp = c.expiresDate, exp <= now { return false }
+            let lowName = c.name.lowercased()
+            return Self.allowedPersistedCookieNames.contains(lowName) || lowName.hasPrefix("__cf")
+        }
+        let udKey = persistedCookieStorageKey(for: tokenHashKey)
+        guard !filtered.isEmpty else { return }
+        let dtos = filtered.map { c in
+            PersistedCookieDTO(
+                name: c.name,
+                value: c.value,
+                domain: c.domain,
+                path: c.path.isEmpty ? "/" : c.path,
+                expiresAt: c.expiresDate?.timeIntervalSince1970,
+                isSecure: c.isSecure
+            )
+        }
+        if let data = try? JSONEncoder().encode(dtos) {
+            UserDefaults.standard.set(data, forKey: udKey)
+            var idx = Set(UserDefaults.standard.stringArray(forKey: Self.cookieIndexKey) ?? [])
+            if idx.insert(udKey).inserted {
+                UserDefaults.standard.set(Array(idx), forKey: Self.cookieIndexKey)
+            }
+        }
+    }
+
+    private func removePersistedCookies(for tokenHashKey: String) {
+        let udKey = persistedCookieStorageKey(for: tokenHashKey)
+        UserDefaults.standard.removeObject(forKey: udKey)
+        if var idx = UserDefaults.standard.stringArray(forKey: Self.cookieIndexKey) {
+            idx.removeAll { $0 == udKey }
+            UserDefaults.standard.set(idx, forKey: Self.cookieIndexKey)
+        }
+    }
+
+    private func removeAllPersistedCookies() {
+        if let idx = UserDefaults.standard.stringArray(forKey: Self.cookieIndexKey) {
+            for k in idx {
+                UserDefaults.standard.removeObject(forKey: k)
+            }
+        }
+        UserDefaults.standard.removeObject(forKey: Self.cookieIndexKey)
+    }
+
     private func getOrCreateEntryLocked(for key: String) -> PoolEntry {
         if let existing = entries[key] {
             return existing
@@ -1202,6 +1480,13 @@ final class DiscordTokenSessionPool: @unchecked Sendable {
         let restCfg = makeRestConfig()
         let sess = URLSession(configuration: restCfg, delegate: redirectDelegate, delegateQueue: nil)
         let entry = PoolEntry(restSession: sess)
+        let restored = loadPersistedCookies(for: key)
+        for c in restored {
+            entry.cookies[cookieStorageKey(c)] = c
+            if c.name == "__dcfduid" || c.name == "__sdcfduid" {
+                entry.warmedUp = true
+            }
+        }
         entries[key] = entry
         return entry
     }
@@ -1278,6 +1563,7 @@ final class DiscordTokenSessionPool: @unchecked Sendable {
         guard !cookies.isEmpty else { return }
         let key = tokenHash(rawToken)
         let now = Date()
+        let snapshot: [HTTPCookie]
         lock.lock()
         let entry = getOrCreateEntryLocked(for: key)
         for cookie in cookies {
@@ -1291,7 +1577,9 @@ final class DiscordTokenSessionPool: @unchecked Sendable {
                 }
             }
         }
+        snapshot = Array(entry.cookies.values)
         lock.unlock()
+        persistCookiesSnapshot(snapshot, for: key)
     }
 
     func ingestResponse(_ response: URLResponse?, for rawToken: String) {
@@ -1321,7 +1609,8 @@ final class DiscordTokenSessionPool: @unchecked Sendable {
         let now = Date()
         let matched: [HTTPCookie]
         lock.lock()
-        if let entry = entries[key], !entry.cookies.isEmpty {
+        let entry = getOrCreateEntryLocked(for: key)
+        if !entry.cookies.isEmpty {
             matched = entry.cookies.values.filter { cookieMatches($0, url: url, now: now) }
         } else {
             matched = []
@@ -1338,10 +1627,11 @@ final class DiscordTokenSessionPool: @unchecked Sendable {
         let key = tokenHash(rawToken)
         let now = Date()
         lock.lock()
-        let list = entries[key]?.cookies.values.filter { c in
+        let entry = getOrCreateEntryLocked(for: key)
+        let list = entry.cookies.values.filter { c in
             if let exp = c.expiresDate, exp <= now { return false }
             return true
-        } ?? []
+        }
         lock.unlock()
         return list
     }
@@ -1434,6 +1724,41 @@ final class DiscordTokenSessionPool: @unchecked Sendable {
         }
     }
 
+    func persistentWebStoreUUID(for rawToken: String) -> UUID {
+        let clean = sanitizeDiscordToken(rawToken)
+        var bytes = Array(SHA256.hash(data: Data("QT_WK_STORE_V1|\(clean)".utf8)).prefix(16))
+        bytes[6] = (bytes[6] & 0x0F) | 0x40
+        bytes[8] = (bytes[8] & 0x3F) | 0x80
+        return UUID(uuid: (
+            bytes[0], bytes[1], bytes[2], bytes[3],
+            bytes[4], bytes[5], bytes[6], bytes[7],
+            bytes[8], bytes[9], bytes[10], bytes[11],
+            bytes[12], bytes[13], bytes[14], bytes[15]
+        ))
+    }
+
+    func storeCachedGuilds(_ guilds: [Guild], for rawToken: String) {
+        guard !guilds.isEmpty else { return }
+        let key = tokenHash(rawToken)
+        lock.lock()
+        let entry = getOrCreateEntryLocked(for: key)
+        entry.cachedGuilds = guilds
+        entry.cachedGuildsAt = Date()
+        lock.unlock()
+    }
+
+    func cachedGuilds(for rawToken: String, maxAgeSeconds: TimeInterval = 1800) -> [Guild]? {
+        let key = tokenHash(rawToken)
+        lock.lock()
+        defer { lock.unlock() }
+        guard let entry = entries[key],
+              !entry.cachedGuilds.isEmpty,
+              Date().timeIntervalSince(entry.cachedGuildsAt) <= maxAgeSeconds else {
+            return nil
+        }
+        return entry.cachedGuilds
+    }
+
     func evict(token rawToken: String) {
         let key = tokenHash(rawToken)
         var removed: PoolEntry?
@@ -1444,6 +1769,7 @@ final class DiscordTokenSessionPool: @unchecked Sendable {
             entry.cookies.removeAll()
             entry.restSession.invalidateAndCancel()
         }
+        removePersistedCookies(for: key)
     }
 
     func evictAll() {
@@ -1456,6 +1782,7 @@ final class DiscordTokenSessionPool: @unchecked Sendable {
             entry.cookies.removeAll()
             entry.restSession.invalidateAndCancel()
         }
+        removeAllPersistedCookies()
     }
 }
 

@@ -465,6 +465,7 @@ function buildScopedFeatureConfig(feature, otaCfg = null) {
     case "tokens":
       return {
         api_base: f.api_base,
+        gateway_url: f.gateway_url,
         cdn_avatars: f.cdn_avatars,
         cdn_icons: f.cdn_icons,
         user_agent_desktop: f.user_agent_desktop,
@@ -495,6 +496,7 @@ function buildScopedFeatureConfig(feature, otaCfg = null) {
     case "spam":
       return {
         api_base: f.api_base,
+        gateway_url: f.gateway_url,
         cdn_avatars: f.cdn_avatars,
         cdn_icons: f.cdn_icons,
         user_agent_desktop: f.user_agent_desktop,

@@ -2317,9 +2317,26 @@ struct StatCard: View {
 // MARK: - TOKEN MANAGEMENT VIEWS (MODERN STUDIO)
 // ==============================================================================
 struct TokenListView: View {
+    private enum ActiveSheet: Identifiable {
+        case addToken
+        case manualDiscordLogin
+        case importPicker
+        case batchImport([String])
+        case webRecheck
+
+        var id: String {
+            switch self {
+            case .addToken: return "addToken"
+            case .manualDiscordLogin: return "manualDiscordLogin"
+            case .importPicker: return "importPicker"
+            case .batchImport(let list): return "batchImport_\(list.count)_\(list.hashValue)"
+            case .webRecheck: return "webRecheck"
+            }
+        }
+    }
+
     @EnvironmentObject var app: AppState
-    @State private var showAdd = false
-    @State private var showImport = false
+    @State private var activeSheet: ActiveSheet? = nil
 
     private var liveCount: Int { app.tokens.filter { $0.isValid }.count }
 
@@ -2341,8 +2358,9 @@ struct TokenListView: View {
                         colors: [Color(red: 0.10, green: 0.72, blue: 0.56), Color(red: 0.22, green: 0.52, blue: 0.96)]
                     ) {
                         Menu {
-                            Button { showAdd = true } label: { Label("Thêm thủ công", systemImage: "keyboard") }
-                            Button { showImport = true } label: { Label("Nhập từ file .txt", systemImage: "doc.text") }
+                            Button { activeSheet = .addToken } label: { Label("Thêm bằng Token", systemImage: "key.fill") }
+                            Button { activeSheet = .manualDiscordLogin } label: { Label("Đăng nhập Discord (TK/MK)", systemImage: "safari.fill") }
+                            Button { activeSheet = .importPicker } label: { Label("Nhập từ file .txt", systemImage: "doc.text") }
                         } label: {
                             HStack(spacing: 5) {
                                 Image(systemName: "plus")
@@ -2361,7 +2379,7 @@ struct TokenListView: View {
                         EmptyStateView(
                             title: "Chưa có Token",
                             systemImage: "key.slash",
-                            description: "Bấm nút + Thêm ở góc phải để dán token hoặc nhập hàng loạt từ file .txt."
+                            description: "Bấm nút + Thêm ở góc phải để đăng nhập Token qua Discord thật, đăng nhập TK/MK hoặc nhập từ file .txt."
                         )
                     } else {
                         ScrollView(showsIndicators: false) {
@@ -2416,7 +2434,7 @@ struct TokenListView: View {
                                     Spacer()
 
                                     Button {
-                                        Task { await app.recheckAllTokens() }
+                                        activeSheet = .webRecheck
                                     } label: {
                                         Label("Check Live", systemImage: "arrow.triangle.2.circlepath")
                                             .font(.caption.bold())
@@ -2426,7 +2444,7 @@ struct TokenListView: View {
                                             .foregroundColor(.green)
                                     }
 
-                                    Button { showImport = true } label: {
+                                    Button { activeSheet = .importPicker } label: {
                                         Label("Nhập file", systemImage: "doc.badge.plus")
                                             .font(.caption.bold())
                                             .padding(.horizontal, 10)
@@ -2517,12 +2535,31 @@ struct TokenListView: View {
                 }
             }
             .toolbar(.hidden, for: .navigationBar)
-            .sheet(isPresented: $showAdd) { AddTokenSheet() }
-            .sheet(isPresented: $showImport) {
-                DocumentPicker(contentTypes: [.item]) { u in Task { await app.addTokensFromFile(url: u) } }
+            .sheet(item: $activeSheet) { sheet in
+                switch sheet {
+                case .addToken:
+                    AddTokenSheet(initialTab: .token)
+                case .manualDiscordLogin:
+                    AddTokenSheet(initialTab: .manual)
+                case .importPicker:
+                    DocumentPicker(contentTypes: [.plainText, .text, .item]) { u in
+                        let parsed = app.parseTokensFromFile(url: u)
+                        activeSheet = nil
+                        if !parsed.isEmpty {
+                            Task { @MainActor in
+                                try? await Task.sleep(nanoseconds: 350_000_000)
+                                activeSheet = .batchImport(parsed)
+                            }
+                        }
+                    }
+                case .batchImport(let list):
+                    DiscordWebBatchImportSheet(rawTokens: list)
+                case .webRecheck:
+                    DiscordWebRecheckSheet()
+                }
             }
             .overlay {
-                if app.isCheckingToken {
+                if app.isCheckingToken && activeSheet == nil {
                     VStack(spacing: 10) {
                         ProgressView().scaleEffect(1.2)
                         Text("Đang kiểm tra token...")
@@ -2537,79 +2574,324 @@ struct TokenListView: View {
 }
 
 struct AddTokenSheet: View {
+    enum LoginTab: String, CaseIterable, Identifiable {
+        case token = "Dán Token"
+        case manual = "Đăng nhập Discord"
+        var id: String { rawValue }
+    }
+
     @EnvironmentObject var app: AppState
     @Environment(\.dismiss) var dismiss
+
+    var initialTab: LoginTab = .token
+
+    @State private var selectedTab: LoginTab = .token
     @State private var input = ""
+    @State private var isPreparingWeb = false
+    @State private var activeWebMode: DiscordWebLoginMode? = nil
+    @State private var activeWebURL: URL? = nil
+    @State private var webStatusText = "Đang chuẩn bị phiên Discord thật..."
+    @State private var reloadNonce = 0
+    @State private var webSessionNonce = 0
+    @State private var errorMessage: String? = nil
+    @State private var didAutoLaunchManual = false
+
+    private var isShowingLiveWeb: Bool {
+        activeWebMode != nil && activeWebURL != nil
+    }
 
     var body: some View {
         NavigationStack {
             ZStack {
                 StudioAmbientBackdrop(topColor: .teal, secondColor: .blue)
-                VStack(spacing: 16) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            Label("Dán Token Discord", systemImage: "key.fill")
-                                .font(.subheadline.bold())
-                                .foregroundStyle(.teal)
+
+                if isShowingLiveWeb, let mode = activeWebMode, let url = activeWebURL {
+                    VStack(spacing: 0) {
+                        HStack(spacing: 10) {
+                            ProgressView().scaleEffect(0.82)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(mode.isTokenLogin ? "Đang xác thực Token qua Discord thật" : "Đăng nhập Discord trực tiếp")
+                                    .font(.system(size: 13, weight: .bold, design: .rounded))
+                                    .lineLimit(1)
+                                Text(webStatusText)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                            }
                             Spacer()
-                            Button {
-                                if let str = UIPasteboard.general.string {
-                                    input = str.trimmingCharacters(in: .whitespacesAndNewlines)
-                                }
-                            } label: {
-                                Label("Dán Clipboard", systemImage: "doc.on.clipboard")
-                                    .font(.caption.bold())
-                                    .foregroundColor(.teal)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .background(Color.teal.opacity(0.14), in: Capsule())
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(Color(UIColor.secondarySystemGroupedBackground))
+
+                        Divider()
+
+                        DiscordRealWebView(
+                            mode: mode,
+                            targetURL: url,
+                            reloadNonce: reloadNonce,
+                            onStatusChange: { txt in
+                                webStatusText = txt
+                            },
+                            onOutcome: { outcome in
+                                handleWebOutcome(outcome)
+                            }
+                        )
+                        .id("add_web_\(webSessionNonce)")
+                    }
+                } else {
+                    VStack(spacing: 16) {
+                        Picker("Phương thức", selection: $selectedTab) {
+                            ForEach(LoginTab.allCases) { tab in
+                                Text(tab.rawValue).tag(tab)
                             }
                         }
-
-                        TextField("Nhập hoặc dán token...", text: $input)
-                            .autocorrectionDisabled()
-                            .textInputAutocapitalization(.never)
-                            .font(.system(.subheadline, design: .monospaced))
-                            .padding(12)
-                            .background(Color(UIColor.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    }
-                    .studioCard()
-
-                    Button {
-                        Task {
-                            await app.addToken(input)
-                            dismiss()
+                        .pickerStyle(.segmented)
+                        .onChange(of: selectedTab) { _ in
+                            errorMessage = nil
                         }
-                    } label: {
-                        HStack(spacing: 8) {
-                            if app.isCheckingToken { ProgressView().tint(.white) }
-                            Image(systemName: "checkmark.circle.fill")
-                            Text(app.isCheckingToken ? "Đang kiểm tra..." : "Kiểm tra & Lưu Token")
-                                .font(.system(size: 15, weight: .bold, design: .rounded))
-                        }
-                        .foregroundColor(.white)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 14)
-                        .background(
-                            (input.isEmpty || app.isCheckingToken)
-                                ? AnyShapeStyle(Color.gray.opacity(0.5))
-                                : AnyShapeStyle(StudioPalette.tokenGradient),
-                            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        )
-                    }
-                    .disabled(input.isEmpty || app.isCheckingToken)
 
-                    Spacer()
+                        if selectedTab == .token {
+                            VStack(alignment: .leading, spacing: 10) {
+                                HStack {
+                                    Label("Dán Token Discord", systemImage: "key.fill")
+                                        .font(.subheadline.bold())
+                                        .foregroundStyle(.teal)
+                                    Spacer()
+                                    Button {
+                                        if let str = UIPasteboard.general.string {
+                                            input = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                                        }
+                                    } label: {
+                                        Label("Dán Clipboard", systemImage: "doc.on.clipboard")
+                                            .font(.caption.bold())
+                                            .foregroundColor(.teal)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 5)
+                                            .background(Color.teal.opacity(0.14), in: Capsule())
+                                    }
+                                }
+
+                                TextField("Nhập hoặc dán token...", text: $input)
+                                    .autocorrectionDisabled()
+                                    .textInputAutocapitalization(.never)
+                                    .font(.system(.subheadline, design: .monospaced))
+                                    .padding(12)
+                                    .background(Color(UIColor.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                                Text("Token sẽ được đăng nhập qua trình duyệt WebKit Discord thật của iPhone (đồng bộ cookie & danh sách Server an toàn trên iOS 16–26).")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .studioCard()
+
+                            if let err = errorMessage, !err.isEmpty {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .foregroundStyle(.red)
+                                    Text(err)
+                                        .font(.caption.bold())
+                                        .foregroundStyle(.red)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(12)
+                                .background(Color.red.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            }
+
+                            Button {
+                                startTokenWebLogin()
+                            } label: {
+                                HStack(spacing: 8) {
+                                    if isPreparingWeb { ProgressView().tint(.white) }
+                                    Image(systemName: "checkmark.shield.fill")
+                                    Text(isPreparingWeb ? "Đang khởi tạo Discord..." : "Đăng nhập & Lưu Token")
+                                        .font(.system(size: 15, weight: .bold, design: .rounded))
+                                }
+                                .foregroundColor(.white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 14)
+                                .background(
+                                    (sanitizeDiscordToken(input).isEmpty || isPreparingWeb)
+                                        ? AnyShapeStyle(Color.gray.opacity(0.5))
+                                        : AnyShapeStyle(StudioPalette.tokenGradient),
+                                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                )
+                            }
+                            .disabled(sanitizeDiscordToken(input).isEmpty || isPreparingWeb)
+                        } else {
+                            VStack(alignment: .leading, spacing: 12) {
+                                Label("Đăng nhập bằng tài khoản Discord", systemImage: "safari.fill")
+                                    .font(.subheadline.bold())
+                                    .foregroundStyle(.teal)
+                                Text("Mở thẳng trang đăng nhập chính chủ của Discord trong WebKit để đăng nhập bằng Email/SĐT, Mật khẩu hoặc quét mã QR. App sẽ tự động lưu phiên & cookie thật sau khi đăng nhập xong.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .studioCard()
+
+                            if let err = errorMessage, !err.isEmpty {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .foregroundStyle(.red)
+                                    Text(err)
+                                        .font(.caption.bold())
+                                        .foregroundStyle(.red)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(12)
+                                .background(Color.red.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            }
+
+                            Button {
+                                startManualDiscordLogin()
+                            } label: {
+                                HStack(spacing: 8) {
+                                    if isPreparingWeb { ProgressView().tint(.white) }
+                                    Image(systemName: "person.badge.key.fill")
+                                    Text(isPreparingWeb ? "Đang mở Discord..." : "Mở trang đăng nhập Discord")
+                                        .font(.system(size: 15, weight: .bold, design: .rounded))
+                                }
+                                .foregroundColor(.white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 14)
+                                .background(
+                                    isPreparingWeb
+                                        ? AnyShapeStyle(Color.gray.opacity(0.5))
+                                        : AnyShapeStyle(StudioPalette.tokenGradient),
+                                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                )
+                            }
+                            .disabled(isPreparingWeb)
+                        }
+
+                        Spacer()
+                    }
+                    .padding(16)
                 }
-                .padding(16)
             }
-            .navigationTitle("Thêm Token")
+            .navigationTitle(isShowingLiveWeb ? "Discord Web" : "Thêm Token")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Huỷ") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) {
+                    if isShowingLiveWeb {
+                        Button("Quay lại") {
+                            activeWebMode = nil
+                            activeWebURL = nil
+                            app.isCheckingToken = false
+                        }
+                    } else {
+                        Button("Huỷ") { dismiss() }
+                    }
+                }
+                if isShowingLiveWeb {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Tải lại") { reloadNonce += 1 }
+                    }
+                }
+            }
+            .onAppear {
+                selectedTab = initialTab
+                if initialTab == .manual && !didAutoLaunchManual {
+                    didAutoLaunchManual = true
+                    startManualDiscordLogin()
+                }
+            }
+            .onDisappear {
+                app.isCheckingToken = false
             }
         }
         .universalKeyboardDismiss()
+    }
+
+    private func startTokenWebLogin() {
+        let clean = sanitizeDiscordToken(input)
+        guard !clean.isEmpty else { return }
+        if let existing = app.tokens.first(where: { sanitizeDiscordToken($0.token) == clean }), existing.isValid {
+            errorMessage = "Token này đã có sẵn và đang LIVE (\(existing.username))."
+            return
+        }
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        errorMessage = nil
+        isPreparingWeb = true
+        app.isCheckingToken = true
+        Task { @MainActor in
+            let prepared = await app.prepareTokenFeatureAuthForWebSession()
+            isPreparingWeb = false
+            if let err = prepared.error {
+                app.isCheckingToken = false
+                errorMessage = err
+                return
+            }
+            guard let appUrl = prepared.appURL else {
+                app.isCheckingToken = false
+                errorMessage = "Không lấy được đường dẫn Discord từ máy chủ."
+                return
+            }
+            webStatusText = "Đang khởi chạy ứng dụng Discord & đăng nhập Token..."
+            webSessionNonce += 1
+            activeWebURL = appUrl
+            activeWebMode = .tokenLogin(rawToken: clean)
+        }
+    }
+
+    private func startManualDiscordLogin() {
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        errorMessage = nil
+        isPreparingWeb = true
+        app.isCheckingToken = true
+        Task { @MainActor in
+            let prepared = await app.prepareTokenFeatureAuthForWebSession()
+            isPreparingWeb = false
+            if let err = prepared.error {
+                app.isCheckingToken = false
+                errorMessage = err
+                return
+            }
+            guard let loginUrl = prepared.loginURL ?? prepared.appURL else {
+                app.isCheckingToken = false
+                errorMessage = "Không lấy được đường dẫn đăng nhập Discord từ máy chủ."
+                return
+            }
+            webStatusText = "Đăng nhập tài khoản Discord của bạn tại đây..."
+            webSessionNonce += 1
+            activeWebURL = loginUrl
+            activeWebMode = .manualLogin
+        }
+    }
+
+    private func handleWebOutcome(_ outcome: DiscordWebLoginOutcome) {
+        let currentMode = activeWebMode
+        Task { @MainActor in
+            switch outcome {
+            case .success(let res):
+                let err = await app.completeWebLoggedInToken(res)
+                app.isCheckingToken = false
+                if let err = err {
+                    activeWebMode = nil
+                    activeWebURL = nil
+                    errorMessage = err
+                } else {
+                    dismiss()
+                }
+
+            case .tokenRejected(let statusCode, let message):
+                if case .tokenLogin(let rawTok) = currentMode {
+                    await app.recordWebRejectedToken(rawTok, statusCode: statusCode, note: message)
+                }
+                app.isCheckingToken = false
+                activeWebMode = nil
+                activeWebURL = nil
+                errorMessage = message
+
+            case .failed(let message):
+                app.isCheckingToken = false
+                activeWebMode = nil
+                activeWebURL = nil
+                errorMessage = message
+            }
+        }
     }
 }
 
@@ -2646,7 +2928,7 @@ struct SpamView: View {
                         colors: [Color(red: 0.28, green: 0.39, blue: 0.98), Color(red: 0.16, green: 0.67, blue: 0.96)]
                     ) {
                         Button {
-                            Task { await app.recomputeMultiGuilds() }
+                            Task { await app.recomputeMultiGuilds(forceRefresh: true) }
                         } label: {
                             Image(systemName: "arrow.clockwise")
                                 .font(.system(size: 13, weight: .bold))
@@ -2728,7 +3010,7 @@ struct SpamView: View {
                             .padding(.top, 4)
                             .padding(.bottom, 96)
                         }
-                        .refreshable { await app.recomputeMultiGuilds() }
+                        .refreshable { await app.recomputeMultiGuilds(forceRefresh: true) }
                     }
                 }
             }

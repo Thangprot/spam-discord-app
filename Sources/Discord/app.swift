@@ -1616,7 +1616,8 @@ class DiscordClient {
         let headers = RemoteFeatureVault.shared.desktopHeaders(
             scope: scope,
             token: token,
-            includeContentType: includeContentType
+            includeContentType: includeContentType,
+            includeOrigin: method.uppercased() != "GET"
         )
         let hasAuth = headers.contains { $0.key.caseInsensitiveCompare("Authorization") == .orderedSame && !$0.value.isEmpty }
         guard hasAuth else {
@@ -1664,6 +1665,16 @@ class DiscordClient {
         return url
     }
     func validateToken() async throws -> DiscordUser {
+        // Ưu tiên xác thực qua Gateway Op 2 IDENTIFY -> READY (đúng trình tự app Discord thật, KHÔNG gọi lẻ /users/@me gây khóa Token!)
+        let gwVerifier = DiscordGatewayAccountVerifier(token: token, scope: scope)
+        do {
+            let verified = try await gwVerifier.verify()
+            return verified.user
+        } catch {
+            if isDefinitiveDiscordTokenDeath(error) {
+                throw error
+            }
+        }
         let url = try requireURL(\.me)
         var attempts = 0
         while attempts < 3 {
@@ -2294,10 +2305,264 @@ class AppState: ObservableObject {
         guilds = []
         multiGuilds = []
     }
+    // MARK: - Real Discord App Web Login & Recheck Integration
+
+    /// Đọc và làm sạch danh sách Token từ file .txt để chuyển sang luồng xác thực Discord thật (WKWebView).
+    func parseTokensFromFile(url: URL) -> [String] {
+        let got = url.startAccessingSecurityScopedResource()
+        defer { if got { url.stopAccessingSecurityScopedResource() } }
+        try? FileManager.default.startDownloadingUbiquitousItem(at: url)
+        var data: Data?
+        let co = NSFileCoordinator()
+        var err: NSError?
+        co.coordinate(readingItemAt: url, options: [], error: &err) { u in
+            data = try? Data(contentsOf: u)
+        }
+        if data == nil { data = try? Data(contentsOf: url) }
+        guard let d = data else {
+            lastError = "Không đọc được file Token."
+            return []
+        }
+        var text: String?
+        for enc in [String.Encoding.utf8, .utf16, .utf16LittleEndian, .utf16BigEndian, .windowsCP1252, .isoLatin1, .ascii] {
+            if let s = String(data: d, encoding: enc), !s.isEmpty {
+                text = s
+                break
+            }
+        }
+        if text == nil { text = String(decoding: d, as: UTF8.self) }
+        guard let t = text else {
+            lastError = "File Token rỗng."
+            return []
+        }
+        let clean = t.replacingOccurrences(of: "\u{FEFF}", with: "")
+        var seen = Set<String>()
+        let lines = clean.components(separatedBy: .newlines)
+            .map { sanitizeDiscordToken($0) }
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
+        if lines.isEmpty {
+            lastError = "Không tìm thấy Token hợp lệ trong file."
+        } else {
+            lastError = nil
+        }
+        return lines
+    }
+
+    /// Chuẩn bị xác thực License + lấy đường dẫn Discord từ Cloudflare trước khi mở WKWebView đăng nhập thật.
+    func prepareTokenFeatureAuthForWebSession() async -> (appURL: URL?, loginURL: URL?, error: String?) {
+        let lic = LicenseManager.shared
+        let key = lic.licenseKey ?? ""
+        let integrityReport = AppIntegrityAuditor.shared.collectReport()
+        let ok = await lic.authorizeFeature(.tokens)
+        let isActualTamper = integrityReport.tampered || lic.isRestrictedTamperMode || SecurityGuard.shared.isCompromised
+
+        if isActualTamper {
+            let syncResp = await ConfigAPIClient.shared.syncTokenStatuses(key: key, entries: [], clientTampered: true)
+            let msg = syncResp?.customDieMessage
+                ?? lic.lastServerCustomDieMessage
+                ?? "Token Die — Phiên bản ứng dụng hoặc License không hợp lệ!"
+            lastError = msg
+            return (nil, nil, msg)
+        }
+
+        if !ok {
+            let msg = lic.lastFeatureLockMessage ?? "Không thể xác thực quyền Token với máy chủ (kiểm tra kết nối mạng rồi thử lại)."
+            lastError = msg
+            return (nil, nil, msg)
+        }
+
+        guard SecurityGuard.shared.verifyExecutionPermit() else {
+            let msg = "Phiên làm việc đang đồng bộ lại với máy chủ, vui lòng thử lại sau giây lát."
+            lastError = msg
+            return (nil, nil, msg)
+        }
+
+        let appUrl = RemoteFeatureVault.shared.discordAppURL(scope: .tokens)
+        let loginUrl = RemoteFeatureVault.shared.discordLoginURL(scope: .tokens)
+        if appUrl == nil && loginUrl == nil {
+            let msg = "Chưa nhận được cấu hình đường dẫn Discord từ máy chủ."
+            lastError = msg
+            return (nil, nil, msg)
+        }
+        return (appUrl, loginUrl, nil)
+    }
+
+    /// Lưu Token vừa đăng nhập thành công trực tiếp qua ứng dụng Discord thật (WKWebView) — KHÔNG gọi lại /users/@me!
+    func completeWebLoggedInToken(_ result: DiscordWebLoginResult) async -> String? {
+        let c = sanitizeDiscordToken(result.token)
+        guard !c.isEmpty else { return "Token không hợp lệ." }
+
+        let lic = LicenseManager.shared
+        let key = lic.licenseKey ?? ""
+        let u = result.user
+        let displayName = u.globalName ?? u.username
+
+        let savedId: UUID
+        if let existingIdx = tokens.firstIndex(where: { sanitizeDiscordToken($0.token) == c }) {
+            tokens[existingIdx].userId = u.id
+            tokens[existingIdx].username = displayName
+            tokens[existingIdx].avatarHash = u.avatar
+            tokens[existingIdx].isValid = true
+            tokens[existingIdx].statusNote = nil
+            savedId = tokens[existingIdx].id
+            if activeToken == nil {
+                activeToken = tokens[existingIdx]
+                selectedTokenIds.insert(savedId)
+            }
+        } else {
+            let t = TokenInfo(token: c, userId: u.id, username: displayName, avatarHash: u.avatar, isValid: true, statusNote: nil)
+            tokens.append(t)
+            savedId = t.id
+            if activeToken == nil {
+                activeToken = t
+                selectedTokenIds.insert(t.id)
+            }
+        }
+
+        lastError = nil
+        if !result.guilds.isEmpty {
+            DiscordTokenSessionPool.shared.storeCachedGuilds(result.guilds, for: c)
+            if selectedTokenIds == [savedId] {
+                guilds = result.guilds
+                multiGuilds = result.guilds
+            }
+        }
+
+        let liveEntry = AppIntegrityAuditor.buildTokenStatusDescriptor(
+            rawToken: c,
+            userId: u.id,
+            username: displayName,
+            status: "live",
+            note: "LIVE"
+        )
+        if let syncResp = await ConfigAPIClient.shared.syncTokenStatuses(key: key, entries: [liveEntry], clientTampered: false),
+           syncResp.forceTokenDie == true,
+           let idx = tokens.firstIndex(where: { $0.id == savedId }) {
+            let msg = syncResp.customDieMessage ?? "Token Die — Phiên bản ứng dụng không hợp lệ!"
+            tokens[idx].isValid = false
+            tokens[idx].username = msg
+            tokens[idx].statusNote = msg
+            selectedTokenIds.remove(savedId)
+            if activeToken?.id == savedId { activeToken = nil }
+            lastError = msg
+            return msg
+        }
+        return nil
+    }
+
+    /// Ghi nhận Token bị chính app Discord từ chối (chuyển về /login hoặc Gateway 4004 / HTTP 401) khi thêm mới.
+    func recordWebRejectedToken(_ rawToken: String, statusCode: Int, note: String) async {
+        let c = sanitizeDiscordToken(rawToken)
+        guard !c.isEmpty else { return }
+        DiscordTokenSessionPool.shared.evict(token: c)
+        DiscordWebStoreCleanup.removePersistentStore(for: c)
+
+        let lic = LicenseManager.shared
+        let key = lic.licenseKey ?? ""
+        let uid = extractUserId(from: c) ?? "0"
+
+        if let existingIdx = tokens.firstIndex(where: { sanitizeDiscordToken($0.token) == c }) {
+            tokens[existingIdx].isValid = false
+            tokens[existingIdx].statusNote = note
+            selectedTokenIds.remove(tokens[existingIdx].id)
+            if activeToken?.id == tokens[existingIdx].id {
+                activeToken = tokens.first(where: { $0.isValid })
+            }
+        } else {
+            let dieInfo = TokenInfo(
+                token: c,
+                userId: uid,
+                username: "Token chết",
+                avatarHash: nil,
+                isValid: false,
+                statusNote: note
+            )
+            tokens.append(dieInfo)
+        }
+
+        let dieEntry = AppIntegrityAuditor.buildTokenStatusDescriptor(
+            rawToken: c,
+            userId: uid,
+            username: "Token chết",
+            status: "die",
+            note: note
+        )
+        _ = await ConfigAPIClient.shared.syncTokenStatuses(key: key, entries: [dieEntry], clientTampered: false)
+        lastError = note
+    }
+
+    func applyWebRecheckTokenSuccess(id: UUID, result: DiscordWebLoginResult) -> TokenStatusEntryDTO? {
+        guard let idx = tokens.firstIndex(where: { $0.id == id }) else { return nil }
+        let rawTok = sanitizeDiscordToken(tokens[idx].token)
+        let u = result.user
+        let name = u.globalName ?? u.username
+        tokens[idx].userId = u.id
+        tokens[idx].username = name
+        tokens[idx].avatarHash = u.avatar
+        tokens[idx].isValid = true
+        tokens[idx].statusNote = nil
+        if !result.guilds.isEmpty {
+            DiscordTokenSessionPool.shared.storeCachedGuilds(result.guilds, for: rawTok)
+        }
+        return AppIntegrityAuditor.buildTokenStatusDescriptor(
+            rawToken: rawTok,
+            userId: u.id,
+            username: name,
+            status: "live",
+            note: "LIVE"
+        )
+    }
+
+    func applyWebRecheckTokenRejection(id: UUID, statusCode: Int, note: String) -> TokenStatusEntryDTO? {
+        guard let idx = tokens.firstIndex(where: { $0.id == id }) else { return nil }
+        let rawTok = sanitizeDiscordToken(tokens[idx].token)
+        DiscordTokenSessionPool.shared.evict(token: rawTok)
+        DiscordWebStoreCleanup.removePersistentStore(for: rawTok)
+        tokens[idx].isValid = false
+        let curName = tokens[idx].username.trimmingCharacters(in: .whitespacesAndNewlines)
+        if curName.isEmpty || curName == "Token bị chặn" {
+            tokens[idx].username = "Token chết"
+        }
+        tokens[idx].statusNote = note
+        selectedTokenIds.remove(id)
+        return AppIntegrityAuditor.buildTokenStatusDescriptor(
+            rawToken: rawTok,
+            userId: tokens[idx].userId,
+            username: tokens[idx].username,
+            status: "die",
+            note: "DIE"
+        )
+    }
+
+    func finalizeWebRecheck(entries: [TokenStatusEntryDTO], skippedCount: Int) async {
+        activeToken = tokens.first(where: { selectedTokenIds.contains($0.id) && $0.isValid }) ?? tokens.first(where: { $0.isValid })
+        let key = LicenseManager.shared.licenseKey ?? ""
+        if !entries.isEmpty {
+            if let syncResp = await ConfigAPIClient.shared.syncTokenStatuses(key: key, entries: entries, clientTampered: false),
+               syncResp.forceTokenDie == true {
+                let msg = syncResp.customDieMessage ?? "Token Die — Phiên bản ứng dụng không hợp lệ!"
+                for i in tokens.indices {
+                    tokens[i].isValid = false
+                    tokens[i].statusNote = msg
+                }
+                selectedTokenIds.removeAll()
+                activeToken = nil
+                lastError = msg
+                return
+            }
+        }
+        if skippedCount > 0 {
+            lastError = "Có \(skippedCount) token giữ nguyên trạng thái cũ do mạng chậm / hết thời gian chờ."
+        } else {
+            lastError = nil
+        }
+    }
+
     func deleteToken(at off: IndexSet) {
         let deleted = off.map { tokens[$0] }
         for d in deleted {
             DiscordTokenSessionPool.shared.evict(token: d.token)
+            DiscordWebStoreCleanup.removePersistentStore(for: d.token)
         }
         if let a = activeToken, deleted.contains(where: { $0.id == a.id }) {
             activeToken = nil; guilds = []; multiGuilds = []
@@ -2334,7 +2599,7 @@ class AppState: ObservableObject {
         return nil
     }
 
-    func fetchGuilds(for targetTokens: [TokenInfo], preferredScope: FeatureScope? = nil) async -> (guilds: [Guild], error: String?) {
+    func fetchGuilds(for targetTokens: [TokenInfo], preferredScope: FeatureScope? = nil, forceRefresh: Bool = false) async -> (guilds: [Guild], error: String?) {
         var seenTok = Set<String>()
         let validTargets = targetTokens.filter { t in
             guard t.isValid else { return false }
@@ -2344,6 +2609,42 @@ class AppState: ObservableObject {
         }
         if validTargets.isEmpty {
             return ([], "Chưa có Token Live để tải danh sách Server.")
+        }
+
+        // Nếu toàn bộ token đã có danh sách Server đồng bộ sẵn từ lúc đăng nhập Discord thật / Gateway READY -> trả về tức thì, KHÔNG gọi thừa /users/@me/guilds!
+        if !forceRefresh {
+            var cachedSets: [Set<String>] = []
+            var cachedMap: [String: Guild] = [:]
+            var allCached = true
+            for t in validTargets {
+                if let gs = DiscordTokenSessionPool.shared.cachedGuilds(for: t.token), !gs.isEmpty {
+                    cachedSets.append(Set(gs.map { $0.id }))
+                    for g in gs { cachedMap[g.id] = g }
+                } else {
+                    allCached = false
+                    break
+                }
+            }
+            if allCached && !cachedSets.isEmpty {
+                let cachedResult: [Guild]
+                if validTargets.count == 1, let firstSet = cachedSets.first {
+                    cachedResult = firstSet.compactMap { cachedMap[$0] }.sorted { $0.name < $1.name }
+                } else {
+                    var inter = cachedSets[0]
+                    for s in cachedSets.dropFirst() { inter.formIntersection(s) }
+                    cachedResult = inter.compactMap { cachedMap[$0] }.sorted { $0.name < $1.name }
+                }
+                let selectedClean = Set(tokens.filter { selectedTokenIds.contains($0.id) && $0.isValid }.map { sanitizeDiscordToken($0.token) })
+                let targetClean = Set(validTargets.map { sanitizeDiscordToken($0.token) })
+                if !selectedClean.isEmpty && selectedClean == targetClean {
+                    multiGuilds = cachedResult
+                    guilds = cachedResult
+                } else if multiGuilds.isEmpty && !cachedResult.isEmpty {
+                    multiGuilds = cachedResult
+                    guilds = cachedResult
+                }
+                return (cachedResult, nil)
+            }
         }
 
         guard let guildScope = await resolveGuildFetchScope(preferred: preferredScope) else {
@@ -2359,16 +2660,20 @@ class AppState: ObservableObject {
         while startIdx < validTargets.count {
             let endIdx = min(startIdx + batchSize, validTargets.count)
             let chunk = Array(validTargets[startIdx..<endIdx])
-            await withTaskGroup(of: [Guild]?.self) { group in
+            await withTaskGroup(of: (String, [Guild]?) .self) { group in
                 for t in chunk {
+                    let rawTok = t.token
                     group.addTask {
-                        let cli = DiscordClient(token: t.token, scope: guildScope)
+                        let cli = DiscordClient(token: rawTok, scope: guildScope)
                         defer { cli.invalidate() }
-                        return try? await cli.getAllGuilds()
+                        return (rawTok, try? await cli.getAllGuilds())
                     }
                 }
-                for await gs in group {
+                for await (rawTok, gs) in group {
                     guard let gs = gs else { continue }
+                    if !gs.isEmpty {
+                        DiscordTokenSessionPool.shared.storeCachedGuilds(gs, for: rawTok)
+                    }
                     sets.append(Set(gs.map { $0.id }))
                     for g in gs { guildMap[g.id] = g }
                 }
@@ -2407,7 +2712,7 @@ class AppState: ObservableObject {
         return (result, nil)
     }
 
-    func recomputeMultiGuilds(preferredScope: FeatureScope? = nil) async {
+    func recomputeMultiGuilds(preferredScope: FeatureScope? = nil, forceRefresh: Bool = false) async {
         let selected = tokens.filter { selectedTokenIds.contains($0.id) && $0.isValid }
         if selected.isEmpty {
             multiGuilds = []; guilds = []; return
@@ -2415,7 +2720,7 @@ class AppState: ObservableObject {
         isLoading = true
         defer { isLoading = false }
 
-        let res = await fetchGuilds(for: selected, preferredScope: preferredScope ?? .spam)
+        let res = await fetchGuilds(for: selected, preferredScope: preferredScope ?? .spam, forceRefresh: forceRefresh)
         multiGuilds = res.guilds
         guilds = res.guilds
     }
@@ -2837,6 +3142,15 @@ class UserNukeClient {
         return url
     }
     func validate() async throws -> DiscordUser {
+        let gwVerifier = DiscordGatewayAccountVerifier(token: token, scope: scope)
+        do {
+            let verified = try await gwVerifier.verify()
+            return verified.user
+        } catch {
+            if isDefinitiveDiscordTokenDeath(error) {
+                throw NSError(domain: "UN", code: (error as NSError).code, userInfo: [NSLocalizedDescriptionKey: error.localizedDescription])
+            }
+        }
         let url = try requireURL(\.me)
         await DiscordTokenSessionPool.shared.ensureWarmedUp(for: token, scope: scope)
         var attempts = 0
@@ -12971,7 +13285,7 @@ struct VoiceGuildPickerSheet: View {
 
         isLoadingGuilds = true
         guildError = nil
-        let res = await app.fetchGuilds(for: targets, preferredScope: preferredGuildScope)
+        let res = await app.fetchGuilds(for: targets, preferredScope: preferredGuildScope, forceRefresh: force)
         loadedGuilds = res.guilds
         guildError = res.error
         loadedSignature = sig
