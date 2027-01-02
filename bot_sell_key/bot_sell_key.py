@@ -159,6 +159,7 @@ FEATURE_CATALOG_BOT: Dict[str, Dict[str, Any]] = {
     "music":       {"label": "🎵 Xả Nhạc Voice",           "default_pct": 30, "aliases": ["music", "nhac", "xanhac"]},
     "live_mic":    {"label": "🎤 Live Mic 1000dB & Vang",  "default_pct": 35, "aliases": ["mic", "livemic", "live_mic", "noimic"]},
     "fake_game":   {"label": "🎮 Fake Game Presence",      "default_pct": 25, "aliases": ["game", "fakegame", "fake_game"]},
+    "auto_quest":  {"label": "🎁 Auto Quest Discord Orbs", "default_pct": 30, "aliases": ["quest", "orbs", "autoquest", "auto_quest"]},
     "bot_nuke":    {"label": "🤖 Bot Nuke Server",         "default_pct": 40, "aliases": ["botnuke", "bot_nuke", "bnuke"]},
     "user_nuke":   {"label": "🔥 User Nuke Server",        "default_pct": 40, "aliases": ["usernuke", "user_nuke", "unuke"]},
 }

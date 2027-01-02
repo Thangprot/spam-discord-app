@@ -1358,8 +1358,13 @@ struct ParallelFakeGameDeckCard: View {
 // ==============================================================================
 
 struct FakeGameTabView: View {
+    enum GameTabMode { case fakeGame, autoQuest }
+
     @EnvironmentObject var app: AppState
     @ObservedObject var fakeGame = FakeGameManager.shared
+    @ObservedObject var autoQuest = DiscordAutoQuestManager.shared
+    @ObservedObject private var license = LicenseManager.shared
+    @State private var tabMode: GameTabMode = .fakeGame
     @State private var showPhotoPicker = false
     @State private var showImageFilePicker = false
     @State private var copiedLog = false
@@ -1373,56 +1378,116 @@ struct FakeGameTabView: View {
         return app.tokens.filter { $0.isValid }.count
     }
 
+    private var headerColors: [Color] {
+        tabMode == .fakeGame
+            ? [Color(red: 0.08, green: 0.74, blue: 0.54), Color(red: 0.12, green: 0.62, blue: 0.96)]
+            : [Color(red: 0.54, green: 0.28, blue: 0.96), Color(red: 0.96, green: 0.56, blue: 0.14)]
+    }
+
     var body: some View {
         NavigationStack {
             ZStack(alignment: .top) {
                 StudioAmbientBackdrop(
-                    topColor: Color(red: 0.08, green: 0.74, blue: 0.54),
-                    secondColor: Color(red: 0.12, green: 0.62, blue: 0.96)
+                    topColor: headerColors[0],
+                    secondColor: headerColors[1]
                 )
 
                 VStack(spacing: 0) {
                     StudioTopHeaderBar(
-                        icon: RemoteUIBundleVault.shared.tab(index: 3)?.icon ?? "gamecontroller.fill",
-                        title: RemoteUIBundleVault.shared.tab(index: 3)?.header_title ?? "",
-                        subtitle: RemoteUIBundleVault.shared.tab(index: 3)?.header_subtitle ?? "",
-                        isLive: fakeGame.isRunningStandalone,
-                        liveText: "ĐANG CHƠI • \(fakeGame.formatElapsed(fakeGame.elapsedSeconds))",
-                        colors: [Color(red: 0.08, green: 0.74, blue: 0.54), Color(red: 0.12, green: 0.62, blue: 0.96)]
+                        icon: tabMode == .fakeGame
+                            ? (RemoteUIBundleVault.shared.tab(index: 3)?.icon ?? "gamecontroller.fill")
+                            : "gift.fill",
+                        title: tabMode == .fakeGame
+                            ? (RemoteUIBundleVault.shared.tab(index: 3)?.header_title ?? "Fake Game")
+                            : "Auto Quest Discord",
+                        subtitle: tabMode == .fakeGame
+                            ? (RemoteUIBundleVault.shared.tab(index: 3)?.header_subtitle ?? "")
+                            : "Tự nhận & hoàn thành Quest Video / PC / Activity • Farm Orbs 24/7",
+                        isLive: tabMode == .fakeGame ? fakeGame.isRunningStandalone : autoQuest.isRunning,
+                        liveText: tabMode == .fakeGame
+                            ? "ĐANG CHƠI • \(fakeGame.formatElapsed(fakeGame.elapsedSeconds))"
+                            : (autoQuest.activeProgressText.isEmpty ? "ĐANG CHẠY QUEST" : autoQuest.activeProgressText),
+                        colors: headerColors
                     ) {
-                        Text("RPC PRO")
+                        Text(tabMode == .fakeGame ? "RPC PRO" : "ORBS PRO")
                             .font(.system(size: 10, weight: .black, design: .rounded))
                             .foregroundColor(.white)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 5)
-                            .background(StudioPalette.fakeGameGradient, in: Capsule())
+                            .background(
+                                tabMode == .fakeGame
+                                    ? AnyShapeStyle(StudioPalette.fakeGameGradient)
+                                    : AnyShapeStyle(StudioPalette.autoQuestGradient),
+                                in: Capsule()
+                            )
                     }
 
-                    ScrollView(showsIndicators: false) {
-                        VStack(spacing: 16) {
-                            discordLivePreviewCard
-                            tokenModeCard
-                            gameIdentityCard
-                            gameImagePickerCard
-                            timeSpoofCard
-                            actionButtonCard
-                            if !fakeGame.standaloneSessions.isEmpty {
-                                sessionsListCard
-                            }
-                            if !fakeGame.logs.isEmpty {
-                                logsCard
-                            }
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.top, 4)
-                        .padding(.bottom, 110)
+                    // Floating Capsule Mode Switcher: Fake Game | Auto Quest
+                    HStack(spacing: 6) {
+                        gameModeButton(
+                            target: .fakeGame,
+                            title: "Fake Game",
+                            icon: "gamecontroller.fill",
+                            isLive: fakeGame.isRunningStandalone,
+                            colors: [Color(red: 0.08, green: 0.74, blue: 0.54), Color(red: 0.12, green: 0.62, blue: 0.96)]
+                        )
+                        gameModeButton(
+                            target: .autoQuest,
+                            title: "Auto Quest",
+                            icon: "gift.fill",
+                            isLive: autoQuest.isRunning,
+                            colors: [Color(red: 0.54, green: 0.28, blue: 0.96), Color(red: 0.96, green: 0.56, blue: 0.14)]
+                        )
                     }
-                    .scrollDismissesKeyboard(.interactively)
+                    .padding(4)
+                    .background(Color(UIColor.secondarySystemGroupedBackground), in: Capsule())
+                    .overlay(Capsule().stroke(Color.primary.opacity(0.08), lineWidth: 1))
+                    .shadow(color: Color.black.opacity(0.06), radius: 8, y: 3)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 4)
+                    .padding(.bottom, 10)
+
+                    if tabMode == .fakeGame {
+                        if license.isFeatureUnlocked(.fakeGame) {
+                            ScrollView(showsIndicators: false) {
+                                VStack(spacing: 16) {
+                                    discordLivePreviewCard
+                                    tokenModeCard
+                                    gameIdentityCard
+                                    gameImagePickerCard
+                                    timeSpoofCard
+                                    actionButtonCard
+                                    if !fakeGame.standaloneSessions.isEmpty {
+                                        sessionsListCard
+                                    }
+                                    if !fakeGame.logs.isEmpty {
+                                        logsCard
+                                    }
+                                }
+                                .padding(.horizontal, 16)
+                                .padding(.top, 4)
+                                .padding(.bottom, 110)
+                            }
+                            .scrollDismissesKeyboard(.interactively)
+                        } else {
+                            FeatureLockedOverlayView(
+                                featureTitle: "Fake Game 24/7",
+                                icon: "gamecontroller.fill",
+                                color: .green
+                            )
+                        }
+                    } else {
+                        DiscordAutoQuestView()
+                    }
                 }
             }
             .toolbar(.hidden, for: .navigationBar)
+            .onAppear { syncAllowedGameModes() }
+            .onChange(of: license.allowedFeatures) { _ in syncAllowedGameModes() }
             .task {
-                await fakeGame.ensureRemoteCatalogLoaded()
+                if license.isFeatureUnlocked(.fakeGame) {
+                    await fakeGame.ensureRemoteCatalogLoaded()
+                }
             }
             .sheet(isPresented: $showPhotoPicker) {
                 PhotoLibraryPicker(filterMode: .imagesOnly) { url, _ in
@@ -1441,6 +1506,55 @@ struct FakeGameTabView: View {
                 }
             }
         }
+    }
+
+    private func syncAllowedGameModes() {
+        let fgUnlocked = license.isFeatureUnlocked(.fakeGame)
+        let aqUnlocked = license.isFeatureUnlocked(.autoQuest)
+        if tabMode == .fakeGame && !fgUnlocked && aqUnlocked {
+            tabMode = .autoQuest
+        } else if tabMode == .autoQuest && !aqUnlocked && fgUnlocked {
+            tabMode = .fakeGame
+        }
+    }
+
+    private func gameModeButton(target: GameTabMode, title: String, icon: String, isLive: Bool, colors: [Color]) -> some View {
+        let selected = (tabMode == target)
+        let locked = (target == .fakeGame && !license.isFeatureUnlocked(.fakeGame)) ||
+                     (target == .autoQuest && !license.isFeatureUnlocked(.autoQuest))
+        return Button {
+            if locked {
+                LiveUpdateManager.shared.showMaintenanceToast("🔒 Chức năng \(title) chưa được mở khóa trên Key của bạn. Vào tab Support để mở khóa!")
+                return
+            }
+            withAnimation(.spring(response: 0.32, dampingFraction: 0.78)) {
+                tabMode = target
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: locked ? "lock.fill" : icon)
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundColor(locked ? .orange : (selected ? .white : .secondary))
+                Text(title)
+                    .font(.system(size: 13, weight: .bold, design: .rounded))
+                if isLive && !locked {
+                    Circle()
+                        .fill(selected ? Color.white : Color.green)
+                        .frame(width: 7, height: 7)
+                }
+            }
+            .foregroundColor(locked ? .secondary.opacity(0.45) : (selected ? .white : .secondary))
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 9)
+            .background(
+                (selected && !locked)
+                    ? AnyShapeStyle(LinearGradient(colors: colors, startPoint: .leading, endPoint: .trailing))
+                    : AnyShapeStyle(Color.clear),
+                in: Capsule()
+            )
+            .opacity(locked ? 0.58 : 1.0)
+        }
+        .buttonStyle(.plain)
     }
 
     // 1. Discord Rich Presence Live Preview Card

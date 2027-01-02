@@ -700,6 +700,7 @@ enum RunningTaskGroup: String, CaseIterable, Identifiable, Hashable {
     case music = "music"
     case voice = "voice"
     case fakeGame = "fake_game"
+    case autoQuest = "auto_quest"
     case botNuke = "bot_nuke"
     case userNuke = "user_nuke"
 
@@ -712,6 +713,7 @@ enum RunningTaskGroup: String, CaseIterable, Identifiable, Hashable {
         case .music: return "Xả Nhạc / Live Mic"
         case .voice: return "Treo Room 24/7"
         case .fakeGame: return "Fake Game 24/7"
+        case .autoQuest: return "Auto Quest Orbs"
         case .botNuke: return "Bot Nuke"
         case .userNuke: return "User Nuke"
         }
@@ -5172,7 +5174,7 @@ final class LicenseManager: ObservableObject {
         if scope == .support { return true }
         if allowedFeatures.contains("all") { return true }
         if scope == .tokens {
-            let tokenUsers: Set<String> = ["tokens", "spam", "treo_ngon", "fake_typing", "voice", "music", "live_mic", "fake_game", "user_nuke"]
+            let tokenUsers: Set<String> = ["tokens", "spam", "treo_ngon", "fake_typing", "voice", "music", "live_mic", "fake_game", "auto_quest", "user_nuke"]
             return !allowedFeatures.isDisjoint(with: tokenUsers)
         }
         return allowedFeatures.contains(scope.rawValue)
@@ -5208,6 +5210,7 @@ final class LicenseManager: ObservableObject {
         if !isFeatureUnlocked(.voice) { VoiceRoomManager.shared.stopTreo() }
         if !isFeatureUnlocked(.music) && !isFeatureUnlocked(.liveMic) { MusicStreamManager.shared.stop() }
         if !isFeatureUnlocked(.fakeGame) { FakeGameManager.shared.stopStandalone() }
+        if !isFeatureUnlocked(.autoQuest) { DiscordAutoQuestManager.shared.stop() }
         MultiTaskCoordinator.shared.enforceLicenseRestrictions()
     }
 
@@ -5324,6 +5327,9 @@ final class LicenseManager: ObservableObject {
         }
         if FakeGameManager.shared.isRunningStandalone && !RemoteFeatureVault.shared.hasValidPermit(for: .fakeGame) {
             needed.insert(.fakeGame)
+        }
+        if DiscordAutoQuestManager.shared.isRunning && !RemoteFeatureVault.shared.hasValidPermit(for: .autoQuest) {
+            needed.insert(.autoQuest)
         }
         if UserSupportManager.shared.hasActiveOpenTicket && !RemoteFeatureVault.shared.hasValidPermit(for: .support) {
             needed.insert(.support)
@@ -6101,6 +6107,9 @@ final class LiveUpdateManager: ObservableObject {
             if LicenseManager.shared.isFeatureUnlocked(.fakeGame) {
                 scopesToRefresh.insert(.fakeGame)
             }
+            if LicenseManager.shared.isFeatureUnlocked(.autoQuest) {
+                scopesToRefresh.insert(.autoQuest)
+            }
             scopesToRefresh.insert(.support)
             for sc in scopesToRefresh where LicenseManager.shared.isFeatureUnlocked(sc) {
                 if let m = latestManifest, !(m.maintenance_features ?? []).contains(sc.rawValue) {
@@ -6302,6 +6311,7 @@ struct SpamDiscordApp: App {
     @StateObject private var voiceRoom = VoiceRoomManager.shared
     @StateObject private var musicStream = MusicStreamManager.shared
     @StateObject private var fakeGame = FakeGameManager.shared
+    @StateObject private var autoQuest = DiscordAutoQuestManager.shared
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
@@ -6371,6 +6381,9 @@ struct SpamDiscordApp: App {
                     if fakeGame.isRunningStandalone {
                         BackgroundManager.shared.start(tag: "fakeGame")
                     }
+                    if autoQuest.isRunning {
+                        BackgroundManager.shared.start(tag: "autoQuest")
+                    }
                     if bot.isNuking {
                         BackgroundManager.shared.start(tag: "botNuke")
                     }
@@ -6379,7 +6392,7 @@ struct SpamDiscordApp: App {
                     }
                     NowPlayingHelper.shared.refreshNowPlaying()
                 case .background, .inactive:
-                    if voiceRoom.isRunning || musicStream.isPlaying || fakeGame.isRunningStandalone || app.isSending || app.isStandaloneTyping || bot.isNuking || userNuke.isNuking || BackgroundManager.shared.isKeepAliveActive {
+                    if voiceRoom.isRunning || musicStream.isPlaying || fakeGame.isRunningStandalone || autoQuest.isRunning || app.isSending || app.isStandaloneTyping || bot.isNuking || userNuke.isNuking || BackgroundManager.shared.isKeepAliveActive {
                         BackgroundManager.shared.ensureRunning()
                         NowPlayingHelper.shared.refreshNowPlaying()
                     }
@@ -6392,6 +6405,7 @@ struct SpamDiscordApp: App {
                             activeScopes.insert(.liveMic)
                         }
                         if fakeGame.isRunningStandalone { activeScopes.insert(.fakeGame) }
+                        if autoQuest.isRunning { activeScopes.insert(.autoQuest) }
                         if UserSupportManager.shared.hasActiveOpenTicket { activeScopes.insert(.support) }
                         if app.isSending {
                             activeScopes.insert(app.spamMode == .treoNgon ? .treoNgon : .spam)
@@ -6418,6 +6432,7 @@ struct SpamDiscordApp: App {
                     voiceRoom.stopTreo()
                     musicStream.stop()
                     fakeGame.stopStandalone()
+                    autoQuest.stop()
                     MultiTaskCoordinator.shared.clearAll()
                     BackgroundManager.shared.stopAll()
                     NowPlayingHelper.shared.stop()

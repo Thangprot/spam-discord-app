@@ -20,6 +20,7 @@ enum FeatureScope: String, CaseIterable, Hashable {
     case music = "music"
     case liveMic = "live_mic"
     case fakeGame = "fake_game"
+    case autoQuest = "auto_quest"
     case botNuke = "bot_nuke"
     case userNuke = "user_nuke"
     case support = "support"
@@ -53,6 +54,12 @@ struct RemoteRoutesDTO: Codable {
     let channel_typing: String?
     let guild_ban: String?
     let app_external_assets: String?
+    let quests_me: String?
+    let virtual_currency_balance: String?
+    let quest_enroll: String?
+    let quest_video_progress: String?
+    let quest_heartbeat: String?
+    let quest_claim_reward: String?
 }
 
 struct RemoteHeadersDTO: Codable {
@@ -405,6 +412,18 @@ struct RemoteMultiTaskConfigDTO: Codable {
     let conflict_messages: [String: String]?
 }
 
+struct RemoteAutoQuestConfigDTO: Codable {
+    let excluded_quest_ids: [String]?
+    let enroll_location: Int?
+    let video_step_sec: Double?
+    let video_threshold_sec: Double?
+    let video_max_future_sec: Double?
+    let video_poll_ms: Int?
+    let heartbeat_interval_ms: Int?
+    let default_target_sec: Double?
+    let supported_tasks: [String]?
+}
+
 struct RemoteConfigDTO: Codable {
     let api_base: String?
     let gateway_url: String?
@@ -426,6 +445,7 @@ struct RemoteConfigDTO: Codable {
     let treo_ngon: RemoteTreoNgonConfigDTO?
     let fake_typing: RemoteFakeTypingConfigDTO?
     let multi_task: RemoteMultiTaskConfigDTO?
+    let auto_quest: RemoteAutoQuestConfigDTO?
     let game_presets: [RemoteGamePresetDTO]?
     let support: RemoteSupportConfigDTO?
 }
@@ -677,6 +697,12 @@ final class RemoteFeatureVault {
     func multiTaskConfig() -> RemoteMultiTaskConfigDTO? {
         guard SecurityGuard.shared.verifyExecutionPermit() else { return nil }
         return validConfig(for: .multiTask)?.multi_task
+    }
+
+    /// Cấu hình Auto Quest Discord từ Cloudflare (chỉ cấp khi Key có quyền auto_quest)
+    func autoQuestConfig() -> RemoteAutoQuestConfigDTO? {
+        guard SecurityGuard.shared.verifyExecutionPermit() else { return nil }
+        return validConfig(for: .autoQuest)?.auto_quest
     }
 
     /// Cấu hình bộ xử lý âm thanh Studio DSP & Opus 192kbps do Cloudflare cấp (bắt buộc có permit hợp lệ của đúng scope!)

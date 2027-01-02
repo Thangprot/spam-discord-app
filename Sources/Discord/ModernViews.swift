@@ -28,7 +28,7 @@ struct MainTabView: View {
         case 0: return !license.isFeatureUnlocked(.spam) && !license.isFeatureUnlocked(.treoNgon) && !license.isFeatureUnlocked(.fakeTyping)
         case 1: return !license.isFeatureUnlocked(.tokens)
         case 2: return !license.isFeatureUnlocked(.voice) && !license.isFeatureUnlocked(.music) && !license.isFeatureUnlocked(.liveMic)
-        case 3: return !license.isFeatureUnlocked(.fakeGame)
+        case 3: return !license.isFeatureUnlocked(.fakeGame) && !license.isFeatureUnlocked(.autoQuest)
         case 4: return !license.isFeatureUnlocked(.botNuke) && !license.isFeatureUnlocked(.userNuke)
         default: return false
         }
@@ -96,7 +96,7 @@ struct MainTabView: View {
 
                 if loadedTabs.contains(3) {
                     Group {
-                        if license.isFeatureUnlocked(.fakeGame) {
+                        if license.isFeatureUnlocked(.fakeGame) || license.isFeatureUnlocked(.autoQuest) {
                             FakeGameTabView()
                         } else {
                             FeatureLockedOverlayView(featureTitle: uiVault.tab(index: 3)?.locked_title ?? "", icon: uiVault.tab(index: 3)?.icon ?? "lock.fill", color: .green)

@@ -14,6 +14,7 @@ enum NowPlayingFeature: String, CaseIterable, Identifiable, Hashable {
     case music
     case treoVoice
     case fakeGame
+    case autoQuest
     case spam
     case fakeTyping
     case botNuke
@@ -28,6 +29,7 @@ enum NowPlayingFeature: String, CaseIterable, Identifiable, Hashable {
         case .music: return "Xả Nhạc VIP"
         case .treoVoice: return "Treo Voice 24/7"
         case .fakeGame: return "Fake Game 24/7"
+        case .autoQuest: return "Auto Quest Orbs"
         case .spam: return "Treo Nhây / Ngôn"
         case .fakeTyping: return "Fake Typing"
         case .botNuke: return "Bot Nuke"
@@ -42,6 +44,7 @@ enum NowPlayingFeature: String, CaseIterable, Identifiable, Hashable {
         case .music: return "flame.fill"
         case .treoVoice: return "waveform"
         case .fakeGame: return "gamecontroller.fill"
+        case .autoQuest: return "gift.fill"
         case .spam: return "paperplane.fill"
         case .fakeTyping: return "ellipsis.bubble.fill"
         case .botNuke: return "bolt.shield.fill"
@@ -56,7 +59,7 @@ enum NowPlayingFeature: String, CaseIterable, Identifiable, Hashable {
         case .spam, .fakeTyping: return 0
         case .tokenCheck: return 1
         case .music, .treoVoice: return 2
-        case .fakeGame: return 3
+        case .fakeGame, .autoQuest: return 3
         case .botNuke, .userNuke: return 4
         case .preview: return 6
         }
@@ -70,6 +73,8 @@ enum NowPlayingFeature: String, CaseIterable, Identifiable, Hashable {
             return [Color(red: 0.36, green: 0.34, blue: 0.96), Color(red: 0.62, green: 0.28, blue: 0.95)]
         case .fakeGame:
             return [Color(red: 0.08, green: 0.74, blue: 0.54), Color(red: 0.12, green: 0.62, blue: 0.96)]
+        case .autoQuest:
+            return [Color(red: 0.54, green: 0.28, blue: 0.96), Color(red: 0.96, green: 0.56, blue: 0.14)]
         case .spam:
             return [Color(red: 0.28, green: 0.39, blue: 0.98), Color(red: 0.16, green: 0.67, blue: 0.96)]
         case .fakeTyping:
@@ -93,6 +98,8 @@ enum NowPlayingFeature: String, CaseIterable, Identifiable, Hashable {
             return (UIColor(red: 0.36, green: 0.34, blue: 0.96, alpha: 1), UIColor(red: 0.62, green: 0.28, blue: 0.95, alpha: 1))
         case .fakeGame:
             return (UIColor(red: 0.08, green: 0.74, blue: 0.54, alpha: 1), UIColor(red: 0.12, green: 0.62, blue: 0.96, alpha: 1))
+        case .autoQuest:
+            return (UIColor(red: 0.54, green: 0.28, blue: 0.96, alpha: 1), UIColor(red: 0.96, green: 0.56, blue: 0.14, alpha: 1))
         case .spam:
             return (UIColor(red: 0.28, green: 0.39, blue: 0.98, alpha: 1), UIColor(red: 0.16, green: 0.67, blue: 0.96, alpha: 1))
         case .fakeTyping:
@@ -114,6 +121,7 @@ enum NowPlayingFeature: String, CaseIterable, Identifiable, Hashable {
         case .music: return 100
         case .treoVoice: return 90
         case .fakeGame: return 85
+        case .autoQuest: return 82
         case .spam: return 80
         case .fakeTyping: return 75
         case .botNuke: return 70
@@ -229,6 +237,10 @@ enum StudioPalette {
         colors: [Color(red: 0.08, green: 0.74, blue: 0.54), Color(red: 0.12, green: 0.62, blue: 0.96)],
         startPoint: .topLeading, endPoint: .bottomTrailing
     )
+    static let autoQuestGradient = LinearGradient(
+        colors: [Color(red: 0.54, green: 0.28, blue: 0.96), Color(red: 0.96, green: 0.56, blue: 0.14)],
+        startPoint: .topLeading, endPoint: .bottomTrailing
+    )
 }
 
 struct ModernBottomTabBar: View {
@@ -251,7 +263,7 @@ struct ModernBottomTabBar: View {
         case 0: return !license.isFeatureUnlocked(.spam) && !license.isFeatureUnlocked(.treoNgon) && !license.isFeatureUnlocked(.fakeTyping)
         case 1: return !license.isFeatureUnlocked(.tokens)
         case 2: return !license.isFeatureUnlocked(.voice) && !license.isFeatureUnlocked(.music) && !license.isFeatureUnlocked(.liveMic)
-        case 3: return !license.isFeatureUnlocked(.fakeGame)
+        case 3: return !license.isFeatureUnlocked(.fakeGame) && !license.isFeatureUnlocked(.autoQuest)
         case 4: return !license.isFeatureUnlocked(.botNuke) && !license.isFeatureUnlocked(.userNuke)
         default: return false
         }

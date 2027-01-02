@@ -12,6 +12,7 @@ enum class FeatureScope(val raw: String, val labelVi: String) {
     MUSIC("music", "Xả Nhạc VIP"),
     LIVE_MIC("live_mic", "Mod Giọng & Mic"),
     FAKE_GAME("fake_game", "Fake Game RPC"),
+    AUTO_QUEST("auto_quest", "Auto Quest Orbs"),
     BOT_NUKE("bot_nuke", "Bot Nuke"),
     USER_NUKE("user_nuke", "User Nuke"),
     SUPPORT("support", "Hỗ Trợ & AI");

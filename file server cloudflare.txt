@@ -29,7 +29,7 @@ const SEC_HEADERS_HTML = {
 // (Trong app iOS KHÔNG lưu bất cứ URL, route hay header nào của Discord!)
 // ============================================================================
 const SERVER_MASTER_SECRET = "QT_v2_SEC_9b8f2a4c7e1d5a8b3c6e9f2a4d7b1e8f";
-const CONFIG_VERSION = 6;
+const CONFIG_VERSION = 7;
 
 const REMOTE_PUBLIC_ASSETS = {
   cdn_avatars: "https://cdn.discordapp.com/avatars",
@@ -87,6 +87,12 @@ const REMOTE_FUNCTIONAL_CONFIG = {
     channel_typing: "/channels/{channel_id}/typing",
     guild_ban: "/guilds/{guild_id}/bans/{user_id}",
     app_external_assets: "/applications/{app_id}/external-assets",
+    quests_me: "/quests/@me",
+    virtual_currency_balance: "/users/@me/virtual-currency/balance",
+    quest_enroll: "/quests/{quest_id}/enroll",
+    quest_video_progress: "/quests/{quest_id}/video-progress",
+    quest_heartbeat: "/quests/{quest_id}/heartbeat",
+    quest_claim_reward: "/quests/{quest_id}/claim-reward",
   },
   headers: {
     auth: "Authorization",
@@ -179,6 +185,17 @@ const REMOTE_FUNCTIONAL_CONFIG = {
       "music|voice": "Không thể chạy đồng thời Xả Nhạc và Treo Room 24/7 vì xung đột phòng Voice & luồng âm thanh. Vui lòng dừng 1 trong 2 trước!",
       "bot_nuke|user_nuke": "Không thể chạy đồng thời Bot Nuke và User Nuke. Vui lòng dừng tác vụ Nuke đang chạy trước!",
     },
+  },
+  auto_quest: {
+    excluded_quest_ids: ["1412491570820812933"],
+    enroll_location: 11,
+    video_step_sec: 7,
+    video_threshold_sec: 7,
+    video_max_future_sec: 10,
+    video_poll_ms: 1000,
+    heartbeat_interval_ms: 60000,
+    default_target_sec: 900,
+    supported_tasks: ["WATCH_VIDEO", "WATCH_VIDEO_ON_MOBILE", "PLAY_ON_DESKTOP", "PLAY_ACTIVITY"],
   },
   game_presets: [
     { id: "lqmb", name: "Arena of Valor", app_id: "", icon_hash: "", ext_icon: "https://is1-ssl.mzstatic.com/image/thumb/Purple211/v4/3f/db/83/3fdb836a-2012-28e5-ef34-45ff04c15708/AppIcon-1x_U007emarketing-0-11-0-85-220-0.png/512x512bb.jpg", aliases: ["lien quan", "liên quân", "lien quan mobile", "liên quân mobile", "garena liên quân mobile", "lqmb", "aov"], details: "Đấu Xếp Hạng • Chiến Tướng", state: "Trong trận (5v5)", symbol: "shield.lefthalf.filled", c1: [0.90, 0.56, 0.10], c2: [0.72, 0.16, 0.18] },
@@ -283,11 +300,12 @@ const FEATURE_CATALOG = [
   { id: "music", label: "Xả Nhạc Voice", short_label: "Xả Nhạc", icon: "music.note" },
   { id: "live_mic", label: "Live Mic 1000dB & Vang", short_label: "Live Mic", icon: "mic.fill" },
   { id: "fake_game", label: "Fake Game Rich Presence", short_label: "Fake Game", icon: "gamecontroller.fill" },
+  { id: "auto_quest", label: "Auto Quest Discord (Orbs)", short_label: "Auto Quest", icon: "gift.fill" },
   { id: "bot_nuke", label: "Bot Nuke Server", short_label: "Bot Nuke", icon: "cpu.fill" },
   { id: "user_nuke", label: "User Nuke Server", short_label: "User Nuke", icon: "flame.fill" },
 ];
 const SELLABLE_FEATURE_IDS = new Set(FEATURE_CATALOG.map(f => f.id));
-const TOKEN_DEPENDENT_FEATURES = new Set(["spam", "treo_ngon", "fake_typing", "voice", "music", "live_mic", "fake_game", "user_nuke"]);
+const TOKEN_DEPENDENT_FEATURES = new Set(["spam", "treo_ngon", "fake_typing", "voice", "music", "live_mic", "fake_game", "auto_quest", "user_nuke"]);
 
 function normalizeAllowedFeatures(raw) {
   if (raw == null) return ["all"];
@@ -411,7 +429,7 @@ function formatDurationTotalVi(ms) {
   return parts.join(" ") || "<1 phút";
 }
 
-const VALID_FEATURES = new Set(["tokens", "spam", "treo_ngon", "fake_typing", "multi_task", "voice", "music", "live_mic", "fake_game", "bot_nuke", "user_nuke", "support"]);
+const VALID_FEATURES = new Set(["tokens", "spam", "treo_ngon", "fake_typing", "multi_task", "voice", "music", "live_mic", "fake_game", "auto_quest", "bot_nuke", "user_nuke", "support"]);
 
 function applyLivePatchToFunctionalConfig(baseCfg, otaCfg) {
   if (!otaCfg || otaCfg.enabled === false) return baseCfg;
@@ -841,6 +859,44 @@ function buildScopedFeatureConfig(feature, otaCfg = null) {
           rpc_fallback_app_id: v.rpc_fallback_app_id,
         },
         game_presets: f.game_presets,
+      };
+
+    case "auto_quest":
+      return {
+        api_base: f.api_base,
+        gateway_url: f.gateway_url,
+        cdn_avatars: f.cdn_avatars,
+        cdn_icons: f.cdn_icons,
+        cdn_app_icons: f.cdn_app_icons,
+        user_agent_desktop: f.user_agent_desktop,
+        user_agent_mobile: f.user_agent_mobile,
+        super_properties_desktop: f.super_properties_desktop,
+        super_properties_mobile: f.super_properties_mobile,
+        origin: f.origin,
+        referer: f.referer,
+        routes: {
+          me: r.me,
+          quests_me: r.quests_me,
+          virtual_currency_balance: r.virtual_currency_balance,
+          quest_enroll: r.quest_enroll,
+          quest_video_progress: r.quest_video_progress,
+          quest_heartbeat: r.quest_heartbeat,
+          quest_claim_reward: r.quest_claim_reward,
+        },
+        headers: {
+          auth: h.auth,
+          content_type: h.content_type,
+          json_mime: h.json_mime,
+          user_agent: h.user_agent,
+          super_props: h.super_props,
+          locale_key: h.locale_key,
+          locale_val: h.locale_val,
+          tz_key: h.tz_key,
+          tz_val: h.tz_val,
+          origin: h.origin,
+          referer: h.referer,
+        },
+        auto_quest: f.auto_quest,
       };
 
     case "bot_nuke":
@@ -2374,6 +2430,7 @@ function renderAdminDashboardPage(csrfToken) {
           <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="genFeatChk" value="music" style="width:auto;"> 🎵 Xả Nhạc Voice</label>
           <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="genFeatChk" value="live_mic" style="width:auto;"> 🎤 Live Mic 1000dB</label>
           <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="genFeatChk" value="fake_game" style="width:auto;"> 🎮 Fake Game</label>
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="genFeatChk" value="auto_quest" style="width:auto;"> 🎁 Auto Quest (Orbs)</label>
           <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="genFeatChk" value="bot_nuke" style="width:auto;"> 🤖 Bot Nuke</label>
           <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="genFeatChk" value="user_nuke" style="width:auto;"> 🔥 User Nuke</label>
         </div>
@@ -2988,6 +3045,7 @@ function renderAdminDashboardPage(csrfToken) {
           <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="otaMaintChk" value="music" style="width:auto;"> 🎵 Xả Nhạc Voice</label>
           <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="otaMaintChk" value="live_mic" style="width:auto;"> 🎤 Live Mic 1000dB</label>
           <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="otaMaintChk" value="fake_game" style="width:auto;"> 🎮 Fake Game</label>
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="otaMaintChk" value="auto_quest" style="width:auto;"> 🎁 Auto Quest</label>
           <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="otaMaintChk" value="bot_nuke" style="width:auto;"> 🤖 Bot Nuke</label>
           <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="otaMaintChk" value="user_nuke" style="width:auto;"> 🔥 User Nuke</label>
         </div>
@@ -3286,6 +3344,7 @@ function renderAdminDashboardPage(csrfToken) {
             <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:12.5px;color:var(--text);"><input type="checkbox" class="qFeatChk" value="music" checked style="width:auto;"> 🎵 Xả Nhạc</label>
             <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:12.5px;color:var(--text);"><input type="checkbox" class="qFeatChk" value="live_mic" checked style="width:auto;"> 🎤 Live Mic</label>
             <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:12.5px;color:var(--text);"><input type="checkbox" class="qFeatChk" value="fake_game" checked style="width:auto;"> 🎮 Fake Game</label>
+            <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:12.5px;color:var(--text);"><input type="checkbox" class="qFeatChk" value="auto_quest" checked style="width:auto;"> 🎁 Auto Quest</label>
             <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:12.5px;color:var(--text);"><input type="checkbox" class="qFeatChk" value="bot_nuke" style="width:auto;"> 🤖 Bot Nuke</label>
             <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:12.5px;color:var(--text);"><input type="checkbox" class="qFeatChk" value="user_nuke" style="width:auto;"> 🔥 User Nuke</label>
           </div>
@@ -3567,6 +3626,7 @@ function renderAdminDashboardPage(csrfToken) {
       <label style="display:flex;align-items:center;gap:6px;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="editFeatChk" value="music" style="width:auto;"> 🎵 Xả Nhạc</label>
       <label style="display:flex;align-items:center;gap:6px;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="editFeatChk" value="live_mic" style="width:auto;"> 🎤 Live Mic</label>
       <label style="display:flex;align-items:center;gap:6px;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="editFeatChk" value="fake_game" style="width:auto;"> 🎮 Fake Game</label>
+      <label style="display:flex;align-items:center;gap:6px;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="editFeatChk" value="auto_quest" style="width:auto;"> 🎁 Auto Quest</label>
       <label style="display:flex;align-items:center;gap:6px;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="editFeatChk" value="bot_nuke" style="width:auto;"> 🤖 Bot Nuke</label>
       <label style="display:flex;align-items:center;gap:6px;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="editFeatChk" value="user_nuke" style="width:auto;"> 🔥 User Nuke</label>
     </div>
@@ -7066,7 +7126,7 @@ function buildSupportAiSystemPrompt(keyInfo, extraKnowledge, hasForeignKeyMentio
   const af = normalizeAllowedFeatures(keyInfo?.allowed_features);
   const isFull = af.includes("all");
   const unlockedList = isFull
-    ? "🌟 FULL TẤT CẢ CHỨC NĂNG (Spam Treo Nhây, Treo Ngôn Nhiều Dòng, Fake Typing, Chạy Song Song Đa Nhiệm, Quản Lý Token, Treo Voice 24/7, Xả Nhạc Voice, Live Mic 1000dB & Vang, Fake Game Rich Presence, Bot Nuke Server, User Nuke Server)"
+    ? "🌟 FULL TẤT CẢ CHỨC NĂNG (Spam Treo Nhây, Treo Ngôn Nhiều Dòng, Fake Typing, Chạy Song Song Đa Nhiệm, Quản Lý Token, Treo Voice 24/7, Xả Nhạc Voice, Live Mic 1000dB & Vang, Fake Game Rich Presence, Auto Quest Discord Orbs, Bot Nuke Server, User Nuke Server)"
     : (af.length ? af.map(id => getFeatureDisplayLabel(id)).join(", ") : "Chưa mở chức năng nào");
   const lockedItems = isFull
     ? []
@@ -7122,7 +7182,7 @@ function buildSupportAiSystemPrompt(keyInfo, extraKnowledge, hasForeignKeyMentio
     "  3. **Treo Voice 24/7 (Tab Voice -> Treo Voice)**: Chọn Token -> chọn Server & Kênh Voice (hoặc nhập Guild ID + Channel ID) -> bật chế độ Tắt Mic / Tắt Loa / Giả lập Stream hoặc Fake Cam Video (WebRTC 0% GPU chạy nền) -> bấm Tham Gia Voice. Hỗ trợ treo nền 24/7 kể cả tắt màn hình và hiện thanh điều khiển Dynamic Island / Lock Screen.",
     "  4. **Xả Nhạc Voice (Tab Voice -> Xả Nhạc)**: Chọn nhạc từ Thư viện / File âm thanh MP3/M4A/WAV -> chọn phòng Voice -> bật phát nhạc trực tiếp vào Voice Discord qua đường truyền Opus chất lượng cao, có thể chỉnh âm lượng, lặp bài, chuyển bài ngay trên màn hình khóa.",
     "  5. **Live Mic 1000dB & Vang DSP (Tab Voice -> Live Mic)**: Cho phép nói trực tiếp từ Mic iPhone vào kênh Voice Discord theo thời gian thực với bộ xử lý DSP: tăng Gain/Boost cực đại (lên tới 1000dB phá loa/rè theo ý muốn), hiệu ứng Vang (Reverb / Echo), Giọng Robot, đổi Pitch. Lưu ý: cần cấp quyền Microphone cho app trong Cài đặt iPhone.",
-    "  6. **Fake Game Rich Presence (Tab Game)**: Chọn game có sẵn (Liên Quân, Valorant, League of Legends, Genshin Impact, Minecraft, Roblox, Dota 2...) hoặc tự tạo tên game/trạng thái tùy chỉnh, hỗ trợ tải ảnh đại diện game từ Thư viện Ảnh iPhone lên CDN rồi hiển thị trên hồ sơ Discord.",
+    "  6. **Fake Game & Auto Quest Discord (Tab Game)**: Gồm 2 chế độ: **Fake Game** (hiển thị trạng thái chơi game tùy chỉnh + ảnh từ thư viện) và **Auto Quest** (tự động nhận nhiệm vụ Discord Quest, chạy tiến trình Xem Video / Chơi Game PC / Activity, tự nhận thưởng Orbs & vật phẩm, hỗ trợ chạy 1 tài khoản hoặc cả dàn token chạy nền 24/7).",
     "  7. **Bot Nuke & User Nuke (Tab Nuke)**: Quản trị/dọn dẹp hàng loạt server theo quyền Bot Token hoặc User Token (xóa kênh, tạo kênh, đổi tên server, tạo role, ban thành viên theo cấu hình bước thực hiện). Cần Token có quyền Administrator trong server mục tiêu.",
     "- Mẹo khắc phục lỗi thường gặp:",
     "  • Token báo DIE / Không vào được: Kiểm tra lại User Token (lấy mới nếu vừa đổi mật khẩu Discord), không dán thừa dấu ngoặc kép hoặc khoảng trắng.",
@@ -10770,7 +10830,7 @@ const DEFAULT_UI_BUNDLE = {
     { index: 0, id: "spam",    title: "Spam",    icon: "paperplane.fill",        color_rgb: [0.28, 0.39, 0.98], header_title: "Spam Studio",        header_subtitle: "Gửi tin nhắn đa luồng & đồng bộ Màn hình khóa",     locked_title: "Spam Tin Nhắn" },
     { index: 1, id: "tokens",  title: "Tokens",  icon: "person.2.fill",          color_rgb: [0.10, 0.72, 0.56], header_title: "Quản Lý Token",      header_subtitle: "Kiểm tra trạng thái & chọn tài khoản hoạt động",    locked_title: "Quản Lý Token" },
     { index: 2, id: "voice",   title: "Voice",   icon: "waveform.circle.fill",   color_rgb: [0.45, 0.34, 0.96], header_title: "Voice & Audio Studio",header_subtitle: "Treo Room 24/7 • Xả Nhạc • Live Mic 1000dB DSP",   locked_title: "Voice • Xả Nhạc • Live Mic" },
-    { index: 3, id: "game",    title: "Game",    icon: "gamecontroller.fill",    color_rgb: [0.08, 0.74, 0.54], header_title: "Fake Game Studio",   header_subtitle: "Tùy chỉnh Tên & Ảnh Game từ App Ảnh • Chạy nền 24/7", locked_title: "Fake Game Rich Presence" },
+    { index: 3, id: "game",    title: "Game",    icon: "gamecontroller.fill",    color_rgb: [0.08, 0.74, 0.54], header_title: "Game & Quest Studio", header_subtitle: "Fake Game Rich Presence & Auto Quest Discord (Orbs)", locked_title: "Fake Game & Auto Quest" },
     { index: 4, id: "nuke",    title: "Nuke",    icon: "flame.fill",             color_rgb: [0.92, 0.24, 0.28], header_title: "Nuke Studio",        header_subtitle: "Tự động đồng bộ tiến độ lên Màn hình khóa iPhone",  locked_title: "Bot Nuke & User Nuke" },
     { index: 5, id: "support", title: "Support", icon: "headphones.circle.fill", color_rgb: [0.08, 0.68, 0.92], header_title: "Trung Tâm Hỗ Trợ",   header_subtitle: "Trợ Lý AI 24/7 & Chat trực tiếp với Đội Support",   locked_title: "Trung Tâm Hỗ Trợ" },
     { index: 6, id: "info",    title: "Info",    icon: "sparkles",               color_rgb: [0.56, 0.32, 0.96], header_title: "Quoc Thang Studio",  header_subtitle: "Cài đặt hệ thống & Cập nhật trực tiếp",             locked_title: "Thông Tin Ứng Dụng" },
@@ -10784,6 +10844,7 @@ const DEFAULT_UI_BUNDLE = {
     music: "Xả Nhạc",
     live_mic: "Live Mic",
     fake_game: "Fake Game",
+    auto_quest: "Auto Quest",
     bot_nuke: "Bot Nuke",
     user_nuke: "User Nuke",
   },
@@ -10791,6 +10852,7 @@ const DEFAULT_UI_BUNDLE = {
     { icon: "flame.fill",        color: "red",    feature: "Xả Nhạc VIP",     desc: "⏸ Tạm dừng/Phát • ◀◀/▶▶ Đổi bài • Kéo thanh tua" },
     { icon: "waveform",          color: "indigo", feature: "Treo Voice",      desc: "⏸ Tắt/Mở Mic • ◀◀ Bật/Tắt Cam • ▶▶ Go Live" },
     { icon: "gamecontroller.fill", color: "green", feature: "Fake Game 24/7", desc: "⏸ Ẩn/Hiện Game • ◀◀/▶▶ Đổi Game mẫu" },
+    { icon: "gift.fill",         color: "purple", feature: "Auto Quest Orbs", desc: "Tự cày nhiệm vụ Video / Game PC & nhận Orbs 24/7" },
     { icon: "paperplane.fill",   color: "blue",   feature: "Treo Nhây / Ngôn",desc: "⏸ Tạm dừng/Tiếp tục • ◀◀/▶▶ Chỉnh tốc độ" },
     { icon: "ellipsis.bubble.fill", color: "teal", feature: "Fake Typing",    desc: "⏸ Tạm dừng/Tiếp tục • Hiện đang nhập 24/7" },
     { icon: "bolt.shield.fill",  color: "orange", feature: "Bot / User Nuke", desc: "Thanh tiến độ 0–100% • ⏸ Dừng tác vụ" },
