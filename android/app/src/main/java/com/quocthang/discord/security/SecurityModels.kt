@@ -4,7 +4,10 @@ import com.google.gson.annotations.SerializedName
 
 enum class FeatureScope(val raw: String, val labelVi: String) {
     TOKENS("tokens", "Quản Lý Token"),
-    SPAM("spam", "Auto Spam"),
+    SPAM("spam", "Spam — Treo Nhây"),
+    TREO_NGON("treo_ngon", "Treo Ngôn"),
+    FAKE_TYPING("fake_typing", "Fake Typing"),
+    MULTI_TASK("multi_task", "Chạy Song Song"),
     VOICE("voice", "Treo Room & Cam"),
     MUSIC("music", "Xả Nhạc VIP"),
     LIVE_MIC("live_mic", "Mod Giọng & Mic"),

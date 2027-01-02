@@ -691,6 +691,290 @@ struct BuiltSpamMessage {
     let wasTruncated: Bool
 }
 
+// ==========================================
+// MARK: - MULTI-TASK COORDINATOR (CHẠY SONG SONG ĐA NHIỆM & CHỐNG XUNG ĐỘT TỪ CLOUDFLARE)
+// ==========================================
+enum RunningTaskGroup: String, CaseIterable, Identifiable, Hashable {
+    case spam = "spam"
+    case fakeTyping = "fake_typing"
+    case music = "music"
+    case voice = "voice"
+    case fakeGame = "fake_game"
+    case botNuke = "bot_nuke"
+    case userNuke = "user_nuke"
+
+    var id: String { rawValue }
+
+    var defaultLabel: String {
+        switch self {
+        case .spam: return "Spam (Treo Nhây / Ngôn)"
+        case .fakeTyping: return "Fake Typing"
+        case .music: return "Xả Nhạc / Live Mic"
+        case .voice: return "Treo Room 24/7"
+        case .fakeGame: return "Fake Game 24/7"
+        case .botNuke: return "Bot Nuke"
+        case .userNuke: return "User Nuke"
+        }
+    }
+}
+
+struct MultiTaskBlockAlert: Identifiable {
+    let id = UUID()
+    let title: String
+    let message: String
+    let isLicenseLocked: Bool
+    let stopTargetGroups: [RunningTaskGroup]
+    let stopButtonTitle: String
+}
+
+@MainActor
+final class MultiTaskCoordinator: ObservableObject {
+    static let shared = MultiTaskCoordinator()
+
+    private struct ActiveEntry {
+        let group: RunningTaskGroup
+        let label: String
+        let requiredScopes: [FeatureScope]
+        let startedAt: Date
+        let stopHandler: @MainActor () -> Void
+    }
+
+    @Published private(set) var activeTasks: [RunningTaskGroup: String] = [:]
+    @Published var blockAlert: MultiTaskBlockAlert? = nil
+
+    private var entries: [RunningTaskGroup: ActiveEntry] = [:]
+
+    /// Các nhóm xung đột cứng mặc định (luôn kết hợp với exclusive_groups tải từ Cloudflare)
+    private let baselineExclusiveGroups: [[String]] = [
+        ["music", "voice"],
+        ["bot_nuke", "user_nuke"]
+    ]
+
+    var isParallelActive: Bool { activeTasks.count > 1 }
+
+    var activeSummaryText: String {
+        let sorted = entries.values.sorted { $0.startedAt < $1.startedAt }
+        return sorted.map { $0.label }.joined(separator: " + ")
+    }
+
+    func registerActive(
+        _ group: RunningTaskGroup,
+        label: String,
+        requiredScopes: [FeatureScope],
+        stopHandler: @escaping @MainActor () -> Void
+    ) {
+        entries[group] = ActiveEntry(
+            group: group,
+            label: label,
+            requiredScopes: requiredScopes,
+            startedAt: entries[group]?.startedAt ?? Date(),
+            stopHandler: stopHandler
+        )
+        syncPublishedTasks()
+    }
+
+    func updateLabel(for group: RunningTaskGroup, label: String, requiredScopes: [FeatureScope]? = nil) {
+        guard let old = entries[group] else { return }
+        entries[group] = ActiveEntry(
+            group: old.group,
+            label: label,
+            requiredScopes: requiredScopes ?? old.requiredScopes,
+            startedAt: old.startedAt,
+            stopHandler: old.stopHandler
+        )
+        syncPublishedTasks()
+    }
+
+    func unregisterActive(_ group: RunningTaskGroup) {
+        if entries.removeValue(forKey: group) != nil {
+            syncPublishedTasks()
+        }
+    }
+
+    func stopGroups(_ groups: [RunningTaskGroup]) {
+        for g in groups {
+            let handler = entries[g]?.stopHandler
+            entries.removeValue(forKey: g)
+            handler?()
+        }
+        syncPublishedTasks()
+    }
+
+    func clearAll() {
+        entries.removeAll()
+        activeTasks.removeAll()
+        blockAlert = nil
+    }
+
+    private func syncPublishedTasks() {
+        activeTasks = Dictionary(uniqueKeysWithValues: entries.map { ($0.key, $0.value.label) })
+    }
+
+    private func effectiveExclusiveGroups() -> [[String]] {
+        var combined = baselineExclusiveGroups
+        if let remote = RemoteFeatureVault.shared.multiTaskConfig()?.exclusive_groups {
+            for grp in remote where grp.count >= 2 {
+                let norm = grp.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                if !combined.contains(where: { Set($0) == Set(norm) }) {
+                    combined.append(norm)
+                }
+            }
+        }
+        return combined
+    }
+
+    private func findConflict(for target: RunningTaskGroup, against others: [RunningTaskGroup]) -> (RunningTaskGroup, String)? {
+        let exclusive = effectiveExclusiveGroups()
+        let remoteMsgs = RemoteFeatureVault.shared.multiTaskConfig()?.conflict_messages ?? [:]
+
+        for other in others {
+            for grp in exclusive {
+                if grp.contains(target.rawValue) && grp.contains(other.rawValue) {
+                    let k1 = "\(target.rawValue)|\(other.rawValue)"
+                    let k2 = "\(other.rawValue)|\(target.rawValue)"
+                    let otherName = entries[other]?.label ?? other.defaultLabel
+                    let custom = remoteMsgs[k1] ?? remoteMsgs[k2]
+                    let msg = custom ?? "Không thể chạy đồng thời \(target.defaultLabel) và \(otherName) vì xung đột tài nguyên hệ thống. Vui lòng dừng \(otherName) trước!"
+                    return (other, msg)
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Kiểm tra nhanh đồng bộ ngay khi bấm nút Bắt Đầu (chặn xung đột cứng & chặn Key chưa mở khóa Chạy Song Song)
+    func preflightStart(group: RunningTaskGroup, displayLabel: String) -> Bool {
+        let others = entries.keys.filter { $0 != group }
+        if others.isEmpty { return true }
+
+        // 1. Luôn kiểm tra xung đột cứng trước (VD: Xả Nhạc <-> Treo Room, Bot Nuke <-> User Nuke)
+        if let (conflictGroup, msg) = findConflict(for: group, against: others) {
+            let otherLabel = entries[conflictGroup]?.label ?? conflictGroup.defaultLabel
+            blockAlert = MultiTaskBlockAlert(
+                title: "Xung Đột Chức Năng",
+                message: msg,
+                isLicenseLocked: false,
+                stopTargetGroups: [conflictGroup],
+                stopButtonTitle: "Dừng \(otherLabel)"
+            )
+            return false
+        }
+
+        // 2. Bắt buộc Key phải mở khóa quyền Chạy Song Song (multi_task) mới được chạy >= 2 chức năng cùng lúc!
+        if !LicenseManager.shared.isFeatureUnlocked(.multiTask) {
+            let runningNames = others
+                .sorted { (entries[$0]?.startedAt ?? .distantPast) < (entries[$1]?.startedAt ?? .distantPast) }
+                .map { entries[$0]?.label ?? $0.defaultLabel }
+                .joined(separator: ", ")
+            blockAlert = MultiTaskBlockAlert(
+                title: "Chạy Song Song Chưa Mở Khóa",
+                message: "🔒 Key của bạn chưa mở khóa chức năng Chạy Song Song Đa Nhiệm.\n\nHiện đang chạy: \(runningNames).\nHãy dừng tác vụ đang chạy trước hoặc liên hệ Support để mở khóa Chạy Song Song cho Key!",
+                isLicenseLocked: true,
+                stopTargetGroups: Array(others),
+                stopButtonTitle: "Dừng tác vụ đang chạy"
+            )
+            return false
+        }
+
+        return true
+    }
+
+    /// Xác thực trực tiếp quyền Chạy Song Song (multi_task) & chính sách xung đột trên Cloudflare trước khi chạy song song
+    func verifyParallelPermissionOnServer(group: RunningTaskGroup, displayLabel: String) async -> Bool {
+        let others = entries.keys.filter { $0 != group }
+        if others.isEmpty { return true }
+
+        if let (conflictGroup, msg) = findConflict(for: group, against: others) {
+            let otherLabel = entries[conflictGroup]?.label ?? conflictGroup.defaultLabel
+            blockAlert = MultiTaskBlockAlert(
+                title: "Xung Đột Chức Năng",
+                message: msg,
+                isLicenseLocked: false,
+                stopTargetGroups: [conflictGroup],
+                stopButtonTitle: "Dừng \(otherLabel)"
+            )
+            return false
+        }
+
+        let ok = await LicenseManager.shared.authorizeFeature(.multiTask)
+        guard ok else {
+            let runningNames = others.map { entries[$0]?.label ?? $0.defaultLabel }.joined(separator: ", ")
+            let msg = LicenseManager.shared.lastFeatureLockMessage
+                ?? "🔒 Máy chủ Cloudflare từ chối quyền Chạy Song Song cho Key này.\n\nHiện đang chạy: \(runningNames)."
+            blockAlert = MultiTaskBlockAlert(
+                title: "Chạy Song Song Chưa Mở Khóa",
+                message: msg,
+                isLicenseLocked: true,
+                stopTargetGroups: Array(others),
+                stopButtonTitle: "Dừng tác vụ đang chạy"
+            )
+            return false
+        }
+
+        // Kiểm tra lại chính sách động mới nhất vừa nhận từ Cloudflare
+        let cfg = RemoteFeatureVault.shared.multiTaskConfig()
+        if cfg?.enabled == false {
+            blockAlert = MultiTaskBlockAlert(
+                title: "Chạy Song Song Tạm Khóa",
+                message: "🚧 Admin đang tạm tắt tính năng Chạy Song Song trên máy chủ Cloudflare.",
+                isLicenseLocked: false,
+                stopTargetGroups: Array(others),
+                stopButtonTitle: "Dừng tác vụ đang chạy"
+            )
+            return false
+        }
+
+        if let (conflictGroup, msg) = findConflict(for: group, against: others) {
+            let otherLabel = entries[conflictGroup]?.label ?? conflictGroup.defaultLabel
+            blockAlert = MultiTaskBlockAlert(
+                title: "Xung Đột Chức Năng",
+                message: msg,
+                isLicenseLocked: false,
+                stopTargetGroups: [conflictGroup],
+                stopButtonTitle: "Dừng \(otherLabel)"
+            )
+            return false
+        }
+
+        let maxGroups = max(2, cfg?.max_concurrent_groups ?? 4)
+        if others.count + 1 > maxGroups {
+            blockAlert = MultiTaskBlockAlert(
+                title: "Đạt Giới Hạn Song Song",
+                message: "⚠️ Tối đa \(maxGroups) chức năng được phép chạy song song cùng lúc. Vui lòng dừng bớt 1 chức năng đang chạy!",
+                isLicenseLocked: false,
+                stopTargetGroups: Array(others),
+                stopButtonTitle: "Dừng tác vụ đang chạy"
+            )
+            return false
+        }
+
+        return true
+    }
+
+    /// Tự động dừng các tác vụ bị thu hồi quyền khi Cloudflare cập nhật allowed_features trực tiếp
+    func enforceLicenseRestrictions() {
+        let lic = LicenseManager.shared
+        // 1. Dừng mọi tác vụ mà scope tương ứng đã bị khóa
+        for (grp, entry) in Array(entries) {
+            let allowed = entry.requiredScopes.contains { lic.isFeatureUnlocked($0) }
+            if !allowed {
+                entries.removeValue(forKey: grp)
+                entry.stopHandler()
+            }
+        }
+        // 2. Nếu quyền multi_task bị thu hồi trong khi đang chạy > 1 tác vụ -> chỉ giữ tác vụ mở sớm nhất
+        if !lic.isFeatureUnlocked(.multiTask) && entries.count > 1 {
+            let ordered = entries.values.sorted { $0.startedAt < $1.startedAt }
+            for extra in ordered.dropFirst() {
+                entries.removeValue(forKey: extra.group)
+                extra.stopHandler()
+            }
+            LiveUpdateManager.shared.showMaintenanceToast("🔒 Quyền Chạy Song Song đã bị thu hồi — chỉ giữ 1 chức năng đang chạy.")
+        }
+        syncPublishedTasks()
+    }
+}
+
 struct BotInfo: Codable { let id, username: String; let discriminator, avatar: String?; let bot: Bool? }
 struct BotConfig: Codable {
     var token, username, userId: String
@@ -1805,6 +2089,24 @@ class DiscordClient {
         throw NSError(domain: "Remote", code: 429,
                       userInfo: [NSLocalizedDescriptionKey: "Rate limit kéo dài"])
     }
+
+    func triggerTyping(channelId: String) async throws {
+        let url = try requireURL(\.channel_typing, replacements: ["channel_id": channelId])
+        await DiscordTokenSessionPool.shared.ensureWarmedUp(for: token, scope: scope)
+        var req = try makeRequest(url: url, method: "POST", includeContentType: true)
+        req.httpBody = Data("{}".utf8)
+        let (d, r) = try await session.data(for: req)
+        DiscordTokenSessionPool.shared.ingestResponse(r, for: token)
+        if let h = r as? HTTPURLResponse {
+            if h.statusCode == 204 || (200...299).contains(h.statusCode) {
+                return
+            }
+            if h.statusCode == 429 {
+                return
+            }
+        }
+        try check(r, d)
+    }
 }
 
 // ==========================================
@@ -1828,7 +2130,8 @@ class AppState: ObservableObject {
     }
     @Published var treoNgonLineCount: Int = 10 {
         didSet {
-            let clamped = max(1, min(200, treoNgonLineCount))
+            let maxAllowed = treoNgonMaxLinesLimit
+            let clamped = max(1, min(maxAllowed, treoNgonLineCount))
             if treoNgonLineCount != clamped { treoNgonLineCount = clamped }
             if isSending && spamMode == .treoNgon { updateNowPlaying(force: true) }
         }
@@ -1836,6 +2139,18 @@ class AppState: ObservableObject {
     @Published var treoNgonLoop = true
     @Published var treoNgonTagEveryLine = false
     @Published var treoNgonNitroLimit = false
+    @Published var useFakeTyping = false {
+        didSet {
+            if useFakeTyping && !LicenseManager.shared.isFeatureUnlocked(.fakeTyping) {
+                useFakeTyping = false
+                lastError = "🔒 Chức năng Fake Typing chưa được mở khóa trên Key của bạn."
+            }
+        }
+    }
+    @Published var isStandaloneTyping = false
+    @Published var isPausedTyping = false
+    @Published var typingChannelName = ""
+    @Published var typingPulseCount = 0
     @Published var useTag = true
     @Published var targetUserId = ""
     @Published var addPrefix = false
@@ -1849,24 +2164,70 @@ class AppState: ObservableObject {
     @Published var tokenSendCount: [UUID: Int] = [:]
     @Published var lastError: String?
 
-    var treoNgonMaxChars: Int { treoNgonNitroLimit ? 4000 : 2000 }
+    var treoNgonMaxLinesLimit: Int {
+        max(1, RemoteFeatureVault.shared.treoNgonConfig()?.max_lines ?? 200)
+    }
+    var treoNgonSliderMaxLines: Int {
+        let cfgMax = RemoteFeatureVault.shared.treoNgonConfig()?.slider_max_lines ?? 100
+        return min(treoNgonMaxLinesLimit, max(10, cfgMax))
+    }
+    var treoNgonLinePresets: [Int] {
+        if let p = RemoteFeatureVault.shared.treoNgonConfig()?.presets, !p.isEmpty {
+            let valid = p.filter { $0 >= 1 && $0 <= treoNgonMaxLinesLimit }
+            if !valid.isEmpty { return valid }
+        }
+        return [5, 10, 15, 20, 30, 50].filter { $0 <= treoNgonMaxLinesLimit }
+    }
+    var treoNgonMaxChars: Int {
+        let cfg = RemoteFeatureVault.shared.treoNgonConfig()
+        if treoNgonNitroLimit {
+            return max(2000, cfg?.max_chars_nitro ?? 4000)
+        }
+        return max(500, cfg?.max_chars_normal ?? 2000)
+    }
 
     private var isCancelled = false
     private var sendTask: Task<Void, Never>?
+    private var isTypingCancelled = false
+    private var standaloneTypingTask: Task<Void, Never>?
     private var lastNPUpdate = Date.distantPast
     private var activeSpamChannelName = ""
     private var hasSyncedStartupTokens = false
-    private var isRenewingSpamPermit = false
+    private var renewingScopes: Set<FeatureScope> = []
 
-    private func ensureSpamPermitAlive() async {
-        if RemoteFeatureVault.shared.hasValidPermit(for: .spam) { return }
-        if isRenewingSpamPermit {
+    func preferredTab0Scope() -> FeatureScope {
+        let lic = LicenseManager.shared
+        if spamMode == .treoNgon && lic.isFeatureUnlocked(.treoNgon) { return .treoNgon }
+        if lic.isFeatureUnlocked(.spam) { return .spam }
+        if lic.isFeatureUnlocked(.treoNgon) { return .treoNgon }
+        if lic.isFeatureUnlocked(.fakeTyping) { return .fakeTyping }
+        return .spam
+    }
+
+    func syncAllowedSpamMode() {
+        let lic = LicenseManager.shared
+        if spamMode == .treoNhay && !lic.isFeatureUnlocked(.spam) && lic.isFeatureUnlocked(.treoNgon) {
+            spamMode = .treoNgon
+        } else if spamMode == .treoNgon && !lic.isFeatureUnlocked(.treoNgon) && lic.isFeatureUnlocked(.spam) {
+            spamMode = .treoNhay
+        }
+        if useFakeTyping && !lic.isFeatureUnlocked(.fakeTyping) {
+            useFakeTyping = false
+        }
+        if isStandaloneTyping && !lic.isFeatureUnlocked(.fakeTyping) {
+            stopStandaloneTyping()
+        }
+    }
+
+    private func ensurePermitAlive(for scope: FeatureScope) async {
+        if RemoteFeatureVault.shared.hasValidPermit(for: scope) { return }
+        if renewingScopes.contains(scope) {
             try? await Task.sleep(nanoseconds: 400_000_000)
             return
         }
-        isRenewingSpamPermit = true
-        defer { isRenewingSpamPermit = false }
-        _ = await LicenseManager.shared.authorizeFeature(.spam)
+        renewingScopes.insert(scope)
+        defer { renewingScopes.remove(scope) }
+        _ = await LicenseManager.shared.authorizeFeature(scope)
     }
 
     init() { loadTokens() }
@@ -2656,6 +3017,8 @@ class AppState: ObservableObject {
         if let pref = preferred { appendIfAllowed(pref) }
         appendIfAllowed(.tokens)
         appendIfAllowed(.spam)
+        appendIfAllowed(.treoNgon)
+        appendIfAllowed(.fakeTyping)
         appendIfAllowed(.voice)
         appendIfAllowed(.music)
         appendIfAllowed(.liveMic)
@@ -2790,7 +3153,7 @@ class AppState: ObservableObject {
         isLoading = true
         defer { isLoading = false }
 
-        let res = await fetchGuilds(for: selected, preferredScope: preferredScope ?? .spam, forceRefresh: forceRefresh)
+        let res = await fetchGuilds(for: selected, preferredScope: preferredScope ?? preferredTab0Scope(), forceRefresh: forceRefresh)
         multiGuilds = res.guilds
         guilds = res.guilds
     }
@@ -2799,12 +3162,13 @@ class AppState: ObservableObject {
         let selected = tokens.filter { selectedTokenIds.contains($0.id) && $0.isValid }
         guard let first = selected.first else { return }
         isLoading = true
-        guard await LicenseManager.shared.authorizeFeature(.spam) else {
+        let scope = preferredTab0Scope()
+        guard await LicenseManager.shared.authorizeFeature(scope) else {
             isLoading = false
             return
         }
         do {
-            let all = try await DiscordClient(token: first.token, scope: .spam).getAllChannels(guildId: g.id)
+            let all = try await DiscordClient(token: first.token, scope: scope).getAllChannels(guildId: g.id)
             channels = all.filter { $0.isSendableText || $0.isCategory }.sorted { ($0.position ?? 0) < ($1.position ?? 0) }
         } catch { lastError = error.localizedDescription }
         isLoading = false
@@ -2939,6 +3303,21 @@ class AppState: ObservableObject {
         guard !selectedTokens.isEmpty, !messages.isEmpty else { return }
         if useTag && targetUserId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return }
 
+        let requiredScope: FeatureScope = (spamMode == .treoNgon) ? .treoNgon : .spam
+        guard LicenseManager.shared.isFeatureUnlocked(requiredScope) else {
+            lastError = "🔒 Chức năng \(spamMode.displayName) chưa được mở khóa trên Key của bạn."
+            return
+        }
+
+        // Nếu đang bật Treo Typing độc lập thì gộp gọn sang phiên Spam (nếu bật useFakeTyping vẫn tiếp tục typing mượt mà)
+        if isStandaloneTyping {
+            stopStandaloneTyping()
+        }
+
+        guard MultiTaskCoordinator.shared.preflightStart(group: .spam, displayLabel: spamMode.displayName) else {
+            return
+        }
+
         isSending = true
         isPausedSending = false
         isCancelled = false
@@ -2949,13 +3328,20 @@ class AppState: ObservableObject {
         let channelId = channel.id
         let totalTokens = selectedTokens.count
         let modeDetailPart = spamMode == .treoNgon ? " • \(treoNgonLineCount) dòng/tin" : ""
+        let typingDetailPart = (useFakeTyping && LicenseManager.shared.isFeatureUnlocked(.fakeTyping)) ? " • Typing" : ""
 
+        MultiTaskCoordinator.shared.registerActive(
+            .spam,
+            label: spamMode.displayName,
+            requiredScopes: [requiredScope],
+            stopHandler: { [weak self] in self?.stopSending() }
+        )
         BackgroundManager.shared.start(tag: "spam")
         NowPlayingHelper.shared.registerSession(
             NowPlayingSessionState(
                 feature: .spam,
                 title: "\(spamMode.displayName) • #\(channel.displayName)",
-                detail: "0 tin\(modeDetailPart) • \(totalTokens) token • Delay \(String(format: "%.1fs", delaySeconds))",
+                detail: "0 tin\(modeDetailPart)\(typingDetailPart) • \(totalTokens) token • Delay \(String(format: "%.1fs", delaySeconds))",
                 controlsHint: "⏸ Tạm dừng/Tiếp tục • ◀◀/▶▶ Chỉnh Delay",
                 isPaused: false,
                 elapsedTime: 0,
@@ -2972,14 +3358,24 @@ class AppState: ObservableObject {
 
         sendTask = Task { [weak self] in
             guard let self = self else { return }
-            let ok = await LicenseManager.shared.authorizeFeature(.spam)
-            guard ok else {
-                self.lastError = "Xác thực key thất bại — không thể bắt đầu gửi tin."
-                self.isSending = false
-                self.isPausedSending = false
-                BackgroundManager.shared.stop(tag: "spam")
-                NowPlayingHelper.shared.endSession(.spam)
+            let parallelOK = await MultiTaskCoordinator.shared.verifyParallelPermissionOnServer(
+                group: .spam,
+                displayLabel: self.spamMode.displayName
+            )
+            guard parallelOK else {
+                self.stopSending()
                 return
+            }
+
+            let primaryScope: FeatureScope = (self.spamMode == .treoNgon) ? .treoNgon : .spam
+            let ok = await LicenseManager.shared.authorizeFeature(primaryScope)
+            guard ok else {
+                self.lastError = LicenseManager.shared.lastFeatureLockMessage ?? "Xác thực key thất bại — không thể bắt đầu gửi tin."
+                self.stopSending()
+                return
+            }
+            if self.useFakeTyping && LicenseManager.shared.isFeatureUnlocked(.fakeTyping) {
+                _ = await LicenseManager.shared.authorizeFeature(.fakeTyping)
             }
             await withTaskGroup(of: Void.self) { group in
                 for (index, token) in selectedTokens.enumerated() {
@@ -2994,16 +3390,23 @@ class AppState: ObservableObject {
             self.currentMessageStr = ""
             BackgroundManager.shared.stop(tag: "spam")
             NowPlayingHelper.shared.endSession(.spam)
+            MultiTaskCoordinator.shared.unregisterActive(.spam)
         }
     }
 
     private func spamLoop(token: TokenInfo, channelId: String, startIndex: Int, step: Int) async {
-        var client = DiscordClient(token: token.token, scope: .spam)
-        defer { client.invalidate() }
+        var currentScope: FeatureScope = (spamMode == .treoNgon) ? .treoNgon : .spam
+        var client = DiscordClient(token: token.token, scope: currentScope)
+        var typingClient: DiscordClient? = nil
+        defer {
+            client.invalidate()
+            typingClient?.invalidate()
+        }
         var i = startIndex
         var consecutiveErrors = 0
         var perTokenTotal = 0
         var perTokenMaxCharsOverride: Int? = nil
+        var lastTypingSentAt = Date.distantPast
 
         while !isCancelled && !Task.isCancelled {
             if isPausedSending {
@@ -3012,21 +3415,52 @@ class AppState: ObservableObject {
             }
             guard !messages.isEmpty else { break }
 
+            let desiredScope: FeatureScope = (spamMode == .treoNgon) ? .treoNgon : .spam
+            if !LicenseManager.shared.isFeatureUnlocked(desiredScope) {
+                lastError = "🔒 Chức năng \(spamMode.displayName) chưa được mở khóa trên Key của bạn."
+                break
+            }
+            if desiredScope != currentScope {
+                currentScope = desiredScope
+                MultiTaskCoordinator.shared.updateLabel(for: .spam, label: spamMode.displayName, requiredScopes: [currentScope])
+                await ensurePermitAlive(for: currentScope)
+                client.invalidate()
+                client = DiscordClient(token: token.token, scope: currentScope)
+            }
+
             let isSinglePassTreoNgon = (spamMode == .treoNgon && !treoNgonLoop)
             if isSinglePassTreoNgon && i >= messages.count { break }
 
-            // Gia hạn chủ động permit .spam trước khi hết TTL 5 phút để treo hàng nghìn tin 24/7 không bao giờ bị chặn 403!
-            if !RemoteFeatureVault.shared.hasValidPermit(for: .spam) {
-                await ensureSpamPermitAlive()
+            // Gia hạn chủ động permit trước khi hết TTL 5 phút để treo hàng nghìn tin 24/7 không bao giờ bị chặn 403!
+            if !RemoteFeatureVault.shared.hasValidPermit(for: currentScope) {
+                await ensurePermitAlive(for: currentScope)
                 client.invalidate()
-                client = DiscordClient(token: token.token, scope: .spam)
+                client = DiscordClient(token: token.token, scope: currentScope)
             } else if perTokenTotal > 0 && perTokenTotal % 160 == 0 {
                 client.invalidate()
-                client = DiscordClient(token: token.token, scope: .spam)
+                client = DiscordClient(token: token.token, scope: currentScope)
             }
 
             if perTokenTotal % 20 == 0 {
                 BackgroundManager.shared.ensureRunning()
+            }
+
+            // Fake Typing trước tin đầu tiên để hiển thị "Đang nhập..." tự nhiên trước khi tin rơi xuống
+            if perTokenTotal == 0 && useFakeTyping && LicenseManager.shared.isFeatureUnlocked(.fakeTyping) {
+                await ensurePermitAlive(for: .fakeTyping)
+                if typingClient == nil {
+                    typingClient = DiscordClient(token: token.token, scope: .fakeTyping)
+                }
+                if let tc = typingClient {
+                    try? await tc.triggerTyping(channelId: channelId)
+                    lastTypingSentAt = Date()
+                    let preDelayMs = RemoteFeatureVault.shared.fakeTypingConfig()?.pre_send_delay_ms ?? 650
+                    let clampedPre = min(2000, max(0, preDelayMs))
+                    if clampedPre > 0 {
+                        try? await Task.sleep(nanoseconds: UInt64(clampedPre) * 1_000_000)
+                        if isCancelled || Task.isCancelled { break }
+                    }
+                }
             }
 
             let msgIndex = isSinglePassTreoNgon ? i : (i % messages.count)
@@ -3053,17 +3487,17 @@ class AppState: ObservableObject {
                 }
 
                 // Lỗi 403 từ kho cấu hình hoặc hết hạn permit 5 phút -> gia hạn lại ngay và chạy tiếp!
-                if nsErr.domain == "Security" || !RemoteFeatureVault.shared.hasValidPermit(for: .spam) {
-                    await ensureSpamPermitAlive()
+                if nsErr.domain == "Security" || !RemoteFeatureVault.shared.hasValidPermit(for: currentScope) {
+                    await ensurePermitAlive(for: currentScope)
                     client.invalidate()
-                    client = DiscordClient(token: token.token, scope: .spam)
+                    client = DiscordClient(token: token.token, scope: currentScope)
                     try? await Task.sleep(nanoseconds: 900_000_000)
                     continue
                 }
 
                 // CHỈ dừng riêng token này khi Discord trả thẳng HTTP 401 (Token bị đổi mật khẩu / khóa thật)
                 if nsErr.code == 401 {
-                    let probe = DiscordClient(token: token.token, scope: .spam)
+                    let probe = DiscordClient(token: token.token, scope: currentScope)
                     defer { probe.invalidate() }
                     do {
                         _ = try await probe.validateToken()
@@ -3078,9 +3512,10 @@ class AppState: ObservableObject {
                 // Nếu token không có Nitro nhưng bật giới hạn 4000 ký tự -> Discord trả 400 -> tự hạ riêng token này về 2000 ký tự
                 if nsErr.code == 400 && spamMode == .treoNgon {
                     let activeLimit = perTokenMaxCharsOverride ?? treoNgonMaxChars
-                    if activeLimit > 2000 {
-                        perTokenMaxCharsOverride = 2000
-                        lastError = "Token \(token.username) không hỗ trợ 4000 ký tự — tự hạ về 2000 ký tự và gửi tiếp."
+                    let normalLimit = max(500, RemoteFeatureVault.shared.treoNgonConfig()?.max_chars_normal ?? 2000)
+                    if activeLimit > normalLimit {
+                        perTokenMaxCharsOverride = normalLimit
+                        lastError = "Token \(token.username) không hỗ trợ 4000 ký tự — tự hạ về \(normalLimit) ký tự và gửi tiếp."
                         try? await Task.sleep(nanoseconds: 350_000_000)
                         continue
                     } else {
@@ -3091,9 +3526,9 @@ class AppState: ObservableObject {
                 // Với mọi lỗi mạng thoáng qua (chuyển Wi-Fi/4G, timeout, 429 slowmode, 500/502/503 Cloudflare):
                 // Tạo lại kết nối mới và nghỉ ngắn rồi TIẾP TỤC SPAM 24/7 (tuyệt đối không thoát vòng lặp!)
                 if consecutiveErrors >= 3 {
-                    await ensureSpamPermitAlive()
+                    await ensurePermitAlive(for: currentScope)
                     client.invalidate()
-                    client = DiscordClient(token: token.token, scope: .spam)
+                    client = DiscordClient(token: token.token, scope: currentScope)
                 }
                 let backoff = min(6.0, 1.0 + Double(min(consecutiveErrors, 6)) * 0.75)
                 try? await Task.sleep(nanoseconds: UInt64(backoff * 1_000_000_000))
@@ -3106,6 +3541,25 @@ class AppState: ObservableObject {
             } else {
                 i = (i + step) % max(1, messages.count)
             }
+
+            // Sau khi gửi xong 1 tin, Discord sẽ tắt trạng thái typing -> nếu đang bật Fake Typing thì gọi lại /typing trong lúc chờ delay
+            if useFakeTyping && LicenseManager.shared.isFeatureUnlocked(.fakeTyping) {
+                let minIntSec = Double(max(1500, RemoteFeatureVault.shared.fakeTypingConfig()?.min_interval_ms ?? 2000)) / 1000.0
+                if Date().timeIntervalSince(lastTypingSentAt) >= minIntSec {
+                    if !RemoteFeatureVault.shared.hasValidPermit(for: .fakeTyping) {
+                        await ensurePermitAlive(for: .fakeTyping)
+                        typingClient?.invalidate()
+                        typingClient = DiscordClient(token: token.token, scope: .fakeTyping)
+                    } else if typingClient == nil {
+                        typingClient = DiscordClient(token: token.token, scope: .fakeTyping)
+                    }
+                    if let tc = typingClient {
+                        try? await tc.triggerTyping(channelId: channelId)
+                        lastTypingSentAt = Date()
+                    }
+                }
+            }
+
             let floorSec = max(0.1, LiveUpdateManager.shared.minSpamDelaySec)
             let baseDelay = max(floorSec, delaySeconds)
             let d = max(floorSec, baseDelay + Double.random(in: -0.25...0.25) * baseDelay)
@@ -3139,6 +3593,185 @@ class AppState: ObservableObject {
         isSending = false
         BackgroundManager.shared.stop(tag: "spam")
         NowPlayingHelper.shared.endSession(.spam)
+        MultiTaskCoordinator.shared.unregisterActive(.spam)
+    }
+
+    // MARK: - STANDALONE FAKE TYPING 24/7 (TREO "ĐANG NHẬP..." ĐỘC LẬP, BẬT/TẮT LINH HOẠT)
+    func startStandaloneTyping(channel: Channel) {
+        guard LicenseManager.shared.isFeatureUnlocked(.fakeTyping) else {
+            lastError = "🔒 Chức năng Fake Typing chưa được mở khóa trên Key của bạn."
+            return
+        }
+        if isSending {
+            useFakeTyping = true
+            return
+        }
+        let selectedTokens = tokens.filter { selectedTokenIds.contains($0.id) && $0.isValid }
+        guard !selectedTokens.isEmpty else {
+            lastError = "Chưa có Token Live nào được chọn để bật Fake Typing."
+            return
+        }
+
+        guard MultiTaskCoordinator.shared.preflightStart(group: .fakeTyping, displayLabel: "Fake Typing") else {
+            return
+        }
+
+        stopStandaloneTyping()
+        isStandaloneTyping = true
+        isPausedTyping = false
+        isTypingCancelled = false
+        typingChannelName = channel.displayName
+        typingPulseCount = 0
+        lastError = nil
+        let channelId = channel.id
+
+        MultiTaskCoordinator.shared.registerActive(
+            .fakeTyping,
+            label: "Fake Typing",
+            requiredScopes: [.fakeTyping],
+            stopHandler: { [weak self] in self?.stopStandaloneTyping() }
+        )
+        BackgroundManager.shared.start(tag: "fakeTyping")
+        NowPlayingHelper.shared.registerSession(
+            NowPlayingSessionState(
+                feature: .fakeTyping,
+                title: "Fake Typing • #\(channel.displayName)",
+                detail: "\(selectedTokens.count) token • Đang khởi chạy...",
+                controlsHint: "⏸ Tạm dừng/Tiếp tục Fake Typing",
+                isPaused: false,
+                elapsedTime: 0,
+                duration: 0,
+                isLiveStream: true,
+                onPlay: { [weak self] in self?.resumeStandaloneTyping() },
+                onPause: { [weak self] in self?.pauseStandaloneTyping() },
+                onStop: { [weak self] in self?.stopStandaloneTyping() }
+            ),
+            focus: true
+        )
+
+        standaloneTypingTask = Task { [weak self] in
+            guard let self = self else { return }
+            let parallelOK = await MultiTaskCoordinator.shared.verifyParallelPermissionOnServer(
+                group: .fakeTyping,
+                displayLabel: "Fake Typing"
+            )
+            guard parallelOK else {
+                self.stopStandaloneTyping()
+                return
+            }
+
+            let ok = await LicenseManager.shared.authorizeFeature(.fakeTyping)
+            guard ok else {
+                self.lastError = LicenseManager.shared.lastFeatureLockMessage ?? "Xác thực quyền Fake Typing trên Cloudflare thất bại."
+                self.stopStandaloneTyping()
+                return
+            }
+
+            let maxToks = max(1, RemoteFeatureVault.shared.fakeTypingConfig()?.max_concurrent_tokens ?? 10)
+            let activeTokens = Array(selectedTokens.prefix(maxToks))
+
+            await withTaskGroup(of: Void.self) { group in
+                for (idx, tok) in activeTokens.enumerated() {
+                    group.addTask { [weak self] in
+                        guard let self = self else { return }
+                        if idx > 0 {
+                            try? await Task.sleep(nanoseconds: UInt64(idx) * 300_000_000)
+                        }
+                        await self.standaloneTypingLoop(token: tok, channelId: channelId, activeCount: activeTokens.count)
+                    }
+                }
+            }
+
+            self.isStandaloneTyping = false
+            self.isPausedTyping = false
+            BackgroundManager.shared.stop(tag: "fakeTyping")
+            NowPlayingHelper.shared.endSession(.fakeTyping)
+            MultiTaskCoordinator.shared.unregisterActive(.fakeTyping)
+        }
+    }
+
+    private func standaloneTypingLoop(token: TokenInfo, channelId: String, activeCount: Int) async {
+        var client = DiscordClient(token: token.token, scope: .fakeTyping)
+        defer { client.invalidate() }
+        var pulses = 0
+
+        while !isTypingCancelled && !Task.isCancelled {
+            if isPausedTyping {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                continue
+            }
+            if !LicenseManager.shared.isFeatureUnlocked(.fakeTyping) {
+                break
+            }
+            if !RemoteFeatureVault.shared.hasValidPermit(for: .fakeTyping) {
+                await ensurePermitAlive(for: .fakeTyping)
+                client.invalidate()
+                client = DiscordClient(token: token.token, scope: .fakeTyping)
+            }
+            if pulses % 10 == 0 {
+                BackgroundManager.shared.ensureRunning()
+            }
+
+            do {
+                try await client.triggerTyping(channelId: channelId)
+                pulses += 1
+                typingPulseCount += 1
+                updateTypingNowPlaying(tokenCount: activeCount)
+            } catch {
+                if isTypingCancelled || Task.isCancelled { break }
+                let nsErr = error as NSError
+                if nsErr.code == 401 {
+                    lastError = "Token \(token.username) hết hạn (401) — đã ngắt Fake Typing riêng token này."
+                    return
+                }
+                if nsErr.domain == "Security" || !RemoteFeatureVault.shared.hasValidPermit(for: .fakeTyping) {
+                    await ensurePermitAlive(for: .fakeTyping)
+                    client.invalidate()
+                    client = DiscordClient(token: token.token, scope: .fakeTyping)
+                }
+            }
+
+            let cfgMs = RemoteFeatureVault.shared.fakeTypingConfig()?.refresh_interval_ms ?? 7500
+            let clampedMs = min(9500, max(2000, cfgMs))
+            let sec = Double(clampedMs) / 1000.0
+            let jittered = max(2.0, min(9.5, sec + Double.random(in: -0.4...0.4)))
+            do { try await Task.sleep(nanoseconds: UInt64(jittered * 1_000_000_000)) } catch { break }
+        }
+    }
+
+    func pauseStandaloneTyping() {
+        guard isStandaloneTyping else { return }
+        isPausedTyping = true
+        updateTypingNowPlaying(tokenCount: selectedTokenIds.count, force: true)
+    }
+
+    func resumeStandaloneTyping() {
+        guard isStandaloneTyping else { return }
+        isPausedTyping = false
+        updateTypingNowPlaying(tokenCount: selectedTokenIds.count, force: true)
+    }
+
+    func stopStandaloneTyping() {
+        isTypingCancelled = true
+        isPausedTyping = false
+        standaloneTypingTask?.cancel()
+        standaloneTypingTask = nil
+        isStandaloneTyping = false
+        BackgroundManager.shared.stop(tag: "fakeTyping")
+        NowPlayingHelper.shared.endSession(.fakeTyping)
+        MultiTaskCoordinator.shared.unregisterActive(.fakeTyping)
+    }
+
+    private func updateTypingNowPlaying(tokenCount: Int, force: Bool = false) {
+        let now = Date()
+        guard force || now.timeIntervalSince(lastNPUpdate) >= 1.0 else { return }
+        lastNPUpdate = now
+        NowPlayingHelper.shared.updateSession(
+            .fakeTyping,
+            title: "\(isPausedTyping ? "Tạm dừng Typing" : "Fake Typing") • #\(typingChannelName)",
+            detail: "\(tokenCount) token • \(typingPulseCount) nhịp đang nhập...",
+            isPaused: isPausedTyping
+        )
     }
 
     private func updateNowPlaying(force: Bool = false) {
@@ -3147,10 +3780,11 @@ class AppState: ObservableObject {
         lastNPUpdate = now
         let titlePrefix = isPausedSending ? "Tạm dừng" : spamMode.displayName
         let modeDetailPart = spamMode == .treoNgon ? " • \(treoNgonLineCount) dòng/tin" : ""
+        let typingDetailPart = (useFakeTyping && LicenseManager.shared.isFeatureUnlocked(.fakeTyping)) ? " • Typing" : ""
         NowPlayingHelper.shared.updateSession(
             .spam,
             title: "\(titlePrefix) • #\(activeSpamChannelName)",
-            detail: "\(totalSent) tin\(modeDetailPart) • \(selectedTokenIds.count) token • Delay \(String(format: "%.1fs", delaySeconds))",
+            detail: "\(totalSent) tin\(modeDetailPart)\(typingDetailPart) • \(selectedTokenIds.count) token • Delay \(String(format: "%.1fs", delaySeconds))",
             isPaused: isPausedSending
         )
     }
@@ -3625,11 +4259,26 @@ class BotManager: ObservableObject {
 
     func runNuke(guild: Guild, options: NukeConfig) async {
         guard config != nil else { return }
+        guard MultiTaskCoordinator.shared.preflightStart(group: .botNuke, displayLabel: "Bot Nuke") else {
+            return
+        }
+        guard await MultiTaskCoordinator.shared.verifyParallelPermissionOnServer(group: .botNuke, displayLabel: "Bot Nuke") else {
+            return
+        }
         guard await LicenseManager.shared.authorizeFeature(.botNuke), let c = client else {
             tokenError = "Xác thực bản quyền thất bại."
             return
         }
         isNuking = true; isCancelled = false; nukeLog = []; reset()
+        MultiTaskCoordinator.shared.registerActive(
+            .botNuke,
+            label: "Bot Nuke",
+            requiredScopes: [.botNuke],
+            stopHandler: { [weak self] in self?.stopNuke() }
+        )
+        defer {
+            MultiTaskCoordinator.shared.unregisterActive(.botNuke)
+        }
         BackgroundManager.shared.start(tag: "botNuke")
         NowPlayingHelper.shared.registerSession(
             NowPlayingSessionState(
@@ -4051,12 +4700,27 @@ class UserNukeManager: ObservableObject {
         guard !selectedTokenIds.isEmpty else { return }
         let sel = tokens.filter { selectedTokenIds.contains($0.id) && $0.isValid }
         guard !sel.isEmpty else { return }
+        guard MultiTaskCoordinator.shared.preflightStart(group: .userNuke, displayLabel: "User Nuke") else {
+            return
+        }
+        guard await MultiTaskCoordinator.shared.verifyParallelPermissionOnServer(group: .userNuke, displayLabel: "User Nuke") else {
+            return
+        }
         guard await LicenseManager.shared.authorizeFeature(.userNuke) else {
             importError = "Xác thực bản quyền thất bại."
             return
         }
 
         isNuking = true; isCancelled = false; nukeLog = []; reset()
+        MultiTaskCoordinator.shared.registerActive(
+            .userNuke,
+            label: "User Nuke",
+            requiredScopes: [.userNuke],
+            stopHandler: { [weak self] in self?.stop() }
+        )
+        defer {
+            MultiTaskCoordinator.shared.unregisterActive(.userNuke)
+        }
         BackgroundManager.shared.start(tag: "userNuke")
         NowPlayingHelper.shared.registerSession(
             NowPlayingSessionState(
@@ -4508,7 +5172,7 @@ final class LicenseManager: ObservableObject {
         if scope == .support { return true }
         if allowedFeatures.contains("all") { return true }
         if scope == .tokens {
-            let tokenUsers: Set<String> = ["tokens", "spam", "voice", "music", "live_mic", "fake_game", "user_nuke"]
+            let tokenUsers: Set<String> = ["tokens", "spam", "treo_ngon", "fake_typing", "voice", "music", "live_mic", "fake_game", "user_nuke"]
             return !allowedFeatures.isDisjoint(with: tokenUsers)
         }
         return allowedFeatures.contains(scope.rawValue)
@@ -4544,6 +5208,7 @@ final class LicenseManager: ObservableObject {
         if !isFeatureUnlocked(.voice) { VoiceRoomManager.shared.stopTreo() }
         if !isFeatureUnlocked(.music) && !isFeatureUnlocked(.liveMic) { MusicStreamManager.shared.stop() }
         if !isFeatureUnlocked(.fakeGame) { FakeGameManager.shared.stopStandalone() }
+        MultiTaskCoordinator.shared.enforceLicenseRestrictions()
     }
 
     private let keyStoreKey = "QT_LicenseKey_Server"
@@ -5694,6 +6359,9 @@ struct SpamDiscordApp: App {
                     if app.isSending, license.isUnlocked {
                         BackgroundManager.shared.start(tag: "spam")
                     }
+                    if app.isStandaloneTyping, license.isUnlocked {
+                        BackgroundManager.shared.start(tag: "fakeTyping")
+                    }
                     if voiceRoom.isRunning {
                         BackgroundManager.shared.start(tag: "treo")
                     }
@@ -5711,7 +6379,7 @@ struct SpamDiscordApp: App {
                     }
                     NowPlayingHelper.shared.refreshNowPlaying()
                 case .background, .inactive:
-                    if voiceRoom.isRunning || musicStream.isPlaying || fakeGame.isRunningStandalone || app.isSending || bot.isNuking || userNuke.isNuking || BackgroundManager.shared.isKeepAliveActive {
+                    if voiceRoom.isRunning || musicStream.isPlaying || fakeGame.isRunningStandalone || app.isSending || app.isStandaloneTyping || bot.isNuking || userNuke.isNuking || BackgroundManager.shared.isKeepAliveActive {
                         BackgroundManager.shared.ensureRunning()
                         NowPlayingHelper.shared.refreshNowPlaying()
                     }
@@ -5725,7 +6393,12 @@ struct SpamDiscordApp: App {
                         }
                         if fakeGame.isRunningStandalone { activeScopes.insert(.fakeGame) }
                         if UserSupportManager.shared.hasActiveOpenTicket { activeScopes.insert(.support) }
-                        if app.isSending { activeScopes.insert(.spam) }
+                        if app.isSending {
+                            activeScopes.insert(app.spamMode == .treoNgon ? .treoNgon : .spam)
+                            if app.useFakeTyping { activeScopes.insert(.fakeTyping) }
+                        }
+                        if app.isStandaloneTyping { activeScopes.insert(.fakeTyping) }
+                        if MultiTaskCoordinator.shared.isParallelActive { activeScopes.insert(.multiTask) }
                         if bot.isNuking { activeScopes.insert(.botNuke) }
                         if userNuke.isNuking { activeScopes.insert(.userNuke) }
                         license.markDidEnterBackground(activeScopes: activeScopes)
@@ -5739,11 +6412,13 @@ struct SpamDiscordApp: App {
                     Task { @MainActor in await app.syncExistingTokensIfNeeded() }
                 } else {
                     app.stopSending()
+                    app.stopStandaloneTyping()
                     bot.stopNuke()
                     userNuke.stop()
                     voiceRoom.stopTreo()
                     musicStream.stop()
                     fakeGame.stopStandalone()
+                    MultiTaskCoordinator.shared.clearAll()
                     BackgroundManager.shared.stopAll()
                     NowPlayingHelper.shared.stop()
                 }
@@ -9141,6 +9816,11 @@ final class VoiceRoomManager: ObservableObject {
             return
         }
 
+        guard MultiTaskCoordinator.shared.preflightStart(group: .voice, displayLabel: "Treo Room 24/7") else {
+            addLog("⛔ Không thể bắt đầu Treo Room do xung đột hoặc Key chưa mở Chạy Song Song")
+            return
+        }
+
         stopTreo()
 
         isRunning = true
@@ -9151,6 +9831,12 @@ final class VoiceRoomManager: ObservableObject {
 
         addLog("Bắt đầu treo room [\(channelName)] (\(tokens.count) tài khoản)")
 
+        MultiTaskCoordinator.shared.registerActive(
+            .voice,
+            label: "Treo Room 24/7",
+            requiredScopes: [.voice],
+            stopHandler: { [weak self] in self?.stopTreo() }
+        )
         BackgroundManager.shared.start(tag: "treo")
         NowPlayingHelper.shared.registerSession(
             NowPlayingSessionState(
@@ -9239,6 +9925,15 @@ final class VoiceRoomManager: ObservableObject {
         joinTask?.cancel()
         joinTask = Task { @MainActor [weak self] in
             guard let self = self else { return }
+            let parallelOK = await MultiTaskCoordinator.shared.verifyParallelPermissionOnServer(
+                group: .voice,
+                displayLabel: "Treo Room 24/7"
+            )
+            guard parallelOK else {
+                self.addLog("⛔ Máy chủ Cloudflare từ chối chạy song song cho Treo Room")
+                self.stopTreo()
+                return
+            }
             let authorized = await LicenseManager.shared.authorizeFeature(.voice)
             guard authorized else {
                 self.addLog("❌ Xác thực bản quyền chức năng Treo Voice thất bại")
@@ -9328,6 +10023,7 @@ final class VoiceRoomManager: ObservableObject {
         TreoRoomLiveMicManager.shared.stopInTreoRoom(restoreSession: false)
         NowPlayingHelper.shared.endSession(.treoVoice)
         BackgroundManager.shared.stop(tag: "treo")
+        MultiTaskCoordinator.shared.unregisterActive(.voice)
         if !(MusicStreamManager.shared.isPlaying && !MusicStreamManager.shared.isPaused && !MusicStreamManager.shared.isMicMuted && MusicStreamManager.shared.sourceMode.usesMicrophone) {
             LiveMicCaptureEngine.shared.stopCapture(restorePlaybackSession: false)
             BackgroundManager.shared.releaseMicrophoneAndSyncSession()
@@ -9869,6 +10565,12 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
             return
         }
 
+        let musicTaskLabel = (sourceMode == .liveMicOnly) ? "Live Mic" : "Xả Nhạc"
+        guard MultiTaskCoordinator.shared.preflightStart(group: .music, displayLabel: musicTaskLabel) else {
+            statusText = "⛔ Không thể bắt đầu \(musicTaskLabel) (xung đột hoặc chưa mở Chạy Song Song)"
+            return
+        }
+
         stopSpam()
 
         isPlaying = true
@@ -9881,6 +10583,13 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
         addLog("⚡ Khởi động [\(sourceMode.rawValue)]: Kết nối \(tokensToUse.count) Token vào phòng [\(channelId)]")
 
         let displayTitle = (sourceMode == .liveMicOnly) ? "🎙️ Nói Qua Mic Trực Tiếp" : currentSongTitle
+        let reqMusicScopes: [FeatureScope] = (sourceMode == .liveMicOnly) ? [.liveMic] : (sourceMode == .musicAndMic ? [.music, .liveMic] : [.music])
+        MultiTaskCoordinator.shared.registerActive(
+            .music,
+            label: musicTaskLabel,
+            requiredScopes: reqMusicScopes,
+            stopHandler: { [weak self] in self?.stopSpam() }
+        )
         BackgroundManager.shared.start(tag: "music")
         NowPlayingHelper.shared.registerSession(
             NowPlayingSessionState(
@@ -9908,6 +10617,18 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
 
         Task { [weak self] in
             guard let self = self else { return }
+
+            let parallelOK = await MultiTaskCoordinator.shared.verifyParallelPermissionOnServer(
+                group: .music,
+                displayLabel: musicTaskLabel
+            )
+            guard parallelOK else {
+                await MainActor.run {
+                    self.statusText = "⛔ Cloudflare từ chối chạy song song cho \(musicTaskLabel)"
+                    self.stopSpam()
+                }
+                return
+            }
 
             if curMode.usesMicrophone {
                 if TreoRoomLiveMicManager.shared.isEnabled {
@@ -10151,6 +10872,7 @@ final class MusicStreamManager: NSObject, ObservableObject, AVAudioPlayerDelegat
 
         NowPlayingHelper.shared.endSession(.music)
         BackgroundManager.shared.stop(tag: "music")
+        MultiTaskCoordinator.shared.unregisterActive(.music)
 
         let treoStillUsingMic = TreoRoomLiveMicManager.shared.isEnabled && !TreoRoomLiveMicManager.shared.isMuted && VoiceRoomManager.shared.isRunning
         if !treoStillUsingMic {
@@ -13518,6 +14240,8 @@ struct VoiceGuildPickerSheet: View {
             if lic.isFeatureUnlocked(.voice) { scopeOrder.append(.voice) }
         }
         if lic.isFeatureUnlocked(.spam) { scopeOrder.append(.spam) }
+        if lic.isFeatureUnlocked(.treoNgon) { scopeOrder.append(.treoNgon) }
+        if lic.isFeatureUnlocked(.fakeTyping) { scopeOrder.append(.fakeTyping) }
 
         var resolvedScope: FeatureScope? = nil
         for s in scopeOrder {

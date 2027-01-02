@@ -15,6 +15,7 @@ enum NowPlayingFeature: String, CaseIterable, Identifiable, Hashable {
     case treoVoice
     case fakeGame
     case spam
+    case fakeTyping
     case botNuke
     case userNuke
     case tokenCheck
@@ -28,6 +29,7 @@ enum NowPlayingFeature: String, CaseIterable, Identifiable, Hashable {
         case .treoVoice: return "Treo Voice 24/7"
         case .fakeGame: return "Fake Game 24/7"
         case .spam: return "Treo Nhây / Ngôn"
+        case .fakeTyping: return "Fake Typing"
         case .botNuke: return "Bot Nuke"
         case .userNuke: return "User Nuke"
         case .tokenCheck: return "Check Token"
@@ -41,6 +43,7 @@ enum NowPlayingFeature: String, CaseIterable, Identifiable, Hashable {
         case .treoVoice: return "waveform"
         case .fakeGame: return "gamecontroller.fill"
         case .spam: return "paperplane.fill"
+        case .fakeTyping: return "ellipsis.bubble.fill"
         case .botNuke: return "bolt.shield.fill"
         case .userNuke: return "exclamationmark.triangle.fill"
         case .tokenCheck: return "person.2.fill"
@@ -50,7 +53,7 @@ enum NowPlayingFeature: String, CaseIterable, Identifiable, Hashable {
 
     var targetTabIndex: Int {
         switch self {
-        case .spam: return 0
+        case .spam, .fakeTyping: return 0
         case .tokenCheck: return 1
         case .music, .treoVoice: return 2
         case .fakeGame: return 3
@@ -69,6 +72,8 @@ enum NowPlayingFeature: String, CaseIterable, Identifiable, Hashable {
             return [Color(red: 0.08, green: 0.74, blue: 0.54), Color(red: 0.12, green: 0.62, blue: 0.96)]
         case .spam:
             return [Color(red: 0.28, green: 0.39, blue: 0.98), Color(red: 0.16, green: 0.67, blue: 0.96)]
+        case .fakeTyping:
+            return [Color(red: 0.06, green: 0.68, blue: 0.78), Color(red: 0.24, green: 0.44, blue: 0.96)]
         case .botNuke:
             return [Color(red: 0.92, green: 0.20, blue: 0.26), Color(red: 0.96, green: 0.48, blue: 0.18)]
         case .userNuke:
@@ -90,6 +95,8 @@ enum NowPlayingFeature: String, CaseIterable, Identifiable, Hashable {
             return (UIColor(red: 0.08, green: 0.74, blue: 0.54, alpha: 1), UIColor(red: 0.12, green: 0.62, blue: 0.96, alpha: 1))
         case .spam:
             return (UIColor(red: 0.28, green: 0.39, blue: 0.98, alpha: 1), UIColor(red: 0.16, green: 0.67, blue: 0.96, alpha: 1))
+        case .fakeTyping:
+            return (UIColor(red: 0.06, green: 0.68, blue: 0.78, alpha: 1), UIColor(red: 0.24, green: 0.44, blue: 0.96, alpha: 1))
         case .botNuke:
             return (UIColor(red: 0.92, green: 0.20, blue: 0.26, alpha: 1), UIColor(red: 0.96, green: 0.48, blue: 0.18, alpha: 1))
         case .userNuke:
@@ -108,6 +115,7 @@ enum NowPlayingFeature: String, CaseIterable, Identifiable, Hashable {
         case .treoVoice: return 90
         case .fakeGame: return 85
         case .spam: return 80
+        case .fakeTyping: return 75
         case .botNuke: return 70
         case .userNuke: return 65
         case .tokenCheck: return 50
@@ -197,6 +205,10 @@ enum StudioPalette {
         colors: [Color(red: 0.49, green: 0.25, blue: 0.96), Color(red: 0.84, green: 0.24, blue: 0.68)],
         startPoint: .topLeading, endPoint: .bottomTrailing
     )
+    static let fakeTypingGradient = LinearGradient(
+        colors: [Color(red: 0.06, green: 0.68, blue: 0.78), Color(red: 0.24, green: 0.44, blue: 0.96)],
+        startPoint: .topLeading, endPoint: .bottomTrailing
+    )
     static let tokenGradient = LinearGradient(
         colors: [Color(red: 0.10, green: 0.72, blue: 0.56), Color(red: 0.22, green: 0.52, blue: 0.96)],
         startPoint: .topLeading, endPoint: .bottomTrailing
@@ -236,7 +248,7 @@ struct ModernBottomTabBar: View {
 
     private func isTabLocked(_ index: Int) -> Bool {
         switch index {
-        case 0: return !license.isFeatureUnlocked(.spam)
+        case 0: return !license.isFeatureUnlocked(.spam) && !license.isFeatureUnlocked(.treoNgon) && !license.isFeatureUnlocked(.fakeTyping)
         case 1: return !license.isFeatureUnlocked(.tokens)
         case 2: return !license.isFeatureUnlocked(.voice) && !license.isFeatureUnlocked(.music) && !license.isFeatureUnlocked(.liveMic)
         case 3: return !license.isFeatureUnlocked(.fakeGame)

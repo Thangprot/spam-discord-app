@@ -151,13 +151,16 @@ VIETQR_BANK_MAP: Dict[str, str] = {
 
 # Danh mục chức năng bán lẻ (khớp 100% với FEATURE_CATALOG trên Cloudflare Worker!)
 FEATURE_CATALOG_BOT: Dict[str, Dict[str, Any]] = {
-    "spam":      {"label": "💬 Spam Tin Nhắn",         "default_pct": 35, "aliases": ["spam", "sp"]},
-    "voice":     {"label": "🎙️ Treo Voice 24/7",       "default_pct": 30, "aliases": ["voice", "treo", "treovoice", "room"]},
-    "music":     {"label": "🎵 Xả Nhạc Voice",         "default_pct": 30, "aliases": ["music", "nhac", "xanhac"]},
-    "live_mic":  {"label": "🎤 Live Mic 1000dB & Vang", "default_pct": 35, "aliases": ["mic", "livemic", "live_mic", "noimic"]},
-    "fake_game": {"label": "🎮 Fake Game Presence",    "default_pct": 25, "aliases": ["game", "fakegame", "fake_game"]},
-    "bot_nuke":  {"label": "🤖 Bot Nuke Server",       "default_pct": 40, "aliases": ["botnuke", "bot_nuke", "bnuke"]},
-    "user_nuke": {"label": "🔥 User Nuke Server",      "default_pct": 40, "aliases": ["usernuke", "user_nuke", "unuke"]},
+    "spam":        {"label": "💬 Spam — Treo Nhây",       "default_pct": 30, "aliases": ["spam", "sp", "nhay", "treonhay"]},
+    "treo_ngon":   {"label": "📜 Treo Ngôn Nhiều Dòng",   "default_pct": 30, "aliases": ["ngon", "treongon", "treo_ngon"]},
+    "fake_typing": {"label": "⌨️ Fake Typing",            "default_pct": 20, "aliases": ["typing", "faketyping", "fake_typing"]},
+    "multi_task":  {"label": "⚡ Chạy Song Song Đa Nhiệm", "default_pct": 35, "aliases": ["multi", "songsong", "multitask", "multi_task", "danhien", "danhiệm"]},
+    "voice":       {"label": "🎙️ Treo Voice 24/7",         "default_pct": 30, "aliases": ["voice", "treo", "treovoice", "room"]},
+    "music":       {"label": "🎵 Xả Nhạc Voice",           "default_pct": 30, "aliases": ["music", "nhac", "xanhac"]},
+    "live_mic":    {"label": "🎤 Live Mic 1000dB & Vang",  "default_pct": 35, "aliases": ["mic", "livemic", "live_mic", "noimic"]},
+    "fake_game":   {"label": "🎮 Fake Game Presence",      "default_pct": 25, "aliases": ["game", "fakegame", "fake_game"]},
+    "bot_nuke":    {"label": "🤖 Bot Nuke Server",         "default_pct": 40, "aliases": ["botnuke", "bot_nuke", "bnuke"]},
+    "user_nuke":   {"label": "🔥 User Nuke Server",        "default_pct": 40, "aliases": ["usernuke", "user_nuke", "unuke"]},
 }
 FEATURE_ALIAS_TO_ID: Dict[str, str] = {}
 for _fid, _fmeta in FEATURE_CATALOG_BOT.items():

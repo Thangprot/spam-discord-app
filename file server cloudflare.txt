@@ -29,7 +29,7 @@ const SEC_HEADERS_HTML = {
 // (Trong app iOS KHÔNG lưu bất cứ URL, route hay header nào của Discord!)
 // ============================================================================
 const SERVER_MASTER_SECRET = "QT_v2_SEC_9b8f2a4c7e1d5a8b3c6e9f2a4d7b1e8f";
-const CONFIG_VERSION = 5;
+const CONFIG_VERSION = 6;
 
 const REMOTE_PUBLIC_ASSETS = {
   cdn_avatars: "https://cdn.discordapp.com/avatars",
@@ -84,6 +84,7 @@ const REMOTE_FUNCTIONAL_CONFIG = {
     guild_channels: "/guilds/{guild_id}/channels",
     channel: "/channels/{channel_id}",
     channel_messages: "/channels/{channel_id}/messages",
+    channel_typing: "/channels/{channel_id}/typing",
     guild_ban: "/guilds/{guild_id}/bans/{user_id}",
     app_external_assets: "/applications/{app_id}/external-assets",
   },
@@ -149,6 +150,35 @@ const REMOTE_FUNCTIONAL_CONFIG = {
     robot_comb_samples: 178,
     echo_delay_l: 8640,
     echo_delay_r: 12960,
+  },
+  treo_ngon: {
+    default_lines: 10,
+    min_lines: 1,
+    max_lines: 200,
+    slider_max_lines: 100,
+    max_chars_normal: 2000,
+    max_chars_nitro: 4000,
+    presets: [5, 10, 15, 20, 30, 50],
+  },
+  fake_typing: {
+    refresh_interval_ms: 7500,
+    min_interval_ms: 2000,
+    max_interval_ms: 9500,
+    pre_send_delay_ms: 650,
+    max_concurrent_tokens: 10,
+  },
+  multi_task: {
+    enabled: true,
+    max_concurrent_groups: 4,
+    // Các nhóm chức năng xung đột cứng — TUYỆT ĐỐI không chạy cùng lúc kể cả khi Key đã mở khóa Chạy Song Song
+    exclusive_groups: [
+      ["music", "voice"],
+      ["bot_nuke", "user_nuke"],
+    ],
+    conflict_messages: {
+      "music|voice": "Không thể chạy đồng thời Xả Nhạc và Treo Room 24/7 vì xung đột phòng Voice & luồng âm thanh. Vui lòng dừng 1 trong 2 trước!",
+      "bot_nuke|user_nuke": "Không thể chạy đồng thời Bot Nuke và User Nuke. Vui lòng dừng tác vụ Nuke đang chạy trước!",
+    },
   },
   game_presets: [
     { id: "lqmb", name: "Arena of Valor", app_id: "", icon_hash: "", ext_icon: "https://is1-ssl.mzstatic.com/image/thumb/Purple211/v4/3f/db/83/3fdb836a-2012-28e5-ef34-45ff04c15708/AppIcon-1x_U007emarketing-0-11-0-85-220-0.png/512x512bb.jpg", aliases: ["lien quan", "liên quân", "lien quan mobile", "liên quân mobile", "garena liên quân mobile", "lqmb", "aov"], details: "Đấu Xếp Hạng • Chiến Tướng", state: "Trong trận (5v5)", symbol: "shield.lefthalf.filled", c1: [0.90, 0.56, 0.10], c2: [0.72, 0.16, 0.18] },
@@ -245,7 +275,10 @@ const REMOTE_SUPPORT_CONFIG = {
 };
 
 const FEATURE_CATALOG = [
-  { id: "spam", label: "Spam Tin Nhắn", short_label: "Spam", icon: "paperplane.fill" },
+  { id: "spam", label: "Spam — Treo Nhây", short_label: "Treo Nhây", icon: "paperplane.fill" },
+  { id: "treo_ngon", label: "Treo Ngôn Nhiều Dòng", short_label: "Treo Ngôn", icon: "doc.text.fill" },
+  { id: "fake_typing", label: "Fake Typing (Đang nhập...)", short_label: "Fake Typing", icon: "ellipsis.bubble.fill" },
+  { id: "multi_task", label: "Chạy Song Song Đa Nhiệm", short_label: "Chạy Song Song", icon: "square.stack.3d.up.fill" },
   { id: "voice", label: "Treo Voice 24/7", short_label: "Treo Voice", icon: "waveform.circle.fill" },
   { id: "music", label: "Xả Nhạc Voice", short_label: "Xả Nhạc", icon: "music.note" },
   { id: "live_mic", label: "Live Mic 1000dB & Vang", short_label: "Live Mic", icon: "mic.fill" },
@@ -254,7 +287,7 @@ const FEATURE_CATALOG = [
   { id: "user_nuke", label: "User Nuke Server", short_label: "User Nuke", icon: "flame.fill" },
 ];
 const SELLABLE_FEATURE_IDS = new Set(FEATURE_CATALOG.map(f => f.id));
-const TOKEN_DEPENDENT_FEATURES = new Set(["spam", "voice", "music", "live_mic", "fake_game", "user_nuke"]);
+const TOKEN_DEPENDENT_FEATURES = new Set(["spam", "treo_ngon", "fake_typing", "voice", "music", "live_mic", "fake_game", "user_nuke"]);
 
 function normalizeAllowedFeatures(raw) {
   if (raw == null) return ["all"];
@@ -378,7 +411,7 @@ function formatDurationTotalVi(ms) {
   return parts.join(" ") || "<1 phút";
 }
 
-const VALID_FEATURES = new Set(["tokens", "spam", "voice", "music", "live_mic", "fake_game", "bot_nuke", "user_nuke", "support"]);
+const VALID_FEATURES = new Set(["tokens", "spam", "treo_ngon", "fake_typing", "multi_task", "voice", "music", "live_mic", "fake_game", "bot_nuke", "user_nuke", "support"]);
 
 function applyLivePatchToFunctionalConfig(baseCfg, otaCfg) {
   if (!otaCfg || otaCfg.enabled === false) return baseCfg;
@@ -387,13 +420,18 @@ function applyLivePatchToFunctionalConfig(baseCfg, otaCfg) {
   const hasHf = Boolean(
     hf.api_base || hf.gateway_url || hf.user_agent_desktop || hf.user_agent_mobile ||
     (Number(hf.client_build_number) > 0) || (Number(hf.opus_bitrate) > 0) ||
-    (Number(hf.max_boost_db) > 0) || (Number(hf.default_mic_gain_db) > 0) || extraGames.length > 0
+    (Number(hf.max_boost_db) > 0) || (Number(hf.default_mic_gain_db) > 0) ||
+    (Number(hf.max_treo_ngon_lines) > 0) || (Number(hf.fake_typing_interval_ms) > 0) ||
+    (Number(hf.max_concurrent_groups) > 0) || extraGames.length > 0
   );
   if (!hasHf) return baseCfg;
 
   const next = {
     ...baseCfg,
     audio_dsp: { ...baseCfg.audio_dsp },
+    treo_ngon: { ...baseCfg.treo_ngon },
+    fake_typing: { ...baseCfg.fake_typing },
+    multi_task: { ...baseCfg.multi_task },
   };
   if (typeof hf.api_base === "string" && hf.api_base.startsWith("https://")) {
     next.api_base = hf.api_base.trim().replace(/\/+$/, "");
@@ -438,6 +476,12 @@ function applyLivePatchToFunctionalConfig(baseCfg, otaCfg) {
   if (Number.isFinite(maxBoost) && maxBoost >= 10 && maxBoost <= 3000) next.audio_dsp.max_boost_db = maxBoost;
   const defMicGain = parseFloat(hf.default_mic_gain_db);
   if (Number.isFinite(defMicGain) && defMicGain >= 0 && defMicGain <= 500) next.audio_dsp.default_mic_gain_db = defMicGain;
+  const maxTnLines = parseInt(hf.max_treo_ngon_lines, 10) || 0;
+  if (maxTnLines >= 5 && maxTnLines <= 500) next.treo_ngon.max_lines = maxTnLines;
+  const ftMs = parseInt(hf.fake_typing_interval_ms, 10) || 0;
+  if (ftMs >= 2000 && ftMs <= 9500) next.fake_typing.refresh_interval_ms = ftMs;
+  const maxCg = parseInt(hf.max_concurrent_groups, 10) || 0;
+  if (maxCg >= 2 && maxCg <= 6) next.multi_task.max_concurrent_groups = maxCg;
 
   if (extraGames.length > 0) {
     const byId = new Map();
@@ -524,6 +568,79 @@ function buildScopedFeatureConfig(feature, otaCfg = null) {
           origin: h.origin,
           referer: h.referer,
         },
+      };
+
+    case "treo_ngon":
+      return {
+        api_base: f.api_base,
+        gateway_url: f.gateway_url,
+        cdn_avatars: f.cdn_avatars,
+        cdn_icons: f.cdn_icons,
+        user_agent_desktop: f.user_agent_desktop,
+        user_agent_mobile: f.user_agent_mobile,
+        super_properties_desktop: f.super_properties_desktop,
+        super_properties_mobile: f.super_properties_mobile,
+        origin: f.origin,
+        referer: f.referer,
+        routes: {
+          me: r.me,
+          me_guilds: r.me_guilds,
+          guild_channels: r.guild_channels,
+          channel_messages: r.channel_messages,
+        },
+        headers: {
+          auth: h.auth,
+          content_type: h.content_type,
+          json_mime: h.json_mime,
+          user_agent: h.user_agent,
+          super_props: h.super_props,
+          locale_key: h.locale_key,
+          locale_val: h.locale_val,
+          tz_key: h.tz_key,
+          tz_val: h.tz_val,
+          origin: h.origin,
+          referer: h.referer,
+        },
+        treo_ngon: f.treo_ngon,
+      };
+
+    case "fake_typing":
+      return {
+        api_base: f.api_base,
+        gateway_url: f.gateway_url,
+        cdn_avatars: f.cdn_avatars,
+        cdn_icons: f.cdn_icons,
+        user_agent_desktop: f.user_agent_desktop,
+        user_agent_mobile: f.user_agent_mobile,
+        super_properties_desktop: f.super_properties_desktop,
+        super_properties_mobile: f.super_properties_mobile,
+        origin: f.origin,
+        referer: f.referer,
+        routes: {
+          me: r.me,
+          me_guilds: r.me_guilds,
+          guild_channels: r.guild_channels,
+          channel_typing: r.channel_typing,
+        },
+        headers: {
+          auth: h.auth,
+          content_type: h.content_type,
+          json_mime: h.json_mime,
+          user_agent: h.user_agent,
+          super_props: h.super_props,
+          locale_key: h.locale_key,
+          locale_val: h.locale_val,
+          tz_key: h.tz_key,
+          tz_val: h.tz_val,
+          origin: h.origin,
+          referer: h.referer,
+        },
+        fake_typing: f.fake_typing,
+      };
+
+    case "multi_task":
+      return {
+        multi_task: f.multi_task,
       };
 
     case "voice":
@@ -2244,9 +2361,15 @@ function renderAdminDashboardPage(csrfToken) {
       </div>
 
       <div id="genFeaturesPicker" style="display:none;padding:12px;border-radius:12px;background:rgba(15,23,42,0.55);border:1px solid var(--border);margin-bottom:12px;">
-        <label style="margin-bottom:8px;">CHỌN CÁC CHỨC NĂNG ĐƯỢC PHÉP DÙNG TRÊN KEY NÀY:</label>
+        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px;margin-bottom:8px;">
+          <label style="margin-bottom:0;">CHỌN CÁC CHỨC NĂNG ĐƯỢC PHÉP DÙNG TRÊN KEY NÀY:</label>
+          <button type="button" class="btn-sm btn-slate" onclick="selectBasicWithoutMultiTask('.genFeatChk')">⚡ Full cơ bản (khóa Chạy Song Song)</button>
+        </div>
         <div class="grid-3" style="gap:8px;">
-          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="genFeatChk" value="spam" checked style="width:auto;"> 💬 Spam Tin Nhắn</label>
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="genFeatChk" value="spam" checked style="width:auto;"> 💬 Spam (Treo Nhây)</label>
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="genFeatChk" value="treo_ngon" style="width:auto;"> 📜 Treo Ngôn</label>
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="genFeatChk" value="fake_typing" style="width:auto;"> ⌨️ Fake Typing</label>
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="genFeatChk" value="multi_task" style="width:auto;"> ⚡ Chạy Song Song</label>
           <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="genFeatChk" value="voice" style="width:auto;"> 🎙️ Treo Voice 24/7</label>
           <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="genFeatChk" value="music" style="width:auto;"> 🎵 Xả Nhạc Voice</label>
           <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="genFeatChk" value="live_mic" style="width:auto;"> 🎤 Live Mic 1000dB</label>
@@ -2828,6 +2951,21 @@ function renderAdminDashboardPage(csrfToken) {
         </div>
       </div>
 
+      <div class="grid-3" style="margin-bottom:12px;">
+        <div>
+          <label>Treo Ngôn: Số Dòng Tối Đa</label>
+          <input type="number" id="otaMaxTreoNgonLines" value="200" min="5" max="500">
+        </div>
+        <div>
+          <label>Fake Typing: Chu Kỳ Gửi (ms)</label>
+          <input type="number" id="otaFakeTypingMs" value="7500" min="2000" max="9500">
+        </div>
+        <div>
+          <label>Chạy Song Song: Số Nhóm Tối Đa</label>
+          <input type="number" id="otaMaxConcurrentGroups" value="4" min="2" max="6">
+        </div>
+      </div>
+
       <div class="grid-2" style="margin-bottom:12px;">
         <div>
           <label>Ghi Đè Discord API Base (Để trống = mặc định v10)</label>
@@ -2842,7 +2980,10 @@ function renderAdminDashboardPage(csrfToken) {
       <div style="padding:12px;border-radius:12px;background:rgba(15,23,42,0.55);border:1px solid var(--border);margin-bottom:12px;">
         <label style="margin-bottom:8px;">🚧 TẠM BẢO TRÌ CHỨC NĂNG (CHỨC NĂNG ĐƯỢC TICK SẼ TẠM DỪNG &amp; BÁO BẢO TRÌ, KHÔNG PHẠT KEY KHÁCH):</label>
         <div class="grid-3" style="gap:8px;margin-bottom:10px;">
-          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="otaMaintChk" value="spam" style="width:auto;"> 💬 Spam Tin Nhắn</label>
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="otaMaintChk" value="spam" style="width:auto;"> 💬 Spam (Treo Nhây)</label>
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="otaMaintChk" value="treo_ngon" style="width:auto;"> 📜 Treo Ngôn</label>
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="otaMaintChk" value="fake_typing" style="width:auto;"> ⌨️ Fake Typing</label>
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="otaMaintChk" value="multi_task" style="width:auto;"> ⚡ Chạy Song Song</label>
           <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="otaMaintChk" value="voice" style="width:auto;"> 🎙️ Treo Voice 24/7</label>
           <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="otaMaintChk" value="music" style="width:auto;"> 🎵 Xả Nhạc Voice</label>
           <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="otaMaintChk" value="live_mic" style="width:auto;"> 🎤 Live Mic 1000dB</label>
@@ -3137,7 +3278,10 @@ function renderAdminDashboardPage(csrfToken) {
         </div>
         <div id="qFeaturesPicker" style="display:none;padding:10px;border-radius:10px;background:rgba(2,6,23,0.55);border:1px solid var(--border);margin-bottom:10px;">
           <div class="grid-3" style="gap:8px;">
-            <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:12.5px;color:var(--text);"><input type="checkbox" class="qFeatChk" value="spam" checked style="width:auto;"> 💬 Spam</label>
+            <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:12.5px;color:var(--text);"><input type="checkbox" class="qFeatChk" value="spam" checked style="width:auto;"> 💬 Treo Nhây</label>
+            <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:12.5px;color:var(--text);"><input type="checkbox" class="qFeatChk" value="treo_ngon" checked style="width:auto;"> 📜 Treo Ngôn</label>
+            <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:12.5px;color:var(--text);"><input type="checkbox" class="qFeatChk" value="fake_typing" checked style="width:auto;"> ⌨️ Fake Typing</label>
+            <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:12.5px;color:var(--text);"><input type="checkbox" class="qFeatChk" value="multi_task" style="width:auto;"> ⚡ Chạy Song Song</label>
             <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:12.5px;color:var(--text);"><input type="checkbox" class="qFeatChk" value="voice" checked style="width:auto;"> 🎙️ Treo Voice</label>
             <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:12.5px;color:var(--text);"><input type="checkbox" class="qFeatChk" value="music" checked style="width:auto;"> 🎵 Xả Nhạc</label>
             <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;font-size:12.5px;color:var(--text);"><input type="checkbox" class="qFeatChk" value="live_mic" checked style="width:auto;"> 🎤 Live Mic</label>
@@ -3411,8 +3555,14 @@ function renderAdminDashboardPage(csrfToken) {
       <div style="font-size:13px;font-weight:700;">🌟 Full Tất Cả Chức Năng</div>
       <input type="checkbox" id="editFeatAll" onchange="toggleEditFeatList()">
     </div>
+    <div style="margin-bottom:8px;">
+      <button type="button" class="btn-sm btn-slate" onclick="document.getElementById('editFeatAll').checked=false;toggleEditFeatList();selectBasicWithoutMultiTask('.editFeatChk')">⚡ Chọn Full cơ bản (khóa Chạy Song Song)</button>
+    </div>
     <div id="editFeatList" style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:14px;">
-      <label style="display:flex;align-items:center;gap:6px;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="editFeatChk" value="spam" style="width:auto;"> 💬 Spam</label>
+      <label style="display:flex;align-items:center;gap:6px;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="editFeatChk" value="spam" style="width:auto;"> 💬 Treo Nhây</label>
+      <label style="display:flex;align-items:center;gap:6px;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="editFeatChk" value="treo_ngon" style="width:auto;"> 📜 Treo Ngôn</label>
+      <label style="display:flex;align-items:center;gap:6px;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="editFeatChk" value="fake_typing" style="width:auto;"> ⌨️ Fake Typing</label>
+      <label style="display:flex;align-items:center;gap:6px;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="editFeatChk" value="multi_task" style="width:auto;"> ⚡ Chạy Song Song</label>
       <label style="display:flex;align-items:center;gap:6px;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="editFeatChk" value="voice" style="width:auto;"> 🎙️ Treo Voice</label>
       <label style="display:flex;align-items:center;gap:6px;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="editFeatChk" value="music" style="width:auto;"> 🎵 Xả Nhạc</label>
       <label style="display:flex;align-items:center;gap:6px;text-transform:none;font-size:13px;color:var(--text);"><input type="checkbox" class="editFeatChk" value="live_mic" style="width:auto;"> 🎤 Live Mic</label>
@@ -3802,6 +3952,9 @@ function renderAdminDashboardPage(csrfToken) {
       document.getElementById('otaBitrate').value = hf.opus_bitrate || 256000;
       document.getElementById('otaMaxBoost').value = hf.max_boost_db || 1000;
       document.getElementById('otaMinSpamMs').value = hf.min_spam_delay_ms || 0;
+      document.getElementById('otaMaxTreoNgonLines').value = hf.max_treo_ngon_lines || 200;
+      document.getElementById('otaFakeTypingMs').value = hf.fake_typing_interval_ms || 7500;
+      document.getElementById('otaMaxConcurrentGroups').value = hf.max_concurrent_groups || 4;
       document.getElementById('otaApiBase').value = hf.api_base || '';
       document.getElementById('otaGatewayUrl').value = hf.gateway_url || '';
       const maint = new Set(Array.isArray(ota.maintenance_features) ? ota.maintenance_features : []);
@@ -3891,6 +4044,9 @@ function renderAdminDashboardPage(csrfToken) {
           opus_bitrate: parseInt(document.getElementById('otaBitrate').value, 10) || 256000,
           max_boost_db: parseFloat(document.getElementById('otaMaxBoost').value) || 1000,
           min_spam_delay_ms: parseInt(document.getElementById('otaMinSpamMs').value, 10) || 0,
+          max_treo_ngon_lines: parseInt(document.getElementById('otaMaxTreoNgonLines').value, 10) || 200,
+          fake_typing_interval_ms: parseInt(document.getElementById('otaFakeTypingMs').value, 10) || 7500,
+          max_concurrent_groups: parseInt(document.getElementById('otaMaxConcurrentGroups').value, 10) || 4,
           api_base: document.getElementById('otaApiBase').value.trim(),
           gateway_url: document.getElementById('otaGatewayUrl').value.trim(),
         }
@@ -4821,6 +4977,11 @@ function renderAdminDashboardPage(csrfToken) {
   function toggleGenFeaturesBox() {
     const isFull = document.getElementById('inFullFeatures').checked;
     document.getElementById('genFeaturesPicker').style.display = isFull ? 'none' : 'block';
+  }
+  function selectBasicWithoutMultiTask(selector) {
+    document.querySelectorAll(selector).forEach(c => {
+      c.checked = (c.value !== 'multi_task');
+    });
   }
   function getSelectedGenFeatures() {
     if (document.getElementById('inFullFeatures').checked) return ['all'];
@@ -6905,7 +7066,7 @@ function buildSupportAiSystemPrompt(keyInfo, extraKnowledge, hasForeignKeyMentio
   const af = normalizeAllowedFeatures(keyInfo?.allowed_features);
   const isFull = af.includes("all");
   const unlockedList = isFull
-    ? "🌟 FULL TẤT CẢ CHỨC NĂNG (Spam Tin Nhắn, Quản Lý Token, Treo Voice 24/7, Xả Nhạc Voice, Live Mic 1000dB & Vang, Fake Game Rich Presence, Bot Nuke Server, User Nuke Server)"
+    ? "🌟 FULL TẤT CẢ CHỨC NĂNG (Spam Treo Nhây, Treo Ngôn Nhiều Dòng, Fake Typing, Chạy Song Song Đa Nhiệm, Quản Lý Token, Treo Voice 24/7, Xả Nhạc Voice, Live Mic 1000dB & Vang, Fake Game Rich Presence, Bot Nuke Server, User Nuke Server)"
     : (af.length ? af.map(id => getFeatureDisplayLabel(id)).join(", ") : "Chưa mở chức năng nào");
   const lockedItems = isFull
     ? []
@@ -6956,7 +7117,8 @@ function buildSupportAiSystemPrompt(keyInfo, extraKnowledge, hasForeignKeyMentio
     "- Hệ thống Key theo chức năng (Modular Key): Người dùng có thể mua Key Full hoặc thuê lẻ từng chức năng. Chức năng nào chưa mở sẽ hiển thị biểu tượng ổ khóa và không bấm vào được. Muốn mở khóa thêm chức năng -> sang tab **Nhân Viên Support** tạo yêu cầu để Support mở trực tiếp cho Key đang dùng (cập nhật tức thì không cần đổi Key!).",
     "- Danh sách 7 nhóm chức năng chính & cách dùng:",
     "  1. **Quản Lý Token (Tab Token)**: Dán Discord User Token (hỗ trợ nhiều Token), app tự kiểm tra trạng thái LIVE/DIE và hiển thị avatar/tên tài khoản. Token hợp lệ sẽ dùng chung cho các tab Spam, Voice, Xả Nhạc, Live Mic, Fake Game, User Nuke.",
-    "  2. **Spam Tin Nhắn (Tab Spam)**: Chọn 1 hoặc nhiều Token -> nhập Channel ID (ID kênh Discord) -> nhập nội dung (hoặc nhiều dòng/nhiều file), chỉnh Delay giữa các tin (khuyên >= 1.5s–3s để hạn chế rate limit) -> bấm Bắt Đầu.",
+    "  2. **Spam Tin Nhắn (Tab Spam — Treo Nhây, Treo Ngôn & Fake Typing)**: Chọn 1 hoặc nhiều Token -> chọn Server & Kênh -> chọn chế độ **Treo Nhây** (gửi từng dòng ngắn liên tục) hoặc **Treo Ngôn** (nhân bản mỗi dòng nhập vào thành nhiều dòng trong 1 tin nhắn dài gửi 1 lần, tự tối ưu giới hạn 2000/4000 ký tự) -> có thể bật/tắt **Fake Typing (Đang nhập...)** kèm lúc spam hoặc treo độc lập.",
+    "  8. **Chạy Song Song Đa Nhiệm (`multi_task`)**: Khi Key được mở khóa quyền Chạy Song Song, người dùng có thể chạy nhiều chức năng không xung đột cùng lúc (ví dụ vừa Xả Nhạc vừa Spam/Treo Ngôn/Fake Typing, hoặc vừa Treo Room vừa Spam/Fake Game). Riêng các cặp xung đột trực tiếp như **Xả Nhạc ↔ Treo Room** hoặc **Bot Nuke ↔ User Nuke** luôn không được chạy cùng lúc.",
     "  3. **Treo Voice 24/7 (Tab Voice -> Treo Voice)**: Chọn Token -> chọn Server & Kênh Voice (hoặc nhập Guild ID + Channel ID) -> bật chế độ Tắt Mic / Tắt Loa / Giả lập Stream hoặc Fake Cam Video (WebRTC 0% GPU chạy nền) -> bấm Tham Gia Voice. Hỗ trợ treo nền 24/7 kể cả tắt màn hình và hiện thanh điều khiển Dynamic Island / Lock Screen.",
     "  4. **Xả Nhạc Voice (Tab Voice -> Xả Nhạc)**: Chọn nhạc từ Thư viện / File âm thanh MP3/M4A/WAV -> chọn phòng Voice -> bật phát nhạc trực tiếp vào Voice Discord qua đường truyền Opus chất lượng cao, có thể chỉnh âm lượng, lặp bài, chuyển bài ngay trên màn hình khóa.",
     "  5. **Live Mic 1000dB & Vang DSP (Tab Voice -> Live Mic)**: Cho phép nói trực tiếp từ Mic iPhone vào kênh Voice Discord theo thời gian thực với bộ xử lý DSP: tăng Gain/Boost cực đại (lên tới 1000dB phá loa/rè theo ý muốn), hiệu ứng Vang (Reverb / Echo), Giọng Robot, đổi Pitch. Lưu ý: cần cấp quyền Microphone cho app trong Cài đặt iPhone.",
@@ -9667,6 +9829,9 @@ const DEFAULT_OTA_RELEASE = {
     max_boost_db: 1000,
     default_mic_gain_db: 0,
     min_spam_delay_ms: 0,
+    max_treo_ngon_lines: 200,
+    fake_typing_interval_ms: 7500,
+    max_concurrent_groups: 4,
     api_base: "",
     gateway_url: "",
     user_agent_desktop: "",
@@ -9755,6 +9920,9 @@ function normalizeOtaRelease(raw) {
       max_boost_db: Math.min(3000, Math.max(10, parseFloat(hfSrc.max_boost_db) || 1000)),
       default_mic_gain_db: Math.max(0, parseFloat(hfSrc.default_mic_gain_db) || 0),
       min_spam_delay_ms: Math.min(15000, Math.max(0, parseInt(hfSrc.min_spam_delay_ms, 10) || 0)),
+      max_treo_ngon_lines: Math.min(500, Math.max(5, parseInt(hfSrc.max_treo_ngon_lines, 10) || 200)),
+      fake_typing_interval_ms: Math.min(9500, Math.max(2000, parseInt(hfSrc.fake_typing_interval_ms, 10) || 7500)),
+      max_concurrent_groups: Math.min(6, Math.max(2, parseInt(hfSrc.max_concurrent_groups, 10) || 4)),
       api_base: (typeof hfSrc.api_base === "string" && hfSrc.api_base.trim().startsWith("https://")) ? hfSrc.api_base.trim().slice(0, 200) : "",
       gateway_url: (typeof hfSrc.gateway_url === "string" && hfSrc.gateway_url.trim().startsWith("wss://")) ? hfSrc.gateway_url.trim().slice(0, 200) : "",
       user_agent_desktop: String(hfSrc.user_agent_desktop || "").trim().slice(0, 300),
@@ -10608,7 +10776,10 @@ const DEFAULT_UI_BUNDLE = {
     { index: 6, id: "info",    title: "Info",    icon: "sparkles",               color_rgb: [0.56, 0.32, 0.96], header_title: "Quoc Thang Studio",  header_subtitle: "Cài đặt hệ thống & Cập nhật trực tiếp",             locked_title: "Thông Tin Ứng Dụng" },
   ],
   feature_labels: {
-    spam: "Spam",
+    spam: "Treo Nhây",
+    treo_ngon: "Treo Ngôn",
+    fake_typing: "Fake Typing",
+    multi_task: "Chạy Song Song",
     voice: "Treo Voice",
     music: "Xả Nhạc",
     live_mic: "Live Mic",
@@ -10617,11 +10788,12 @@ const DEFAULT_UI_BUNDLE = {
     user_nuke: "User Nuke",
   },
   now_playing_legends: [
-    { icon: "flame.fill",        color: "red",    feature: "Xả Nhạc VIP",    desc: "⏸ Tạm dừng/Phát • ◀◀/▶▶ Đổi bài • Kéo thanh tua" },
-    { icon: "waveform",          color: "indigo", feature: "Treo Voice",     desc: "⏸ Tắt/Mở Mic • ◀◀ Bật/Tắt Cam • ▶▶ Go Live" },
+    { icon: "flame.fill",        color: "red",    feature: "Xả Nhạc VIP",     desc: "⏸ Tạm dừng/Phát • ◀◀/▶▶ Đổi bài • Kéo thanh tua" },
+    { icon: "waveform",          color: "indigo", feature: "Treo Voice",      desc: "⏸ Tắt/Mở Mic • ◀◀ Bật/Tắt Cam • ▶▶ Go Live" },
     { icon: "gamecontroller.fill", color: "green", feature: "Fake Game 24/7", desc: "⏸ Ẩn/Hiện Game • ◀◀/▶▶ Đổi Game mẫu" },
-    { icon: "paperplane.fill",   color: "blue",   feature: "Spam Tin Nhắn",  desc: "⏸ Tạm dừng/Tiếp tục • ◀◀/▶▶ Chỉnh tốc độ" },
-    { icon: "bolt.shield.fill",  color: "orange", feature: "Bot / User Nuke",desc: "Thanh tiến độ 0–100% • ⏸ Dừng tác vụ" },
+    { icon: "paperplane.fill",   color: "blue",   feature: "Treo Nhây / Ngôn",desc: "⏸ Tạm dừng/Tiếp tục • ◀◀/▶▶ Chỉnh tốc độ" },
+    { icon: "ellipsis.bubble.fill", color: "teal", feature: "Fake Typing",    desc: "⏸ Tạm dừng/Tiếp tục • Hiện đang nhập 24/7" },
+    { icon: "bolt.shield.fill",  color: "orange", feature: "Bot / User Nuke", desc: "Thanh tiến độ 0–100% • ⏸ Dừng tác vụ" },
   ],
 };
 

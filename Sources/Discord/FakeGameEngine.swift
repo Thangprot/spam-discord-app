@@ -1004,6 +1004,11 @@ final class FakeGameManager: ObservableObject {
             return
         }
 
+        guard MultiTaskCoordinator.shared.preflightStart(group: .fakeGame, displayLabel: "Fake Game 24/7") else {
+            addLog("⛔ Không thể chạy Fake Game do xung đột hoặc Key chưa mở Chạy Song Song!")
+            return
+        }
+
         stopStandalone()
         isRunningStandalone = true
         isPausedStandalone = false
@@ -1012,6 +1017,12 @@ final class FakeGameManager: ObservableObject {
         logs.removeAll()
         addLog("🚀 Đang xác thực quyền Fake Game trên Cloudflare cho \(validTokens.count) tài khoản...")
 
+        MultiTaskCoordinator.shared.registerActive(
+            .fakeGame,
+            label: "Fake Game 24/7",
+            requiredScopes: [.fakeGame],
+            stopHandler: { [weak self] in self?.stopStandalone() }
+        )
         BackgroundManager.shared.start(tag: "fakeGame")
         NowPlayingHelper.shared.registerSession(
             NowPlayingSessionState(
@@ -1034,6 +1045,15 @@ final class FakeGameManager: ObservableObject {
 
         Task { @MainActor [weak self] in
             guard let self = self else { return }
+            let parallelOK = await MultiTaskCoordinator.shared.verifyParallelPermissionOnServer(
+                group: .fakeGame,
+                displayLabel: "Fake Game 24/7"
+            )
+            guard parallelOK else {
+                self.addLog("⛔ Cloudflare từ chối chạy song song cho Fake Game!")
+                self.stopStandalone()
+                return
+            }
             let ok = await LicenseManager.shared.authorizeFeature(.fakeGame)
             guard ok else {
                 self.addLog("❌ Server từ chối xác thực chức năng Fake Game!")
@@ -1108,6 +1128,7 @@ final class FakeGameManager: ObservableObject {
         standaloneSessions.removeAll()
         BackgroundManager.shared.stop(tag: "fakeGame")
         NowPlayingHelper.shared.endSession(.fakeGame)
+        MultiTaskCoordinator.shared.unregisterActive(.fakeGame)
     }
 
     private func syncStandaloneNowPlaying() {

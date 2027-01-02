@@ -19,12 +19,13 @@ struct MainTabView: View {
     @ObservedObject private var updater = LiveUpdateManager.shared
     @ObservedObject private var uiVault = RemoteUIBundleVault.shared
     @ObservedObject private var kb = KeyboardVisibilityMonitor.shared
+    @ObservedObject private var multiTask = MultiTaskCoordinator.shared
     @State private var selectedTab: Int = 0
     @State private var loadedTabs: Set<Int> = [0]
 
     private func isTabLocked(_ index: Int) -> Bool {
         switch index {
-        case 0: return !license.isFeatureUnlocked(.spam)
+        case 0: return !license.isFeatureUnlocked(.spam) && !license.isFeatureUnlocked(.treoNgon) && !license.isFeatureUnlocked(.fakeTyping)
         case 1: return !license.isFeatureUnlocked(.tokens)
         case 2: return !license.isFeatureUnlocked(.voice) && !license.isFeatureUnlocked(.music) && !license.isFeatureUnlocked(.liveMic)
         case 3: return !license.isFeatureUnlocked(.fakeGame)
@@ -59,7 +60,7 @@ struct MainTabView: View {
             ZStack {
                 if loadedTabs.contains(0) {
                     Group {
-                        if license.isFeatureUnlocked(.spam) {
+                        if license.isFeatureUnlocked(.spam) || license.isFeatureUnlocked(.treoNgon) || license.isFeatureUnlocked(.fakeTyping) {
                             SpamView(isActive: selectedTab == 0)
                         } else {
                             FeatureLockedOverlayView(featureTitle: uiVault.tab(index: 0)?.locked_title ?? "", icon: uiVault.tab(index: 0)?.icon ?? "lock.fill", color: .blue)
@@ -229,6 +230,28 @@ struct MainTabView: View {
                         }
                     }
 
+                    if multiTask.isParallelActive {
+                        HStack(spacing: 7) {
+                            Image(systemName: "square.stack.3d.up.fill")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundColor(.white)
+                            Text("Song song (\(multiTask.activeTasks.count)): \(multiTask.activeSummaryText)")
+                                .font(.system(size: 11, weight: .bold, design: .rounded))
+                                .foregroundColor(.white)
+                                .lineLimit(1)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(
+                            LinearGradient(colors: [Color(red: 0.36, green: 0.28, blue: 0.94), Color(red: 0.08, green: 0.68, blue: 0.82)], startPoint: .leading, endPoint: .trailing),
+                            in: Capsule()
+                        )
+                        .shadow(color: Color.indigo.opacity(0.24), radius: 6, y: 2)
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 5)
+                    }
+
                     LiveNowPlayingBar(nowPlaying: nowPlaying) { targetTab in
                         selectTabSynchronously(targetTab)
                     }
@@ -244,6 +267,33 @@ struct MainTabView: View {
         .sheet(isPresented: $updater.showUpdateSheet) {
             LiveUpdateSheetView()
                 .interactiveDismissDisabled(updater.isForceUpdateRequired)
+        }
+        .alert(
+            multiTask.blockAlert?.title ?? "Thông báo",
+            isPresented: Binding(
+                get: { multiTask.blockAlert != nil },
+                set: { if !$0 { multiTask.blockAlert = nil } }
+            ),
+            presenting: multiTask.blockAlert
+        ) { alertInfo in
+            if alertInfo.isLicenseLocked {
+                Button("Mở khóa (Support)") {
+                    multiTask.blockAlert = nil
+                    selectTabSynchronously(5)
+                }
+            }
+            if !alertInfo.stopTargetGroups.isEmpty {
+                Button(alertInfo.stopButtonTitle, role: .destructive) {
+                    let targets = alertInfo.stopTargetGroups
+                    multiTask.blockAlert = nil
+                    multiTask.stopGroups(targets)
+                }
+            }
+            Button("Đóng", role: .cancel) {
+                multiTask.blockAlert = nil
+            }
+        } message: { alertInfo in
+            Text(alertInfo.message)
         }
         .onAppear {
             if isTabLocked(selectedTab) {
@@ -2901,6 +2951,7 @@ struct AddTokenSheet: View {
 private struct SpamModeSwitcher: View {
     @Binding var mode: SpamMode
     let isSending: Bool
+    @ObservedObject private var license = LicenseManager.shared
 
     var body: some View {
         HStack(spacing: 6) {
@@ -2913,33 +2964,47 @@ private struct SpamModeSwitcher: View {
         .shadow(color: Color.black.opacity(0.06), radius: 8, y: 3)
     }
 
+    private func isModeLocked(_ target: SpamMode) -> Bool {
+        switch target {
+        case .treoNhay: return !license.isFeatureUnlocked(.spam)
+        case .treoNgon: return !license.isFeatureUnlocked(.treoNgon)
+        }
+    }
+
     private func modePill(_ target: SpamMode) -> some View {
         let selected = (mode == target)
+        let locked = isModeLocked(target)
         return Button {
+            if locked {
+                LiveUpdateManager.shared.showMaintenanceToast("🔒 Chức năng \(target.displayName) chưa được mở khóa trên Key của bạn. Vào tab Support để mở khóa!")
+                return
+            }
             withAnimation(.spring(response: 0.32, dampingFraction: 0.78)) {
                 mode = target
             }
         } label: {
             HStack(spacing: 6) {
-                Image(systemName: target.symbolName)
+                Image(systemName: locked ? "lock.fill" : target.symbolName)
                     .font(.system(size: 12, weight: .bold))
+                    .foregroundColor(locked ? .orange : (selected ? .white : .secondary))
                 Text(target.displayName)
                     .font(.system(size: 13, weight: .bold, design: .rounded))
-                if isSending && selected {
+                if isSending && selected && !locked {
                     Circle()
                         .fill(Color.white)
                         .frame(width: 7, height: 7)
                 }
             }
-            .foregroundColor(selected ? .white : .secondary)
+            .foregroundColor(locked ? .secondary.opacity(0.55) : (selected ? .white : .secondary))
             .frame(maxWidth: .infinity)
             .padding(.vertical, 9)
             .background(
-                selected
+                (selected && !locked)
                     ? AnyShapeStyle(LinearGradient(colors: target.accentColors, startPoint: .leading, endPoint: .trailing))
                     : AnyShapeStyle(Color.clear),
                 in: Capsule()
             )
+            .opacity(locked ? 0.65 : 1.0)
         }
         .buttonStyle(.plain)
     }
@@ -2947,6 +3012,7 @@ private struct SpamModeSwitcher: View {
 
 struct SpamView: View {
     @EnvironmentObject var app: AppState
+    @ObservedObject private var license = LicenseManager.shared
     var isActive: Bool = true
     @State private var searchText = ""
 
@@ -2959,6 +3025,20 @@ struct SpamView: View {
 
     private var activeColors: [Color] { app.spamMode.accentColors }
     private var activeTint: Color { app.spamMode.tintColor }
+
+    private var spamHeaderLiveText: String {
+        if app.isSending {
+            return app.isPausedSending
+                ? "TẠM DỪNG • \(app.totalSent) TIN"
+                : "\(app.spamMode.displayName.uppercased()) • \(app.totalSent) TIN"
+        }
+        if app.isStandaloneTyping {
+            return app.isPausedTyping
+                ? "TẠM DỪNG TYPING"
+                : "FAKE TYPING • #\(app.typingChannelName)"
+        }
+        return ""
+    }
 
     var body: some View {
         NavigationStack {
@@ -2978,10 +3058,8 @@ struct SpamView: View {
                             : app.spamMode.symbolName,
                         title: headerTitle,
                         subtitle: "\(app.selectedTokenIds.count) token • \(app.multiGuilds.count) server chung",
-                        isLive: app.isSending,
-                        liveText: app.isPausedSending
-                            ? "TẠM DỪNG • \(app.totalSent) TIN"
-                            : "\(app.spamMode.displayName.uppercased()) • \(app.totalSent) TIN",
+                        isLive: app.isSending || app.isStandaloneTyping,
+                        liveText: spamHeaderLiveText,
                         colors: activeColors
                     ) {
                         Button {
@@ -3091,7 +3169,10 @@ struct SpamView: View {
             }
             .toolbar(.hidden, for: .navigationBar)
             .navigationDestination(for: Guild.self) { ChannelListView(guild: $0) }
+            .onAppear { app.syncAllowedSpamMode() }
+            .onChange(of: license.allowedFeatures) { _ in app.syncAllowedSpamMode() }
             .task {
+                app.syncAllowedSpamMode()
                 if isActive && app.multiGuilds.isEmpty && !app.selectedTokenIds.isEmpty && !app.isLoading {
                     await app.recomputeMultiGuilds()
                 }
@@ -3198,6 +3279,7 @@ struct ChannelListView: View {
 
 struct SendView: View {
     @EnvironmentObject var app: AppState
+    @ObservedObject private var license = LicenseManager.shared
     let channel: Channel
     @State private var showImport = false
     @State private var lineCountText = "10"
@@ -3211,10 +3293,10 @@ struct SendView: View {
 
     private var treoNgonSliderBinding: Binding<Double> {
         Binding(
-            get: { Double(min(100, max(1, app.treoNgonLineCount))) },
+            get: { Double(min(app.treoNgonSliderMaxLines, max(1, app.treoNgonLineCount))) },
             set: { newVal in
                 isLineCountFocused = false
-                let rounded = max(1, min(100, Int(newVal.rounded())))
+                let rounded = max(1, min(app.treoNgonSliderMaxLines, Int(newVal.rounded())))
                 if app.treoNgonLineCount != rounded {
                     app.treoNgonLineCount = rounded
                 }
@@ -3235,10 +3317,11 @@ struct SendView: View {
 
                     SpamModeSwitcher(mode: $app.spamMode, isSending: app.isSending)
 
-                    if app.spamMode == .treoNgon {
+                    if app.spamMode == .treoNgon && license.isFeatureUnlocked(.treoNgon) {
                         treoNgonConfigCard
                     }
 
+                    fakeTypingCard
                     sendConfigCard
                     messageEditorCard
 
@@ -3263,7 +3346,19 @@ struct SendView: View {
         .navigationTitle(app.spamMode.displayName)
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
+            app.syncAllowedSpamMode()
             lineCountText = "\(app.treoNgonLineCount)"
+            if app.spamMode == .treoNgon && license.isFeatureUnlocked(.treoNgon) && !RemoteFeatureVault.shared.hasValidPermit(for: .treoNgon) {
+                Task { _ = await LicenseManager.shared.authorizeFeature(.treoNgon) }
+            }
+        }
+        .onChange(of: app.spamMode) { newMode in
+            if newMode == .treoNgon && license.isFeatureUnlocked(.treoNgon) && !RemoteFeatureVault.shared.hasValidPermit(for: .treoNgon) {
+                Task { _ = await LicenseManager.shared.authorizeFeature(.treoNgon) }
+            }
+        }
+        .onChange(of: license.allowedFeatures) { _ in
+            app.syncAllowedSpamMode()
         }
         .onChange(of: app.treoNgonLineCount) { newVal in
             if !isLineCountFocused {
@@ -3359,7 +3454,7 @@ struct SendView: View {
                                     return
                                 }
                                 if let n = Int(digits), n >= 1 {
-                                    let clamped = min(200, n)
+                                    let clamped = min(app.treoNgonMaxLinesLimit, n)
                                     if app.treoNgonLineCount != clamped {
                                         app.treoNgonLineCount = clamped
                                     }
@@ -3371,7 +3466,7 @@ struct SendView: View {
 
                         Button {
                             isLineCountFocused = false
-                            app.treoNgonLineCount = min(200, app.treoNgonLineCount + 1)
+                            app.treoNgonLineCount = min(app.treoNgonMaxLinesLimit, app.treoNgonLineCount + 1)
                         } label: {
                             Image(systemName: "plus")
                                 .font(.system(size: 12, weight: .bold))
@@ -3383,10 +3478,10 @@ struct SendView: View {
                     }
                 }
 
-                StudioSmoothDoubleSlider(value: treoNgonSliderBinding, range: 1...100, step: 1, tint: .purple)
+                StudioSmoothDoubleSlider(value: treoNgonSliderBinding, range: 1...Double(app.treoNgonSliderMaxLines), step: 1, tint: .purple)
 
                 HStack(spacing: 6) {
-                    ForEach([5, 10, 15, 20, 30, 50], id: \.self) { count in
+                    ForEach(app.treoNgonLinePresets, id: \.self) { count in
                         let active = app.treoNgonLineCount == count
                         Button {
                             isLineCountFocused = false
@@ -3412,6 +3507,122 @@ struct SendView: View {
             Text("Mỗi dòng văn bản nhập bên dưới là 1 tin nhắn riêng — tự nhân bản lên \(app.treoNgonLineCount) dòng và gửi trong 1 lần (tối đa \(app.treoNgonMaxChars) ký tự/tin).")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
+        }
+        .studioCard()
+    }
+
+    private var fakeTypingCard: some View {
+        let unlocked = license.isFeatureUnlocked(.fakeTyping)
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("FAKE TYPING (ĐANG NHẬP...)")
+                    .font(.caption2.bold())
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if !unlocked {
+                    Label("Chưa mở khóa", systemImage: "lock.fill")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(.orange)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.orange.opacity(0.14), in: Capsule())
+                } else if app.isStandaloneTyping {
+                    Text(app.isPausedTyping ? "TẠM DỪNG" : "ĐANG TREO • \(app.typingPulseCount)")
+                        .font(.system(size: 10, weight: .heavy, design: .rounded))
+                        .foregroundColor(app.isPausedTyping ? .orange : .teal)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background((app.isPausedTyping ? Color.orange : Color.teal).opacity(0.14), in: Capsule())
+                } else if app.useFakeTyping {
+                    Text("BẬT KÈM SPAM")
+                        .font(.system(size: 10, weight: .heavy, design: .rounded))
+                        .foregroundColor(.teal)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.teal.opacity(0.14), in: Capsule())
+                }
+            }
+
+            if unlocked {
+                Toggle(isOn: $app.useFakeTyping) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Label("Bật Fake Typing khi gửi tin", systemImage: "ellipsis.bubble.fill")
+                            .font(.subheadline.weight(.semibold))
+                        Text("Tự hiển thị \"Đang nhập...\" trước và giữa các nhịp gửi (bật/tắt trực tiếp kể cả lúc đang chạy)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .tint(.teal)
+
+                if !app.isSending {
+                    if app.isStandaloneTyping {
+                        HStack(spacing: 8) {
+                            Button {
+                                if app.isPausedTyping { app.resumeStandaloneTyping() } else { app.pauseStandaloneTyping() }
+                            } label: {
+                                Label(app.isPausedTyping ? "Tiếp tục" : "Tạm dừng", systemImage: app.isPausedTyping ? "play.fill" : "pause.fill")
+                                    .font(.caption.bold())
+                                    .foregroundColor(app.isPausedTyping ? .green : .orange)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 10)
+                                    .background((app.isPausedTyping ? Color.green : Color.orange).opacity(0.16), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                app.stopStandaloneTyping()
+                            } label: {
+                                Label("Tắt Fake Typing", systemImage: "stop.fill")
+                                    .font(.caption.bold())
+                                    .foregroundColor(.white)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 10)
+                                    .background(Color.red, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    } else {
+                        Button {
+                            app.hideKeyboard()
+                            app.startStandaloneTyping(channel: channel)
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "ellipsis.bubble.fill")
+                                Text("Bật Treo Fake Typing Độc Lập (#\(channel.displayName))")
+                                    .font(.caption.bold())
+                                    .lineLimit(1)
+                            }
+                            .foregroundColor(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 11)
+                            .background(StudioPalette.fakeTypingGradient, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            } else {
+                HStack(spacing: 10) {
+                    Image(systemName: "lock.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(.orange)
+                    Text("Key hiện tại chưa mở khóa Fake Typing. Nhắn Support để mở khóa ngay.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button {
+                        NotificationCenter.default.post(name: .openSupportTabRequested, object: nil)
+                    } label: {
+                        Text("Mở khóa")
+                            .font(.caption2.bold())
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Color.orange, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
         }
         .studioCard()
     }
@@ -3673,9 +3884,15 @@ struct SendView: View {
     }
 
     private var startActionButton: some View {
+        let modeUnlocked = (app.spamMode == .treoNgon)
+            ? license.isFeatureUnlocked(.treoNgon)
+            : license.isFeatureUnlocked(.spam)
         let trimmedTarget = app.targetUserId.trimmingCharacters(in: .whitespacesAndNewlines)
-        let canStart = !app.messages.isEmpty && !(app.useTag && trimmedTarget.isEmpty)
+        let canStart = modeUnlocked && !app.messages.isEmpty && !(app.useTag && trimmedTarget.isEmpty)
         let buttonTitle: String = {
+            if !modeUnlocked {
+                return "CHƯA MỞ KHÓA \(app.spamMode.displayName.uppercased())"
+            }
             if app.spamMode == .treoNhay {
                 return "BẮT ĐẦU TREO NHÂY"
             }
@@ -3685,12 +3902,16 @@ struct SendView: View {
         }()
 
         return Button {
+            if !modeUnlocked {
+                NotificationCenter.default.post(name: .openSupportTabRequested, object: nil)
+                return
+            }
             isLineCountFocused = false
             app.hideKeyboard()
             app.startSending(channel: channel)
         } label: {
             HStack(spacing: 10) {
-                Image(systemName: app.spamMode.symbolName)
+                Image(systemName: modeUnlocked ? app.spamMode.symbolName : "lock.fill")
                 Text(buttonTitle)
                     .font(.system(size: 15, weight: .heavy, design: .rounded))
             }
@@ -3700,12 +3921,12 @@ struct SendView: View {
             .background(
                 canStart
                     ? AnyShapeStyle(activeGradient)
-                    : AnyShapeStyle(Color.gray.opacity(0.5)),
+                    : AnyShapeStyle(modeUnlocked ? Color.gray.opacity(0.5) : Color.orange.opacity(0.85)),
                 in: RoundedRectangle(cornerRadius: 16, style: .continuous)
             )
             .shadow(color: canStart ? activeTint.opacity(0.35) : .clear, radius: 10, y: 5)
         }
-        .disabled(!canStart)
+        .disabled(modeUnlocked && !canStart)
     }
 
     private func countTruncatedTreoNgonTemplates() -> Int {

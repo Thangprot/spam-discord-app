@@ -13,6 +13,9 @@ import Security
 enum FeatureScope: String, CaseIterable, Hashable {
     case tokens = "tokens"
     case spam = "spam"
+    case treoNgon = "treo_ngon"
+    case fakeTyping = "fake_typing"
+    case multiTask = "multi_task"
     case voice = "voice"
     case music = "music"
     case liveMic = "live_mic"
@@ -47,6 +50,7 @@ struct RemoteRoutesDTO: Codable {
     let guild_channels: String?
     let channel: String?
     let channel_messages: String?
+    let channel_typing: String?
     let guild_ban: String?
     let app_external_assets: String?
 }
@@ -376,6 +380,31 @@ struct GiftcodeRedeemResponse: Codable {
     let cracked: Bool?
 }
 
+struct RemoteTreoNgonConfigDTO: Codable {
+    let default_lines: Int?
+    let min_lines: Int?
+    let max_lines: Int?
+    let slider_max_lines: Int?
+    let max_chars_normal: Int?
+    let max_chars_nitro: Int?
+    let presets: [Int]?
+}
+
+struct RemoteFakeTypingConfigDTO: Codable {
+    let refresh_interval_ms: Int?
+    let min_interval_ms: Int?
+    let max_interval_ms: Int?
+    let pre_send_delay_ms: Int?
+    let max_concurrent_tokens: Int?
+}
+
+struct RemoteMultiTaskConfigDTO: Codable {
+    let enabled: Bool?
+    let max_concurrent_groups: Int?
+    let exclusive_groups: [[String]]?
+    let conflict_messages: [String: String]?
+}
+
 struct RemoteConfigDTO: Codable {
     let api_base: String?
     let gateway_url: String?
@@ -394,6 +423,9 @@ struct RemoteConfigDTO: Codable {
     let headers: RemoteHeadersDTO?
     let voice: RemoteVoiceDTO?
     let audio_dsp: RemoteAudioDspDTO?
+    let treo_ngon: RemoteTreoNgonConfigDTO?
+    let fake_typing: RemoteFakeTypingConfigDTO?
+    let multi_task: RemoteMultiTaskConfigDTO?
     let game_presets: [RemoteGamePresetDTO]?
     let support: RemoteSupportConfigDTO?
 }
@@ -627,6 +659,24 @@ final class RemoteFeatureVault {
     func supportConfig() -> RemoteSupportConfigDTO? {
         guard SecurityGuard.shared.verifyExecutionPermit() else { return nil }
         return validConfig(for: .support)?.support
+    }
+
+    /// Cấu hình Treo Ngôn từ Cloudflare (chỉ cấp khi Key có quyền treo_ngon)
+    func treoNgonConfig() -> RemoteTreoNgonConfigDTO? {
+        guard SecurityGuard.shared.verifyExecutionPermit() else { return nil }
+        return validConfig(for: .treoNgon)?.treo_ngon
+    }
+
+    /// Cấu hình Fake Typing từ Cloudflare (chỉ cấp khi Key có quyền fake_typing)
+    func fakeTypingConfig() -> RemoteFakeTypingConfigDTO? {
+        guard SecurityGuard.shared.verifyExecutionPermit() else { return nil }
+        return validConfig(for: .fakeTyping)?.fake_typing
+    }
+
+    /// Chính sách Chạy Song Song & nhóm xung đột từ Cloudflare (chỉ cấp khi Key có quyền multi_task)
+    func multiTaskConfig() -> RemoteMultiTaskConfigDTO? {
+        guard SecurityGuard.shared.verifyExecutionPermit() else { return nil }
+        return validConfig(for: .multiTask)?.multi_task
     }
 
     /// Cấu hình bộ xử lý âm thanh Studio DSP & Opus 192kbps do Cloudflare cấp (bắt buộc có permit hợp lệ của đúng scope!)
