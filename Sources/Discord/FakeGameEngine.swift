@@ -385,6 +385,7 @@ final class FakeGameGatewaySession: NSObject, Identifiable, ObservableObject, UR
         for (k, v) in RemoteFeatureVault.shared.webSocketHandshakeHeaders(scope: .fakeGame) {
             gwReq.setValue(v, forHTTPHeaderField: k)
         }
+        DiscordTokenSessionPool.shared.applyCookies(to: &gwReq, for: token)
         let ws = sess.webSocketTask(with: gwReq)
         ws.maximumMessageSize = 64 * 1024 * 1024
         self.wsTask = ws

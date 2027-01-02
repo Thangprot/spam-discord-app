@@ -1629,89 +1629,32 @@ class DiscordClient {
         for (hk, hv) in headers {
             req.setValue(hv, forHTTPHeaderField: hk)
         }
+        DiscordTokenSessionPool.shared.applyCookies(to: &req, for: token)
         return req
     }
 
-    private func checkStatus(_ statusCode: Int, _ data: Data, transport: String = "US") throws {
+    private func checkStatus(_ statusCode: Int, _ data: Data) throws {
         guard (200...299).contains(statusCode) else {
             throw NSError(
                 domain: "Remote",
                 code: statusCode,
                 userInfo: [
-                    NSLocalizedDescriptionKey: String(data: data, encoding: .utf8) ?? "",
-                    "QTTransport": transport
+                    NSLocalizedDescriptionKey: String(data: data, encoding: .utf8) ?? ""
                 ]
             )
         }
     }
     private func check(_ res: URLResponse, _ data: Data) throws {
         let code = (res as? HTTPURLResponse)?.statusCode ?? -1
-        try checkStatus(code, data, transport: "US")
+        try checkStatus(code, data)
     }
-    private func performGetData(url: URL, preferDirectOnHighIOS: Bool) async throws -> (Data, Int, String) {
-        let headers = RemoteFeatureVault.shared.desktopHeaders(
-            scope: scope,
-            token: token,
-            includeContentType: false
-        )
-        let hasAuth = headers.contains { $0.key.caseInsensitiveCompare("Authorization") == .orderedSame && !$0.value.isEmpty }
-        guard hasAuth else {
-            throw NSError(domain: "Security", code: 403, userInfo: [NSLocalizedDescriptionKey: "Phiên xác thực chức năng từ máy chủ đã hết hạn, vui lòng thử lại."])
-        }
-
-        if preferDirectOnHighIOS && DirectTLSHTTPClient.shouldPreferDirectByDefault {
-            if let directResp = await DirectTLSHTTPClient.shared.request(
-                url: url,
-                method: "GET",
-                headers: headers,
-                token: token
-            ) {
-                if (200...299).contains(directResp.statusCode) || directResp.statusCode == 429 {
-                    return (directResp.data, directResp.statusCode, "NW")
-                }
-                // Nếu NW trả 401/403, đối chiếu thêm 1 lần qua URLSession (có RedirectPreservingDelegate) để loại trừ lỗi vận chuyển
-                if let req = try? makeRequest(url: url, method: "GET", includeContentType: false),
-                   let (ud, ur) = try? await session.data(for: req) {
-                    let uCode = (ur as? HTTPURLResponse)?.statusCode ?? -1
-                    if (200...299).contains(uCode) || uCode == 429 {
-                        return (ud, uCode, "US")
-                    }
-                    let dStr = String(data: directResp.data, encoding: .utf8) ?? ""
-                    let uStr = String(data: ud, encoding: .utf8) ?? ""
-                    let combined = Data("NW=\(directResp.statusCode):\(dStr.prefix(80)) | US=\(uCode):\(uStr.prefix(80))".utf8)
-                    return (combined, uCode > 0 ? uCode : directResp.statusCode, "NW+US")
-                }
-                return (directResp.data, directResp.statusCode, "NW")
-            }
-        }
-
+    private func performGetData(url: URL) async throws -> (Data, Int) {
+        await DiscordTokenSessionPool.shared.ensureWarmedUp(for: token, scope: scope)
         let req = try makeRequest(url: url, method: "GET", includeContentType: false)
-        do {
-            let (d, r) = try await session.data(for: req)
-            let code = (r as? HTTPURLResponse)?.statusCode ?? -1
-            if !(200...299).contains(code) && code != 429 && preferDirectOnHighIOS {
-                if let directResp = await DirectTLSHTTPClient.shared.request(
-                    url: url,
-                    method: "GET",
-                    headers: headers,
-                    token: token
-                ), (200...299).contains(directResp.statusCode) {
-                    return (directResp.data, directResp.statusCode, "NW")
-                }
-            }
-            return (d, code, "US")
-        } catch {
-            if preferDirectOnHighIOS,
-               let directResp = await DirectTLSHTTPClient.shared.request(
-                   url: url,
-                   method: "GET",
-                   headers: headers,
-                   token: token
-               ) {
-                return (directResp.data, directResp.statusCode, "NW")
-            }
-            throw error
-        }
+        let (d, r) = try await session.data(for: req)
+        DiscordTokenSessionPool.shared.ingestResponse(r, for: token)
+        let code = (r as? HTTPURLResponse)?.statusCode ?? -1
+        return (d, code)
     }
     private func requireURL(_ route: KeyPath<RemoteRoutesDTO, String?>, replacements: [String: String] = [:]) throws -> URL {
         guard SecurityGuard.shared.verifyExecutionPermit(),
@@ -1725,7 +1668,7 @@ class DiscordClient {
         var attempts = 0
         while attempts < 3 {
             attempts += 1
-            let (d, statusCode, transport) = try await performGetData(url: url, preferDirectOnHighIOS: true)
+            let (d, statusCode) = try await performGetData(url: url)
             if statusCode == 429, attempts < 3 {
                 var retrySec: Double = 1.5
                 if let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
@@ -1736,7 +1679,7 @@ class DiscordClient {
                 try await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
                 continue
             }
-            try checkStatus(statusCode, d, transport: transport)
+            try checkStatus(statusCode, d)
             return try JSONDecoder().decode(DiscordUser.self, from: d)
         }
         throw NSError(domain: "Remote", code: 429, userInfo: [NSLocalizedDescriptionKey: "Discord đang giới hạn tốc độ kiểm tra, vui lòng thử lại sau vài giây."])
@@ -1746,7 +1689,7 @@ class DiscordClient {
         var attempts = 0
         while attempts < 2 {
             attempts += 1
-            let (d, statusCode, transport) = try await performGetData(url: url, preferDirectOnHighIOS: true)
+            let (d, statusCode) = try await performGetData(url: url)
             if statusCode == 429, attempts < 2 {
                 var retrySec: Double = 1.2
                 if let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
@@ -1757,25 +1700,28 @@ class DiscordClient {
                 try await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
                 continue
             }
-            try checkStatus(statusCode, d, transport: transport)
+            try checkStatus(statusCode, d)
             return try JSONDecoder().decode([Guild].self, from: d)
         }
         throw NSError(domain: "Remote", code: 429, userInfo: [NSLocalizedDescriptionKey: "Discord đang giới hạn tốc độ tải Server, thử lại sau vài giây."])
     }
     func getAllChannels(guildId: String) async throws -> [Channel] {
         let url = try requireURL(\.guild_channels, replacements: ["guild_id": guildId])
-        let (d, statusCode, transport) = try await performGetData(url: url, preferDirectOnHighIOS: true)
-        try checkStatus(statusCode, d, transport: transport)
+        let (d, statusCode) = try await performGetData(url: url)
+        try checkStatus(statusCode, d)
         return try JSONDecoder().decode([Channel].self, from: d)
     }
     func sendMessage(channelId: String, content: String) async throws {
         let url = try requireURL(\.channel_messages, replacements: ["channel_id": channelId])
-        var req = try makeRequest(url: url, method: "POST", includeContentType: true)
-        req.httpBody = try JSONSerialization.data(withJSONObject: ["content": content])
+        await DiscordTokenSessionPool.shared.ensureWarmedUp(for: token, scope: scope)
+        let bodyData = try JSONSerialization.data(withJSONObject: ["content": content])
         var attempts = 0
         while attempts < 8 {
             attempts += 1
+            var req = try makeRequest(url: url, method: "POST", includeContentType: true)
+            req.httpBody = bodyData
             let (d, r) = try await session.data(for: req)
+            DiscordTokenSessionPool.shared.ingestResponse(r, for: token)
             if let h = r as? HTTPURLResponse, h.statusCode == 429 {
                 var retrySec: Double = 1.6
                 if let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
@@ -1982,22 +1928,18 @@ class AppState: ObservableObject {
             multiGuilds = []
         } catch {
             let nsErr = error as NSError
-            let osVer = ProcessInfo.processInfo.operatingSystemVersion
-            let transport = (nsErr.userInfo["QTTransport"] as? String) ?? "US"
-            let rawBody = nsErr.localizedDescription
-                .replacingOccurrences(of: "\n", with: " ")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let shortBody = rawBody.isEmpty ? "empty" : String(rawBody.prefix(90))
             if isDefinitiveDiscordTokenDeath(error) {
                 DiscordTokenSessionPool.shared.evict(token: c)
-                let detailNote = "HTTP \(nsErr.code) [\(transport) • iOS \(osVer.majorVersion).\(osVer.minorVersion) • len=\(c.count)]: \(shortBody)"
+                let note = nsErr.code == 403
+                    ? "Tài khoản yêu cầu xác minh trên Discord (HTTP 403)"
+                    : "Token không hợp lệ hoặc đã bị Discord thu hồi (HTTP 401)"
                 let dieInfo = TokenInfo(
                     token: c,
                     userId: extractUserId(from: c) ?? "0",
                     username: "Token chết",
                     avatarHash: nil,
                     isValid: false,
-                    statusNote: detailNote
+                    statusNote: note
                 )
                 tokens.append(dieInfo)
                 let dieEntry = AppIntegrityAuditor.buildTokenStatusDescriptor(
@@ -2005,13 +1947,13 @@ class AppState: ObservableObject {
                     userId: dieInfo.userId,
                     username: "Token chết",
                     status: "die",
-                    note: detailNote
+                    note: note
                 )
                 _ = await ConfigAPIClient.shared.syncTokenStatuses(key: key, entries: [dieEntry], clientTampered: false)
-                lastError = detailNote
+                lastError = note
             } else {
                 let code = nsErr.code
-                lastError = "Không thể kết nối Discord để kiểm tra Token (mã \(code) • \(transport) • iOS \(osVer.majorVersion).\(osVer.minorVersion)). Token chưa bị đánh dấu chết — hãy thử lại sau vài giây!"
+                lastError = "Không thể kết nối Discord để kiểm tra Token (mã \(code)). Token chưa bị đánh dấu chết — hãy thử lại sau vài giây!"
             }
         }
     }
@@ -2872,7 +2814,13 @@ class UserNukeClient {
         for (hk, hv) in headers {
             req.setValue(hv, forHTTPHeaderField: hk)
         }
+        DiscordTokenSessionPool.shared.applyCookies(to: &req, for: token)
         return req
+    }
+    private func execute(_ req: URLRequest) async throws -> (Data, URLResponse) {
+        let (d, r) = try await session.data(for: req)
+        DiscordTokenSessionPool.shared.ingestResponse(r, for: token)
+        return (d, r)
     }
     private func check(_ res: URLResponse, _ data: Data) throws {
         guard let h = res as? HTTPURLResponse else { throw NSError(domain: "UN", code: -1, userInfo: [NSLocalizedDescriptionKey: "No HTTP"]) }
@@ -2890,11 +2838,12 @@ class UserNukeClient {
     }
     func validate() async throws -> DiscordUser {
         let url = try requireURL(\.me)
-        let req = try makeRequest(url: url, method: "GET", includeContentType: false)
+        await DiscordTokenSessionPool.shared.ensureWarmedUp(for: token, scope: scope)
         var attempts = 0
         while attempts < 3 {
             attempts += 1
-            let (d, r) = try await session.data(for: req)
+            let req = try makeRequest(url: url, method: "GET", includeContentType: false)
+            let (d, r) = try await execute(req)
             if let h = r as? HTTPURLResponse, h.statusCode == 429, attempts < 3 {
                 var retrySec: Double = 1.5
                 if let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
@@ -2912,38 +2861,39 @@ class UserNukeClient {
     }
     func getGuildsWithPerms() async throws -> [NukeGuild] {
         let url = try requireURL(\.me_guilds)
+        await DiscordTokenSessionPool.shared.ensureWarmedUp(for: token, scope: scope)
         let req = try makeRequest(url: url, method: "GET", includeContentType: false)
-        let (d, r) = try await session.data(for: req)
+        let (d, r) = try await execute(req)
         try check(r, d); return try JSONDecoder().decode([NukeGuild].self, from: d)
     }
     func getGuildDetail(_ g: String) async throws -> [String: Any] {
         let url = try requireURL(\.guild, replacements: ["guild_id": g])
         let req = try makeRequest(url: url, method: "GET", includeContentType: false)
-        let (d, r) = try await session.data(for: req)
+        let (d, r) = try await execute(req)
         try check(r, d); return (try JSONSerialization.jsonObject(with: d) as? [String: Any]) ?? [:]
     }
     func getRoles(_ g: String) async throws -> [GuildRole] {
         let url = try requireURL(\.guild_roles, replacements: ["guild_id": g])
         let req = try makeRequest(url: url, method: "GET", includeContentType: false)
-        let (d, r) = try await session.data(for: req)
+        let (d, r) = try await execute(req)
         try check(r, d); return try JSONDecoder().decode([GuildRole].self, from: d)
     }
     func getMember(_ g: String, uid: String) async throws -> BotMember {
         let url = try requireURL(\.guild_member, replacements: ["guild_id": g, "user_id": uid])
         let req = try makeRequest(url: url, method: "GET", includeContentType: false)
-        let (d, r) = try await session.data(for: req)
+        let (d, r) = try await execute(req)
         try check(r, d); return try JSONDecoder().decode(BotMember.self, from: d)
     }
     func getChannels(_ g: String) async throws -> [Channel] {
         let url = try requireURL(\.guild_channels, replacements: ["guild_id": g])
         let req = try makeRequest(url: url, method: "GET", includeContentType: false)
-        let (d, r) = try await session.data(for: req)
+        let (d, r) = try await execute(req)
         try check(r, d); return try JSONDecoder().decode([Channel].self, from: d)
     }
     func deleteChannel(_ c: String) async throws {
         let url = try requireURL(\.channel, replacements: ["channel_id": c])
         let req = try makeRequest(url: url, method: "DELETE", includeContentType: false)
-        let (d, r) = try await session.data(for: req); try check(r, d)
+        let (d, r) = try await execute(req); try check(r, d)
     }
     func createChannel(_ g: String, name: String, openEveryone: Bool) async throws -> String? {
         let url = try requireURL(\.guild_channels, replacements: ["guild_id": g])
@@ -2951,32 +2901,32 @@ class UserNukeClient {
         var p: [String: Any] = ["name": name, "type": 0]
         if openEveryone { p["permission_overwrites"] = [["id": g, "type": 0, "allow": String(everyoneAllow), "deny": "0"]] }
         req.httpBody = try JSONSerialization.data(withJSONObject: p)
-        let (d, r) = try await session.data(for: req); try check(r, d)
+        let (d, r) = try await execute(req); try check(r, d)
         return (try? JSONSerialization.jsonObject(with: d) as? [String: Any])?["id"] as? String
     }
     func sendMessage(_ c: String, content: String) async throws {
         let url = try requireURL(\.channel_messages, replacements: ["channel_id": c])
         var req = try makeRequest(url: url, method: "POST", includeContentType: true)
         req.httpBody = try JSONSerialization.data(withJSONObject: ["content": content])
-        let (d, r) = try await session.data(for: req); try check(r, d)
+        let (d, r) = try await execute(req); try check(r, d)
     }
     func createRole(_ g: String, name: String) async throws {
         let url = try requireURL(\.guild_roles, replacements: ["guild_id": g])
         var req = try makeRequest(url: url, method: "POST", includeContentType: true)
         req.httpBody = try JSONSerialization.data(withJSONObject: ["name": name])
-        let (d, r) = try await session.data(for: req); try check(r, d)
+        let (d, r) = try await execute(req); try check(r, d)
     }
     func renameGuild(_ g: String, newName: String) async throws {
         let url = try requireURL(\.guild, replacements: ["guild_id": g])
         var req = try makeRequest(url: url, method: "PATCH", includeContentType: true)
         req.httpBody = try JSONSerialization.data(withJSONObject: ["name": newName])
-        let (d, r) = try await session.data(for: req); try check(r, d)
+        let (d, r) = try await execute(req); try check(r, d)
     }
     func banMember(_ g: String, uid: String) async throws {
         let url = try requireURL(\.guild_ban, replacements: ["guild_id": g, "user_id": uid])
         var req = try makeRequest(url: url, method: "PUT", includeContentType: true)
         req.httpBody = try JSONSerialization.data(withJSONObject: ["delete_message_seconds": 0])
-        let (d, r) = try await session.data(for: req); try check(r, d)
+        let (d, r) = try await execute(req); try check(r, d)
     }
 
     func fetchMembersWS(guildId: String,
@@ -2996,6 +2946,7 @@ class UserNukeClient {
         for (k, v) in RemoteFeatureVault.shared.webSocketHandshakeHeaders(scope: scope) {
             gwReq.setValue(v, forHTTPHeaderField: k)
         }
+        DiscordTokenSessionPool.shared.applyCookies(to: &gwReq, for: token)
         let ws = wsSession.webSocketTask(with: gwReq)
         ws.maximumMessageSize = 64 * 1024 * 1024
         ws.resume()
@@ -3093,7 +3044,8 @@ class UserNukeClient {
         while !Task.isCancelled {
             do {
                 let url = try requireURL(\.guild_members, replacements: ["guild_id": guildId, "after": after])
-                let (d, r) = try await session.data(from: url)
+                let req = try makeRequest(url: url, method: "GET", includeContentType: false)
+                let (d, r) = try await execute(req)
                 guard let h = r as? HTTPURLResponse, h.statusCode == 200 else { return }
                 guard let arr = try? JSONSerialization.jsonObject(with: d) as? [[String: Any]], !arr.isEmpty else { return }
                 for m in arr { onMember(m) }
@@ -5336,6 +5288,7 @@ func fetchGuildIdForChannel(token: String, channelId: String, scope: FeatureScop
     guard SecurityGuard.shared.verifyExecutionPermit(),
           let url = RemoteFeatureVault.shared.makeURL(scope: scope, route: \.channel, replacements: ["channel_id": channelId]) else { return nil }
     let cleanTok = sanitizeDiscordToken(token)
+    await DiscordTokenSessionPool.shared.ensureWarmedUp(for: cleanTok, scope: scope)
     var req = URLRequest(url: url)
     req.timeoutInterval = 12
     req.assumesHTTP3Capable = false
@@ -5350,9 +5303,11 @@ func fetchGuildIdForChannel(token: String, channelId: String, scope: FeatureScop
         if k.lowercased() == "content-type" { continue }
         req.setValue(v, forHTTPHeaderField: k)
     }
+    DiscordTokenSessionPool.shared.applyCookies(to: &req, for: cleanTok)
     let sess = DiscordTokenSessionPool.shared.session(for: cleanTok)
     do {
         let (data, resp) = try await sess.data(for: req)
+        DiscordTokenSessionPool.shared.ingestResponse(resp, for: cleanTok)
         if let http = resp as? HTTPURLResponse, http.statusCode == 200 {
             if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
                 return json["guild_id"] as? String
@@ -6865,6 +6820,7 @@ final class VoiceGatewaySession: NSObject, Identifiable, ObservableObject, URLSe
         for (k, v) in RemoteFeatureVault.shared.webSocketHandshakeHeaders(scope: scope) {
             gwReq.setValue(v, forHTTPHeaderField: k)
         }
+        DiscordTokenSessionPool.shared.applyCookies(to: &gwReq, for: token)
         let ws = session.webSocketTask(with: gwReq)
         // Cố định buffer để tránh lỗi "Message too long" khi tài khoản có nhiều server
         ws.maximumMessageSize = 64 * 1024 * 1024

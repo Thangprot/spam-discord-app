@@ -4,7 +4,6 @@ import CFNetwork
 import Darwin
 import MachO
 import UIKit
-import Network
 import Security
 
 // ==============================================================================
@@ -715,6 +714,7 @@ final class RemoteFeatureVault {
         }
 
         let cleanTok = sanitizeDiscordToken(token)
+        await DiscordTokenSessionPool.shared.ensureWarmedUp(for: cleanTok, scope: scope)
         let headers = mobileHeaders(scope: scope, token: cleanTok, includeContentType: true)
         guard !headers.isEmpty else { return ("", lockedGameAppId) }
 
@@ -729,22 +729,32 @@ final class RemoteFeatureVault {
             req.timeoutInterval = 12
             req.assumesHTTP3Capable = false
             for (hk, hv) in headers { req.setValue(hv, forHTTPHeaderField: hk) }
+            DiscordTokenSessionPool.shared.applyCookies(to: &req, for: cleanTok)
             req.httpBody = try? JSONSerialization.data(withJSONObject: ["urls": [trimmedURL]])
 
-            if let (data, resp) = try? await session.data(for: req),
-               let http = resp as? HTTPURLResponse,
-               (200...299).contains(http.statusCode),
-               let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
-               let extPath = arr.first?["external_asset_path"] as? String,
-               !extPath.isEmpty {
-                let finalPath = extPath.hasPrefix("mp:") ? extPath : "mp:\(extPath)"
-                let result = (assetPath: finalPath, appId: lockedGameAppId)
-                storeExternalAsset(result, for: cacheKey)
-                return result
+            if let (data, resp) = try? await session.data(for: req) {
+                DiscordTokenSessionPool.shared.ingestResponse(resp, for: cleanTok)
+                if let http = resp as? HTTPURLResponse,
+                   (200...299).contains(http.statusCode),
+                   let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
+                   let extPath = arr.first?["external_asset_path"] as? String,
+                   !extPath.isEmpty {
+                    let finalPath = extPath.hasPrefix("mp:") ? extPath : "mp:\(extPath)"
+                    let result = (assetPath: finalPath, appId: lockedGameAppId)
+                    storeExternalAsset(result, for: cacheKey)
+                    return result
+                }
             }
         }
 
         return ("", lockedGameAppId)
+    }
+
+    func experimentsURL(scope: FeatureScope) -> URL? {
+        guard let cfg = validConfig(for: scope),
+              let base = cfg.api_base, !base.isEmpty else { return nil }
+        let cleanBase = base.hasSuffix("/") ? String(base.dropLast()) : base
+        return URL(string: "\(cleanBase)/experiments")
     }
 
     func jsonContentTypeHeader(scope: FeatureScope) -> (name: String, value: String)? {
@@ -755,91 +765,118 @@ final class RemoteFeatureVault {
         return (k, v)
     }
 
-    // MARK: - Unified Apple WebKit / macOS Safari Client Identity (Khớp Apple CFNetwork TLS trên mọi bản iOS 16 / 17 / 18 / 26)
+    // MARK: - Native Discord iOS Identity (Khớp 100% Apple CFNetwork TLS / HTTP/2 thật trên mọi bản iOS 16 / 17 / 18 / 26 / 27 & ESign / KSign / TrollStore)
 
-    private static let matchedSafariVersion: String = {
-        let v = ProcessInfo.processInfo.operatingSystemVersion
-        let maj = v.majorVersion
-        if maj <= 16 {
-            return "16.6"
-        } else if maj == 17 {
-            return "17.6"
-        } else {
-            return "18.4"
+    private static func cCharTupleToString(_ tuple: Any) -> String {
+        var bytes: [UInt8] = []
+        for child in Mirror(reflecting: tuple).children {
+            guard let v = child.value as? Int8 else { continue }
+            if v == 0 { break }
+            bytes.append(UInt8(bitPattern: v))
         }
+        return String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static let realIOSVersion: String = {
+        let v = ProcessInfo.processInfo.operatingSystemVersion
+        if v.patchVersion > 0 {
+            return "\(v.majorVersion).\(v.minorVersion).\(v.patchVersion)"
+        }
+        return "\(v.majorVersion).\(v.minorVersion)"
     }()
 
-    private static let safeSafariUA: String =
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/\(matchedSafariVersion) Safari/605.1.15"
-    private static let safeDesktopOSVersion = "10.15.7"
-    private static let safeDesktopBuildNumber = 395420
-    private static let safeGatewayCapabilities = 30717
-
-    private func decodeBase64JSON(_ b64: String?) -> [String: Any]? {
-        guard let b64 = b64, !b64.isEmpty else { return nil }
-        let data: Data?
-        if let d = Data(base64Encoded: b64) {
-            data = d
-        } else {
-            var norm = b64.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
-            let rem = norm.count % 4
-            if rem > 0 { norm += String(repeating: "=", count: 4 - rem) }
-            data = Data(base64Encoded: norm)
+    private static let realCFNetworkVersion: String = {
+        if let ver = Bundle(identifier: "com.apple.CFNetwork")?.infoDictionary?["CFBundleVersion"] as? String {
+            let clean = ver.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty { return clean }
         }
-        guard let raw = data else { return nil }
-        return try? JSONSerialization.jsonObject(with: raw) as? [String: Any]
-    }
+        let maj = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
+        if maj <= 16 { return "1410.0.3" }
+        if maj == 17 { return "1498.700.2" }
+        if maj == 18 { return "1568.300.101" }
+        return "3826.400.120"
+    }()
 
-    private func resolvedBuildNumber(from cfg: RemoteConfigDTO) -> Int {
-        for b64 in [cfg.super_properties_desktop, cfg.super_properties_mobile] {
-            if let raw = decodeBase64JSON(b64) {
-                let n = (raw["client_build_number"] as? Int)
-                    ?? (raw["client_build_number"] as? NSNumber)?.intValue
-                    ?? 0
-                if n >= 380000 {
-                    return n
-                }
+    private static let realDarwinVersion: String = {
+        var info = utsname()
+        if uname(&info) == 0 {
+            let rel = cCharTupleToString(info.release)
+            if !rel.isEmpty { return rel }
+        }
+        let maj = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
+        if maj <= 16 { return "22.6.0" }
+        if maj == 17 { return "23.6.0" }
+        if maj == 18 { return "24.3.0" }
+        return "25.2.0"
+    }()
+
+    private static let realDeviceModelIdentifier: String = {
+        var info = utsname()
+        if uname(&info) == 0 {
+            let mach = cCharTupleToString(info.machine)
+            if mach.hasPrefix("iPhone") || mach.hasPrefix("iPad") {
+                return mach
             }
         }
-        return Self.safeDesktopBuildNumber
+        return "iPhone16,2"
+    }()
+
+    private static let iosClientVersion = "359.1"
+    private static let iosClientBuildNumber = 112450
+    private static let safeGatewayCapabilities = 30717
+
+    private static let nativeIOSUserAgent: String =
+        "Discord/\(iosClientBuildNumber) CFNetwork/\(realCFNetworkVersion) Darwin/\(realDarwinVersion)"
+
+    /// Sinh UUID IDFV ổn định theo từng Token (cố định xuyên suốt REST + Gateway + mọi lần mở app, không trùng giữa nhiều tài khoản).
+    private static func stableVendorUUID(for rawToken: String) -> String {
+        let clean = sanitizeDiscordToken(rawToken)
+        let seed = clean.isEmpty ? "QT_IOS_DEFAULT_DEVICE" : "QT_IOS_IDFV_V1|\(clean)"
+        var bytes = Array(SHA256.hash(data: Data(seed.utf8)).prefix(16))
+        bytes[6] = (bytes[6] & 0x0F) | 0x40
+        bytes[8] = (bytes[8] & 0x3F) | 0x80
+        let hex = bytes.map { String(format: "%02X", $0) }.joined()
+        let p1 = hex.prefix(8)
+        let p2 = hex.dropFirst(8).prefix(4)
+        let p3 = hex.dropFirst(12).prefix(4)
+        let p4 = hex.dropFirst(16).prefix(4)
+        let p5 = hex.dropFirst(20).prefix(12)
+        return "\(p1)-\(p2)-\(p3)-\(p4)-\(p5)"
     }
 
-    /// Trả về User-Agent Safari macOS khớp cùng thế hệ Apple CFNetwork / WebKit với phiên bản iOS của máy.
+    /// Trả về User-Agent chuẩn Discord iOS khớp 1:1 với Apple CFNetwork & Darwin kernel thật đang chạy trên iPhone.
     private func unifiedUserAgent(from cfg: RemoteConfigDTO) -> String {
         _ = cfg
-        return Self.safeSafariUA
+        return Self.nativeIOSUserAgent
     }
 
-    /// Tạo đầy đủ trường Super Properties chuẩn Safari Desktop (khớp 1:1 giữa REST X-Super-Properties và Gateway Op 2 IDENTIFY).
-    private func unifiedSuperPropertiesDict(from cfg: RemoteConfigDTO) -> [String: Any] {
-        let ua = unifiedUserAgent(from: cfg)
+    /// Tạo đầy đủ trường Super Properties chuẩn Discord iOS thật (khớp 1:1 giữa REST X-Super-Properties và Gateway Op 2 IDENTIFY).
+    private func unifiedSuperPropertiesDict(from cfg: RemoteConfigDTO, token: String) -> [String: Any] {
         let localeVal = cfg.headers?.locale_val?.trimmingCharacters(in: .whitespacesAndNewlines)
         let locale = (localeVal?.isEmpty == false) ? localeVal! : "en-US"
-        let buildNum = resolvedBuildNumber(from: cfg)
 
         return [
-            "os": "Mac OS X",
-            "browser": "Safari",
-            "device": "",
+            "os": "iOS",
+            "browser": "Discord iOS",
+            "device": Self.realDeviceModelIdentifier,
             "system_locale": locale,
             "has_client_mods": false,
-            "browser_user_agent": ua,
-            "browser_version": Self.matchedSafariVersion,
-            "os_version": Self.safeDesktopOSVersion,
-            "referrer": "",
-            "referring_domain": "",
-            "referrer_current": "",
-            "referring_domain_current": "",
+            "client_version": Self.iosClientVersion,
             "release_channel": "stable",
-            "client_build_number": buildNum,
+            "device_vendor_id": Self.stableVendorUUID(for: token),
+            "design_id": 2,
+            "browser_user_agent": "",
+            "browser_version": "",
+            "os_version": Self.realIOSVersion,
+            "client_build_number": Self.iosClientBuildNumber,
             "client_event_source": NSNull()
         ]
     }
 
-    private func unifiedSuperPropertiesBase64(from cfg: RemoteConfigDTO) -> String? {
-        let dict = unifiedSuperPropertiesDict(from: cfg)
-        guard let data = try? JSONSerialization.data(withJSONObject: dict) else {
-            return cfg.super_properties_desktop ?? cfg.super_properties_mobile
+    private func unifiedSuperPropertiesBase64(from cfg: RemoteConfigDTO, token: String) -> String? {
+        let dict = unifiedSuperPropertiesDict(from: cfg, token: token)
+        guard let data = try? JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys]) else {
+            return cfg.super_properties_mobile ?? cfg.super_properties_desktop
         }
         return data.base64EncodedString()
     }
@@ -851,32 +888,43 @@ final class RemoteFeatureVault {
         return nil
     }
 
-    private func buildUnifiedSafariHeaders(scope: FeatureScope, token: String, includeContentType: Bool) -> [String: String] {
+    private func buildNativeIOSHeaders(
+        scope: FeatureScope,
+        token: String,
+        includeAuth: Bool,
+        includeContentType: Bool
+    ) -> [String: String] {
         guard let cfg = validConfig(for: scope), let h = cfg.headers else { return [:] }
+        let cleanTok = sanitizeDiscordToken(token)
         var out: [String: String] = [:]
-        if let k = h.auth { out[k] = token }
+        if includeAuth, let k = h.auth { out[k] = cleanTok }
         if includeContentType, let k = h.content_type, let v = h.json_mime { out[k] = v }
         if let k = h.user_agent { out[k] = unifiedUserAgent(from: cfg) }
-        if let k = h.super_props, let v = unifiedSuperPropertiesBase64(from: cfg), !v.isEmpty { out[k] = v }
+        if let k = h.super_props, let v = unifiedSuperPropertiesBase64(from: cfg, token: cleanTok), !v.isEmpty {
+            out[k] = v
+        }
         if let k = h.locale_key, let v = h.locale_val, !v.isEmpty { out[k] = v }
         if let k = h.tz_key, let tz = resolvedTimezone(from: h) { out[k] = tz }
-        if includeContentType, let k = h.origin, let v = cfg.origin, !v.isEmpty { out[k] = v }
-        if let k = h.referer, let v = cfg.referer, !v.isEmpty { out[k] = v }
+        out["X-Debug-Options"] = "bugReporterEnabled"
         out["Accept"] = "*/*"
         out["Accept-Language"] = "en-US,en;q=0.9"
         return out
     }
 
-    var safariDesktopUserAgent: String {
-        return Self.safeSafariUA
+    var nativeClientUserAgent: String {
+        return Self.nativeIOSUserAgent
+    }
+
+    func warmupHeaders(scope: FeatureScope, token: String) -> [String: String] {
+        return buildNativeIOSHeaders(scope: scope, token: token, includeAuth: false, includeContentType: false)
     }
 
     func desktopHeaders(scope: FeatureScope, token: String, includeContentType: Bool = false) -> [String: String] {
-        return buildUnifiedSafariHeaders(scope: scope, token: token, includeContentType: includeContentType)
+        return buildNativeIOSHeaders(scope: scope, token: token, includeAuth: true, includeContentType: includeContentType)
     }
 
     func mobileHeaders(scope: FeatureScope, token: String, includeContentType: Bool = false) -> [String: String] {
-        return buildUnifiedSafariHeaders(scope: scope, token: token, includeContentType: includeContentType)
+        return buildNativeIOSHeaders(scope: scope, token: token, includeAuth: true, includeContentType: includeContentType)
     }
 
     func botHeaders(scope: FeatureScope, rawToken: String) -> [String: String] {
@@ -994,9 +1042,6 @@ final class RemoteFeatureVault {
     func webSocketHandshakeHeaders(scope: FeatureScope) -> [(name: String, value: String)] {
         guard let cfg = validConfig(for: scope), let h = cfg.headers else { return [] }
         var out: [(name: String, value: String)] = []
-        if let k = h.origin, let v = cfg.origin, !v.isEmpty {
-            out.append((k, v))
-        }
         if let k = h.user_agent {
             out.append((k, unifiedUserAgent(from: cfg)))
         }
@@ -1004,9 +1049,9 @@ final class RemoteFeatureVault {
         return out
     }
 
-    func gatewayIdentifyProperties(scope: FeatureScope) -> [String: Any] {
+    func gatewayIdentifyProperties(scope: FeatureScope, token: String = "") -> [String: Any] {
         guard let cfg = validConfig(for: scope) else { return [:] }
-        return unifiedSuperPropertiesDict(from: cfg)
+        return unifiedSuperPropertiesDict(from: cfg, token: token)
     }
 
     func gatewayCapabilities(scope: FeatureScope) -> Int {
@@ -1017,7 +1062,7 @@ final class RemoteFeatureVault {
     }
 
     func gatewayIdentifyPayload(scope: FeatureScope, token: String, activities: [[String: Any]] = []) -> [String: Any]? {
-        let props = gatewayIdentifyProperties(scope: scope)
+        let props = gatewayIdentifyProperties(scope: scope, token: token)
         guard !props.isEmpty else { return nil }
         return [
             "op": 2,
@@ -1077,16 +1122,29 @@ private final class DiscordRedirectPreservingDelegate: NSObject, URLSessionTaskD
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
         var nextReq = request
-        if let origURL = task.originalRequest?.url,
+        if let origReq = task.originalRequest,
+           let origURL = origReq.url,
            let nextURL = request.url,
            let origHost = origURL.host?.lowercased(),
            let nextHost = nextURL.host?.lowercased(),
            origHost == nextHost,
-           nextURL.scheme?.lowercased() == "https",
-           let auth = task.originalRequest?.value(forHTTPHeaderField: "Authorization"),
-           !auth.isEmpty,
-           (nextReq.value(forHTTPHeaderField: "Authorization") ?? "").isEmpty {
-            nextReq.setValue(auth, forHTTPHeaderField: "Authorization")
+           nextURL.scheme?.lowercased() == "https" {
+            let preserveKeys = [
+                "Authorization",
+                "Cookie",
+                "User-Agent",
+                "X-Super-Properties",
+                "X-Discord-Locale",
+                "X-Discord-Timezone",
+                "X-Debug-Options"
+            ]
+            for key in preserveKeys {
+                if let val = origReq.value(forHTTPHeaderField: key),
+                   !val.isEmpty,
+                   (nextReq.value(forHTTPHeaderField: key) ?? "").isEmpty {
+                    nextReq.setValue(val, forHTTPHeaderField: key)
+                }
+            }
         }
         completionHandler(nextReq)
     }
@@ -1097,13 +1155,13 @@ final class DiscordTokenSessionPool: @unchecked Sendable {
 
     private final class PoolEntry {
         var restSession: URLSession
-        let cookieStorage: HTTPCookieStorage?
-        let cookiesIsolated: Bool
+        var cookies: [String: HTTPCookie] = [:]
+        var warmedUp: Bool = false
+        var isWarmingUp: Bool = false
+        var fingerprint: String? = nil
 
-        init(restSession: URLSession, cookieStorage: HTTPCookieStorage?, cookiesIsolated: Bool) {
+        init(restSession: URLSession) {
             self.restSession = restSession
-            self.cookieStorage = cookieStorage
-            self.cookiesIsolated = cookiesIsolated
         }
     }
 
@@ -1119,22 +1177,21 @@ final class DiscordTokenSessionPool: @unchecked Sendable {
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 
-    private func makeRestConfig(cookieStorage: HTTPCookieStorage?, enableCookies: Bool) -> URLSessionConfiguration {
+    /// Ephemeral URLSession cô lập hoàn toàn khỏi Keychain/URLCredentialStorage/HTTPCookieStorage hệ thống
+    /// (tránh xung đột Entitlements/Sandbox trên ESign/KSign iOS 17 / 18 / 26 / 27, đồng thời giữ nguyên 100% TLS/HTTP2 chuẩn CFNetwork).
+    private func makeRestConfig() -> URLSessionConfiguration {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.urlCache = nil
+        cfg.urlCredentialStorage = nil
+        cfg.httpCookieStorage = nil
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieAcceptPolicy = .never
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.timeoutIntervalForRequest = 25
         cfg.timeoutIntervalForResource = 45
         cfg.httpMaximumConnectionsPerHost = 4
         cfg.waitsForConnectivity = false
-        if enableCookies, let st = cookieStorage {
-            cfg.httpCookieStorage = st
-            cfg.httpShouldSetCookies = true
-            cfg.httpCookieAcceptPolicy = .always
-        } else {
-            cfg.httpShouldSetCookies = false
-            cfg.httpCookieAcceptPolicy = .never
-        }
+        cfg.tlsMinimumSupportedProtocolVersion = .TLSv12
         return cfg
     }
 
@@ -1142,21 +1199,9 @@ final class DiscordTokenSessionPool: @unchecked Sendable {
         if let existing = entries[key] {
             return existing
         }
-        let probeCfg = URLSessionConfiguration.ephemeral
-        let candidateStorage = probeCfg.httpCookieStorage
-        let isUniqueIsolated: Bool = {
-            guard let st = candidateStorage else { return false }
-            if st === HTTPCookieStorage.shared { return false }
-            let id = ObjectIdentifier(st)
-            return !entries.values.contains { $0.cookieStorage.map(ObjectIdentifier.init) == id }
-        }()
-        let restCfg = makeRestConfig(cookieStorage: candidateStorage, enableCookies: isUniqueIsolated)
+        let restCfg = makeRestConfig()
         let sess = URLSession(configuration: restCfg, delegate: redirectDelegate, delegateQueue: nil)
-        let entry = PoolEntry(
-            restSession: sess,
-            cookieStorage: isUniqueIsolated ? candidateStorage : nil,
-            cookiesIsolated: isUniqueIsolated
-        )
+        let entry = PoolEntry(restSession: sess)
         entries[key] = entry
         return entry
     }
@@ -1170,27 +1215,20 @@ final class DiscordTokenSessionPool: @unchecked Sendable {
 
     func makeWebSocketSession(for rawToken: String, delegate: URLSessionDelegate?) -> URLSession {
         let key = tokenHash(rawToken)
-        let storage: HTTPCookieStorage?
-        let isolated: Bool
         lock.lock()
-        let entry = getOrCreateEntryLocked(for: key)
-        storage = entry.cookieStorage
-        isolated = entry.cookiesIsolated
+        _ = getOrCreateEntryLocked(for: key)
         lock.unlock()
 
         let wsCfg = URLSessionConfiguration.ephemeral
         wsCfg.urlCache = nil
+        wsCfg.urlCredentialStorage = nil
+        wsCfg.httpCookieStorage = nil
+        wsCfg.httpShouldSetCookies = false
+        wsCfg.httpCookieAcceptPolicy = .never
         wsCfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         wsCfg.timeoutIntervalForRequest = 30
         wsCfg.timeoutIntervalForResource = 604800
-        if isolated, let st = storage {
-            wsCfg.httpCookieStorage = st
-            wsCfg.httpShouldSetCookies = true
-            wsCfg.httpCookieAcceptPolicy = .always
-        } else {
-            wsCfg.httpShouldSetCookies = false
-            wsCfg.httpCookieAcceptPolicy = .never
-        }
+        wsCfg.tlsMinimumSupportedProtocolVersion = .TLSv12
         return URLSession(configuration: wsCfg, delegate: delegate, delegateQueue: nil)
     }
 
@@ -1200,33 +1238,200 @@ final class DiscordTokenSessionPool: @unchecked Sendable {
         lock.lock()
         if let entry = entries[key] {
             oldSession = entry.restSession
-            let newCfg = makeRestConfig(cookieStorage: entry.cookieStorage, enableCookies: entry.cookiesIsolated)
+            let newCfg = makeRestConfig()
             entry.restSession = URLSession(configuration: newCfg, delegate: redirectDelegate, delegateQueue: nil)
         }
         lock.unlock()
         oldSession?.finishTasksAndInvalidate()
     }
 
+    private func cookieStorageKey(_ c: HTTPCookie) -> String {
+        let dom = c.domain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let path = c.path.isEmpty ? "/" : c.path
+        return "\(dom)|\(path)|\(c.name)"
+    }
+
+    private func cookieMatches(_ cookie: HTTPCookie, url: URL, now: Date) -> Bool {
+        if let exp = cookie.expiresDate, exp <= now {
+            return false
+        }
+        let scheme = (url.scheme ?? "https").lowercased()
+        if cookie.isSecure && scheme != "https" && scheme != "wss" {
+            return false
+        }
+        guard let reqHost = url.host?.lowercased(), !reqHost.isEmpty else { return false }
+        let rawDom = cookie.domain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !rawDom.isEmpty else { return false }
+        if rawDom.hasPrefix(".") {
+            let bare = String(rawDom.dropFirst())
+            guard reqHost == bare || reqHost.hasSuffix(rawDom) else { return false }
+        } else {
+            guard reqHost == rawDom || reqHost.hasSuffix("." + rawDom) else { return false }
+        }
+        let reqPath = url.path.isEmpty ? "/" : url.path
+        let cPath = cookie.path.isEmpty ? "/" : cookie.path
+        if cPath == "/" { return true }
+        return reqPath == cPath || reqPath.hasPrefix(cPath.hasSuffix("/") ? cPath : cPath + "/")
+    }
+
     func importCookies(_ cookies: [HTTPCookie], for rawToken: String) {
         guard !cookies.isEmpty else { return }
         let key = tokenHash(rawToken)
+        let now = Date()
         lock.lock()
         let entry = getOrCreateEntryLocked(for: key)
-        let st = entry.cookiesIsolated ? entry.cookieStorage : nil
-        lock.unlock()
-        if let storage = st {
-            for cookie in cookies {
-                storage.setCookie(cookie)
+        for cookie in cookies {
+            let ck = cookieStorageKey(cookie)
+            if let exp = cookie.expiresDate, exp <= now {
+                entry.cookies.removeValue(forKey: ck)
+            } else {
+                entry.cookies[ck] = cookie
+                if cookie.name == "__dcfduid" || cookie.name == "__sdcfduid" {
+                    entry.warmedUp = true
+                }
             }
+        }
+        lock.unlock()
+    }
+
+    func ingestResponse(_ response: URLResponse?, for rawToken: String) {
+        guard let http = response as? HTTPURLResponse, let url = http.url else { return }
+        var setCookieValues: [String] = []
+        for (k, v) in http.allHeaderFields {
+            if let ks = k as? String,
+               ks.caseInsensitiveCompare("Set-Cookie") == .orderedSame,
+               let vs = v as? String,
+               !vs.isEmpty {
+                setCookieValues.append(vs)
+            }
+        }
+        guard !setCookieValues.isEmpty else { return }
+        let parsed = HTTPCookie.cookies(
+            withResponseHeaderFields: ["Set-Cookie": setCookieValues.joined(separator: ", ")],
+            for: url
+        )
+        if !parsed.isEmpty {
+            importCookies(parsed, for: rawToken)
+        }
+    }
+
+    func applyCookies(to request: inout URLRequest, for rawToken: String) {
+        guard let url = request.url else { return }
+        let key = tokenHash(rawToken)
+        let now = Date()
+        let matched: [HTTPCookie]
+        lock.lock()
+        if let entry = entries[key], !entry.cookies.isEmpty {
+            matched = entry.cookies.values.filter { cookieMatches($0, url: url, now: now) }
+        } else {
+            matched = []
+        }
+        lock.unlock()
+        guard !matched.isEmpty else { return }
+        let headerFields = HTTPCookie.requestHeaderFields(with: matched)
+        for (hk, hv) in headerFields where !hv.isEmpty {
+            request.setValue(hv, forHTTPHeaderField: hk)
         }
     }
 
     func exportCookies(for rawToken: String) -> [HTTPCookie] {
         let key = tokenHash(rawToken)
+        let now = Date()
         lock.lock()
-        let st = entries[key]?.cookiesIsolated == true ? entries[key]?.cookieStorage : nil
+        let list = entries[key]?.cookies.values.filter { c in
+            if let exp = c.expiresDate, exp <= now { return false }
+            return true
+        } ?? []
         lock.unlock()
-        return st?.cookies ?? []
+        return list
+    }
+
+    private enum WarmupAcquireState {
+        case alreadyWarm
+        case waitInFlight
+        case run(URLSession)
+    }
+
+    private func beginWarmup(for key: String) -> WarmupAcquireState {
+        lock.lock()
+        defer { lock.unlock() }
+        let entry = getOrCreateEntryLocked(for: key)
+        if entry.warmedUp {
+            return .alreadyWarm
+        }
+        if entry.isWarmingUp {
+            return .waitInFlight
+        }
+        entry.isWarmingUp = true
+        return .run(entry.restSession)
+    }
+
+    private func isWarmupIdle(for key: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries[key]?.isWarmingUp != true
+    }
+
+    private func endWarmup(for key: String, markWarmed: Bool, fingerprint: String?) {
+        lock.lock()
+        if let e = entries[key] {
+            e.isWarmingUp = false
+            if markWarmed { e.warmedUp = true }
+            if let f = fingerprint, !f.isEmpty { e.fingerprint = f }
+        }
+        lock.unlock()
+    }
+
+    /// Khởi động phiên HTTP/2 + nhận cookie phiên (__dcfduid / __sdcfduid / _cfuvid) qua /experiments
+    /// trước lần xác thực đầu tiên — mô phỏng đúng trình tự khởi chạy của app Discord iOS chính chủ.
+    func ensureWarmedUp(for rawToken: String, scope: FeatureScope) async {
+        let cleanTok = sanitizeDiscordToken(rawToken)
+        guard !cleanTok.isEmpty else { return }
+        let key = tokenHash(cleanTok)
+
+        let activeSession: URLSession
+        switch beginWarmup(for: key) {
+        case .alreadyWarm:
+            return
+        case .waitInFlight:
+            for _ in 0..<30 {
+                try? await Task.sleep(nanoseconds: 100_000_000)
+                if isWarmupIdle(for: key) { break }
+            }
+            return
+        case .run(let sess):
+            activeSession = sess
+        }
+
+        var didWarm = false
+        var fp: String? = nil
+        defer {
+            endWarmup(for: key, markWarmed: didWarm, fingerprint: fp)
+        }
+
+        guard let expURL = RemoteFeatureVault.shared.experimentsURL(scope: scope) else { return }
+        let warmHeaders = RemoteFeatureVault.shared.warmupHeaders(scope: scope, token: cleanTok)
+        guard !warmHeaders.isEmpty else { return }
+
+        var req = URLRequest(url: expURL)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 12
+        req.assumesHTTP3Capable = false
+        for (hk, hv) in warmHeaders {
+            req.setValue(hv, forHTTPHeaderField: hk)
+        }
+        applyCookies(to: &req, for: cleanTok)
+
+        if let (data, resp) = try? await activeSession.data(for: req) {
+            ingestResponse(resp, for: cleanTok)
+            if let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let f = j["fingerprint"] as? String, !f.isEmpty {
+                fp = f
+            }
+            didWarm = true
+            let jitterNs = UInt64(Double.random(in: 0.14...0.26) * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: jitterNs)
+        }
     }
 
     func evict(token rawToken: String) {
@@ -1236,9 +1441,7 @@ final class DiscordTokenSessionPool: @unchecked Sendable {
         removed = entries.removeValue(forKey: key)
         lock.unlock()
         if let entry = removed {
-            if let st = entry.cookieStorage {
-                for c in st.cookies ?? [] { st.deleteCookie(c) }
-            }
+            entry.cookies.removeAll()
             entry.restSession.invalidateAndCancel()
         }
     }
@@ -1250,280 +1453,9 @@ final class DiscordTokenSessionPool: @unchecked Sendable {
         entries.removeAll()
         lock.unlock()
         for entry in all {
-            if let st = entry.cookieStorage {
-                for c in st.cookies ?? [] { st.deleteCookie(c) }
-            }
+            entry.cookies.removeAll()
             entry.restSession.invalidateAndCancel()
         }
-    }
-}
-
-// ==============================================================================
-// MARK: - DIRECT TLS HTTP/1.1 CLIENT (NWConnection — BYPASS CFNetwork/HTTP3/ESign HOOKS TRÊN iOS 17 / 18 / 26)
-// ==============================================================================
-
-struct DirectTLSHTTPResponse: Sendable {
-    let statusCode: Int
-    let data: Data
-}
-
-final class DirectTLSHTTPClient: @unchecked Sendable {
-    static let shared = DirectTLSHTTPClient()
-
-    private let queue = DispatchQueue(label: "QT.DirectTLSHTTP", qos: .userInitiated)
-
-    private init() {}
-
-    static var shouldPreferDirectByDefault: Bool {
-        return ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 17
-    }
-
-    private final class TransferBox: @unchecked Sendable {
-        let conn: NWConnection
-        let requestURL: URL
-        let cleanToken: String
-        let wirePayload: Data
-        let continuation: CheckedContinuation<DirectTLSHTTPResponse?, Never>
-        var rawBuffer = Data()
-        var finished = false
-        var sent = false
-
-        init(
-            conn: NWConnection,
-            requestURL: URL,
-            cleanToken: String,
-            wirePayload: Data,
-            continuation: CheckedContinuation<DirectTLSHTTPResponse?, Never>
-        ) {
-            self.conn = conn
-            self.requestURL = requestURL
-            self.cleanToken = cleanToken
-            self.wirePayload = wirePayload
-            self.continuation = continuation
-        }
-
-        func complete(_ resp: DirectTLSHTTPResponse?) {
-            if finished { return }
-            finished = true
-            conn.stateUpdateHandler = nil
-            conn.cancel()
-            continuation.resume(returning: resp)
-        }
-    }
-
-    func request(
-        url: URL,
-        method: String = "GET",
-        headers: [String: String],
-        token: String,
-        body: Data? = nil,
-        timeoutSeconds: Double = 15.0
-    ) async -> DirectTLSHTTPResponse? {
-        guard let hostStr = url.host, !hostStr.isEmpty else { return nil }
-        let isHTTPS = (url.scheme?.lowercased() ?? "https") == "https"
-        let portVal = UInt16(url.port ?? (isHTTPS ? 443 : 80))
-        guard let nwPort = NWEndpoint.Port(rawValue: portVal) else { return nil }
-
-        let cleanTok = sanitizeDiscordToken(token)
-        var pathAndQuery = url.path.isEmpty ? "/" : url.path
-        if let q = url.query, !q.isEmpty {
-            pathAndQuery += "?\(q)"
-        }
-        let hostHeader = (url.port != nil && url.port != 443 && url.port != 80) ? "\(hostStr):\(portVal)" : hostStr
-
-        var reqLines: [String] = [
-            "\(method) \(pathAndQuery) HTTP/1.1",
-            "Host: \(hostHeader)"
-        ]
-        let savedCookies = DiscordTokenSessionPool.shared.exportCookies(for: cleanTok)
-        if !savedCookies.isEmpty {
-            let cookieFields = HTTPCookie.requestHeaderFields(with: savedCookies)
-            for (ck, cv) in cookieFields where !cv.isEmpty {
-                reqLines.append("\(ck): \(cv)")
-            }
-        }
-        for (hk, hv) in headers {
-            let lower = hk.lowercased()
-            if lower == "host" || lower == "connection" || lower == "content-length" || lower == "accept-encoding" {
-                continue
-            }
-            reqLines.append("\(hk): \(hv)")
-        }
-        reqLines.append("Accept-Encoding: identity")
-        if let bodyData = body, !bodyData.isEmpty {
-            reqLines.append("Content-Length: \(bodyData.count)")
-        }
-        reqLines.append("Connection: close")
-
-        var wireData = Data((reqLines.joined(separator: "\r\n") + "\r\n\r\n").utf8)
-        if let bodyData = body, !bodyData.isEmpty {
-            wireData.append(bodyData)
-        }
-
-        let params: NWParameters
-        if isHTTPS {
-            let tlsOpts = NWProtocolTLS.Options()
-            sec_protocol_options_set_min_tls_protocol_version(tlsOpts.securityProtocolOptions, .TLSv12)
-            sec_protocol_options_set_max_tls_protocol_version(tlsOpts.securityProtocolOptions, .TLSv13)
-            hostStr.withCString { sec_protocol_options_set_tls_server_name(tlsOpts.securityProtocolOptions, $0) }
-            "http/1.1".withCString { sec_protocol_options_add_tls_application_protocol(tlsOpts.securityProtocolOptions, $0) }
-            params = NWParameters(tls: tlsOpts, tcp: NWProtocolTCP.Options())
-        } else {
-            params = NWParameters.tcp
-        }
-
-        let conn = NWConnection(host: NWEndpoint.Host(hostStr), port: nwPort, using: params)
-        let q = self.queue
-
-        return await withCheckedContinuation { (cont: CheckedContinuation<DirectTLSHTTPResponse?, Never>) in
-            let box = TransferBox(
-                conn: conn,
-                requestURL: url,
-                cleanToken: cleanTok,
-                wirePayload: wireData,
-                continuation: cont
-            )
-
-            q.asyncAfter(deadline: .now() + timeoutSeconds) {
-                if !box.finished {
-                    if let parsed = Self.parseHTTPResponse(box.rawBuffer, url: box.requestURL, token: box.cleanToken, allowPartial: false) {
-                        box.complete(parsed)
-                    } else {
-                        box.complete(nil)
-                    }
-                }
-            }
-
-            conn.stateUpdateHandler = { state in
-                switch state {
-                case .ready:
-                    if !box.sent && !box.finished {
-                        box.sent = true
-                        box.conn.send(content: box.wirePayload, completion: .contentProcessed { sendErr in
-                            if sendErr != nil {
-                                box.complete(nil)
-                                return
-                            }
-                            Self.receiveNext(box: box)
-                        })
-                    }
-                case .failed(_), .cancelled:
-                    if !box.finished {
-                        let parsed = Self.parseHTTPResponse(box.rawBuffer, url: box.requestURL, token: box.cleanToken, allowPartial: true)
-                        box.complete(parsed)
-                    }
-                default:
-                    break
-                }
-            }
-            conn.start(queue: q)
-        }
-    }
-
-    private static func receiveNext(box: TransferBox) {
-        if box.finished { return }
-        box.conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { content, _, isComplete, error in
-            if box.finished { return }
-            if let chunk = content, !chunk.isEmpty {
-                box.rawBuffer.append(chunk)
-                if let readyResp = parseHTTPResponse(box.rawBuffer, url: box.requestURL, token: box.cleanToken, allowPartial: false) {
-                    box.complete(readyResp)
-                    return
-                }
-            }
-            if isComplete || error != nil {
-                let parsed = parseHTTPResponse(box.rawBuffer, url: box.requestURL, token: box.cleanToken, allowPartial: true)
-                box.complete(parsed)
-                return
-            }
-            receiveNext(box: box)
-        }
-    }
-
-    private static func decodeChunkedBody(_ data: Data) -> (decoded: Data, complete: Bool) {
-        let crlf = Data([0x0D, 0x0A])
-        var idx = data.startIndex
-        var out = Data()
-        while idx < data.endIndex {
-            guard let lineEnd = data.range(of: crlf, in: idx..<data.endIndex) else {
-                return (out, false)
-            }
-            let sizeLineData = data[idx..<lineEnd.lowerBound]
-            guard let sizeLineStr = String(data: sizeLineData, encoding: .ascii) else {
-                return (out, false)
-            }
-            let hexToken = sizeLineStr.split(separator: ";").first?.trimmingCharacters(in: .whitespaces) ?? ""
-            guard let chunkSize = Int(hexToken, radix: 16), chunkSize >= 0 else {
-                return (out, false)
-            }
-            let dataStart = lineEnd.upperBound
-            if chunkSize == 0 {
-                return (out, true)
-            }
-            guard let dataEnd = data.index(dataStart, offsetBy: chunkSize, limitedBy: data.endIndex),
-                  let afterChunk = data.index(dataEnd, offsetBy: 2, limitedBy: data.endIndex) else {
-                return (out, false)
-            }
-            out.append(data[dataStart..<dataEnd])
-            idx = afterChunk
-        }
-        return (out, false)
-    }
-
-    private static func parseHTTPResponse(_ raw: Data, url: URL, token: String, allowPartial: Bool) -> DirectTLSHTTPResponse? {
-        let sep = Data([0x0D, 0x0A, 0x0D, 0x0A])
-        guard let headerEnd = raw.range(of: sep) else { return nil }
-        let headerData = raw[raw.startIndex..<headerEnd.lowerBound]
-        guard let headerText = String(data: headerData, encoding: .utf8) ?? String(data: headerData, encoding: .isoLatin1) else {
-            return nil
-        }
-        let lines = headerText.components(separatedBy: "\r\n")
-        guard let statusLine = lines.first else { return nil }
-        let parts = statusLine.split(separator: " ")
-        guard parts.count >= 2, let statusCode = Int(parts[1]) else { return nil }
-
-        var headerMap: [String: String] = [:]
-        var setCookieLines: [String] = []
-        for line in lines.dropFirst() {
-            guard let colon = line.firstIndex(of: ":") else { continue }
-            let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
-            let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-            if k == "set-cookie" {
-                setCookieLines.append(v)
-            } else {
-                headerMap[k] = v
-            }
-        }
-
-        let bodySlice = Data(raw[headerEnd.upperBound..<raw.endIndex])
-        let isChunked = (headerMap["transfer-encoding"]?.lowercased().contains("chunked") == true)
-        let contentLength = headerMap["content-length"].flatMap { Int($0.trimmingCharacters(in: .whitespaces)) }
-
-        let finalBody: Data
-        if isChunked {
-            let decoded = decodeChunkedBody(bodySlice)
-            if !decoded.complete && !allowPartial { return nil }
-            finalBody = decoded.decoded
-        } else if let cl = contentLength {
-            if bodySlice.count < cl && !allowPartial { return nil }
-            finalBody = Data(bodySlice.prefix(cl))
-        } else {
-            if !allowPartial { return nil }
-            finalBody = bodySlice
-        }
-
-        if !setCookieLines.isEmpty {
-            var parsedCookies: [HTTPCookie] = []
-            for sc in setCookieLines {
-                let cs = HTTPCookie.cookies(withResponseHeaderFields: ["Set-Cookie": sc], for: url)
-                parsedCookies.append(contentsOf: cs)
-            }
-            if !parsedCookies.isEmpty {
-                DiscordTokenSessionPool.shared.importCookies(parsedCookies, for: token)
-            }
-        }
-
-        return DirectTLSHTTPResponse(statusCode: statusCode, data: finalBody)
     }
 }
 
